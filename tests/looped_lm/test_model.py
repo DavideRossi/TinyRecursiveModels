@@ -48,21 +48,33 @@ def test_parameter_counts():
         assert LoopedLM(cfg).num_params() == cfg.expected_num_params() == formula, kw
     assert ModelConfig(core_layers=2).expected_num_params() == 2_134_016
     assert ModelConfig(core_layers=8, width=512, num_heads=8, mlp_hidden=1408).expected_num_params() == 26_753_024
+    # Looping shares the core's weights: the count doesn't depend on n_loops
+    plain = ModelConfig(**dict(TINY, core_layers=8)).expected_num_params()  # 8 distinct layers
+    for n in (1, 2, 4):
+        cfg = ModelConfig(**dict(TINY, prelude_layers=2, core_layers=4, coda_layers=2, n_loops=n))
+        assert LoopedLM(cfg).num_params() == cfg.expected_num_params() == plain, n
 
 
 def test_structure_and_initialization():
-    try:
-        LoopedLM(ModelConfig(**dict(TINY, n_loops=2)))
-    except NotImplementedError:
-        pass
-    else:
-        raise AssertionError("n_loops = 2 must raise NotImplementedError")
+    for bad in (dict(n_loops=0), dict(n_loops=2, core_layers=0, prelude_layers=1)):
+        try:
+            ModelConfig(**dict(TINY, **bad))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{bad} must be refused")
     m = LoopedLM(ModelConfig(width=256, core_layers=8, prelude_layers=1, coda_layers=1))
     assert len(m.prelude) == 1 and len(m.core) == 8 and len(m.coda) == 1
-    out_std = 0.02 / math.sqrt(2 * 10)
-    o = torch.cat([b.attn.o_proj.weight.flatten() for b in m.core] + [b.mlp.down_proj.weight.flatten() for b in m.core])
-    q = torch.cat([b.attn.qkv_proj.weight.flatten() for b in m.core])
-    assert abs(o.std().item() - out_std) / out_std < 0.02 and abs(q.std().item() - 0.02) / 0.02 < 0.02
+    # Output projections scaled by the effective depth P + n_loops * C + K: 10, and 1 + 2 * 8 + 1 = 18
+    for n_loops, depth in ((1, 10), (2, 18)):
+        m = LoopedLM(ModelConfig(width=256, core_layers=8, prelude_layers=1, coda_layers=1, n_loops=n_loops))
+        assert m.config.effective_depth == depth and m.config.num_layers == 10
+        out_std = 0.02 / math.sqrt(2 * depth)
+        blocks = list(m.prelude) + list(m.core) + list(m.coda)
+        o = torch.cat([b.attn.o_proj.weight.flatten() for b in blocks] + [b.mlp.down_proj.weight.flatten() for b in blocks])
+        q = torch.cat([b.attn.qkv_proj.weight.flatten() for b in blocks])
+        assert abs(o.std().item() - out_std) / out_std < 0.02 and abs(q.std().item() - 0.02) / 0.02 < 0.02, n_loops
+    m = LoopedLM(ModelConfig(width=256, core_layers=8, prelude_layers=1, coda_layers=1))
     # The embedding: 1 / sqrt(width) by default, or the given std; the config saves the value used
     assert m.config.embed_init_std == 1 / 16 and ModelConfig.from_dict(m.config.to_dict()).embed_init_std == 1 / 16
     assert abs(m.embed.weight.std().item() - 1 / 16) < 0.001
@@ -78,17 +90,162 @@ def test_structure_and_initialization():
     assert torch.allclose(m.logits(tokens), m(tokens) @ m.embed.weight.t())
 
 
-def test_causality():
-    m = tiny_model().eval()
+class PlainStack(torch.nn.Module):
+    """A frozen copy of the model before looping (n_loops = 1 only): the same modules in the same
+    order, the output projections scaled by 1 / sqrt(2 * (P + C + K)), the layers applied in turn."""
+
+    def __init__(self, c: ModelConfig):
+        super().__init__()
+        from looped_lm.model.layers import Block, RMSNorm, RotaryEmbedding
+
+        def stack(n):
+            return torch.nn.ModuleList(Block(c.width, c.num_heads, c.head_dim, c.mlp_hidden, c.norm_eps)
+                                       for _ in range(n))
+        self.c = c
+        self.embed = torch.nn.Embedding(c.vocab_size, c.width)
+        self.prelude, self.core, self.coda = stack(c.prelude_layers), stack(c.core_layers), stack(c.coda_layers)
+        self.final_norm = RMSNorm(c.width, c.norm_eps)
+        self.rotary = RotaryEmbedding(c.head_dim, c.max_positions, c.rope_base)
+        out_std = c.init_std / math.sqrt(2 * (c.prelude_layers + c.core_layers + c.coda_layers))
+        for name, p in self.named_parameters():
+            if name.endswith("norm.weight"):
+                torch.nn.init.ones_(p)
+            elif name == "embed.weight":
+                torch.nn.init.normal_(p, 0.0, c.embed_init_std)
+            elif name.endswith("o_proj.weight") or name.endswith("down_proj.weight"):
+                torch.nn.init.normal_(p, 0.0, out_std)
+            else:
+                torch.nn.init.normal_(p, 0.0, c.init_std)
+
+    def forward(self, tokens):
+        cos, sin = self.rotary(tokens.shape[1])
+        x = self.embed(tokens)
+        for block in list(self.prelude) + list(self.core) + list(self.coda):
+            x = block(x, cos, sin)
+        return self.final_norm(x)
+
+
+def test_n_loops_1_is_the_plain_stack():
+    """n_loops = 1 is bit for bit the model before looping: the same weights at the same seed, the
+    same outputs (float32 and bf16 autocast), the same state_dict keys; and P2 C4 K2 equals P0 C8 K0."""
     tokens = torch.randint(0, VOCAB.size, (3, 40))
+    for kw in (dict(core_layers=8), dict(prelude_layers=2, core_layers=4, coda_layers=2),
+               dict(prelude_layers=1, core_layers=2, coda_layers=3)):
+        cfg = ModelConfig(**dict(TINY, **kw))
+        torch.manual_seed(5)
+        ref = PlainStack(cfg).eval()
+        torch.manual_seed(5)
+        m = LoopedLM(cfg).eval()
+        assert list(ref.state_dict()) == list(m.state_dict()), kw
+        assert all(torch.equal(a, b) for a, b in zip(ref.state_dict().values(), m.state_dict().values())), kw
+        with torch.no_grad():
+            assert torch.equal(ref(tokens), m(tokens)), kw
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                assert torch.equal(ref(tokens), m(tokens)), kw
+        m.load_state_dict(ref.state_dict(), strict=True)
+    torch.manual_seed(5)
+    a = LoopedLM(ModelConfig(**dict(TINY, prelude_layers=2, core_layers=4, coda_layers=2))).eval()
+    torch.manual_seed(5)
+    b = LoopedLM(ModelConfig(**dict(TINY, core_layers=8))).eval()
+    assert all(torch.equal(x, y) for x, y in zip(a.parameters(), b.parameters()))
     with torch.no_grad():
-        ref = m.logits(tokens)
-        for t in (0, 10, 25, 38):
-            changed = tokens.clone()
-            changed[:, t + 1:] = torch.randint(0, VOCAB.size, (3, 40 - t - 1))
-            out = m.logits(changed)
-            assert torch.allclose(out[:, :t + 1], ref[:, :t + 1], atol=1e-5), t
-            assert not torch.allclose(out[:, t + 1:], ref[:, t + 1:])
+        assert torch.equal(a(tokens), b(tokens))
+
+
+def test_loop_with_input_injection():
+    """n_loops = 2 and 4 compute s_0 = 0, s_{i+1} = core(s_i + e) with e the prelude's output, then
+    the coda; n_loops changes the output."""
+    tokens = torch.randint(0, VOCAB.size, (2, 30))
+    outs = []
+    for n in (1, 2, 4):
+        m = tiny_model(prelude_layers=1, core_layers=2, coda_layers=1, n_loops=n).eval()
+        with torch.no_grad():
+            cos, sin = m.rotary(tokens.shape[1])
+            e = m.embed(tokens)
+            for blk in m.prelude:
+                e = blk(e, cos, sin)
+            s = torch.zeros_like(e)
+            for _ in range(n):
+                s = s + e
+                for blk in m.core:
+                    s = blk(s, cos, sin)
+            for blk in m.coda:
+                s = blk(s, cos, sin)
+            out = m(tokens)
+        assert torch.equal(out, m.final_norm(s)), n
+        outs.append(out)
+    # The same weights (n_loops only changes the init scale: re-load n = 1's weights)
+    m1 = tiny_model(prelude_layers=1, core_layers=2, coda_layers=1).eval()
+    m4 = tiny_model(prelude_layers=1, core_layers=2, coda_layers=1, n_loops=4).eval()
+    m4.load_state_dict(m1.state_dict())
+    with torch.no_grad():
+        assert not torch.allclose(m1(tokens), m4(tokens))
+
+
+def core_states(m, tokens):
+    """The state after each iteration of the core (s_1 ... s_n), via a hook on its last block."""
+    states = []
+    h = m.core[-1].register_forward_hook(lambda mod, inp, out: states.append(out))
+    try:
+        final = m.logits(tokens)
+    finally:
+        h.remove()
+    assert len(states) == m.config.n_loops
+    return states, final
+
+
+def test_causality():
+    """The logits, and the state after every iteration of the core, at positions <= t don't change
+    when the tokens after t do (n_loops = 1, 2, 4)."""
+    tokens = torch.randint(0, VOCAB.size, (3, 40))
+    for kw in (dict(), dict(prelude_layers=1, core_layers=2, coda_layers=1, n_loops=2),
+               dict(prelude_layers=1, core_layers=2, coda_layers=1, n_loops=4)):
+        m = tiny_model(**kw).eval()
+        with torch.no_grad():
+            ref_states, ref = core_states(m, tokens)
+            for t in (0, 10, 25, 38):
+                changed = tokens.clone()
+                changed[:, t + 1:] = torch.randint(0, VOCAB.size, (3, 40 - t - 1))
+                states, out = core_states(m, changed)
+                assert torch.allclose(out[:, :t + 1], ref[:, :t + 1], atol=1e-5), (kw, t)
+                assert not torch.allclose(out[:, t + 1:], ref[:, t + 1:])
+                for i, (s, r) in enumerate(zip(states, ref_states)):
+                    assert torch.allclose(s[:, :t + 1], r[:, :t + 1], atol=1e-5), (kw, t, i)
+
+
+def test_gradients_reach_the_prelude_through_every_iteration():
+    """The prelude's output e gets gradient through each injection: with iteration 1's input (e
+    itself) replaced by a detached copy of the same value, e's gradient is exactly the sum of the
+    gradients at the core inputs s_i + e of iterations 2 ... n, each nonzero. Every parameter, the
+    prelude's included, gets gradient."""
+    tokens = torch.randint(0, VOCAB.size, (2, 30))
+    for n in (2, 4):
+        m = tiny_model(prelude_layers=1, core_layers=2, coda_layers=1, n_loops=n)
+        saved = {"inputs": []}
+
+        def grab_e(mod, args, out):
+            out.retain_grad()
+            saved["e"] = out
+
+        def grab_input(mod, args):
+            x = args[0]
+            if not saved["inputs"]:  # iteration 1: e -> the same value, with no path back to e
+                x = x.detach().requires_grad_()
+            x.retain_grad()
+            saved["inputs"].append(x)
+            return (x,) + args[1:]
+        hooks = [m.prelude[-1].register_forward_hook(grab_e), m.core[0].register_forward_pre_hook(grab_input)]
+        m.logits(tokens)[:, -5:].logsumexp(-1).sum().backward()
+        for h in hooks:
+            h.remove()
+        assert len(saved["inputs"]) == n
+        for i, x in enumerate(saved["inputs"][1:]):
+            assert x.grad.abs().sum() > 0, (n, i)
+        injected = sum(x.grad for x in saved["inputs"][1:])
+        assert saved["e"].grad is not None and torch.allclose(saved["e"].grad, injected, atol=1e-6), n
+        m.zero_grad()
+        m.logits(tokens)[:, -5:].logsumexp(-1).sum().backward()
+        assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in m.parameters()), n
 
 
 def test_loss_only_on_masked_positions():

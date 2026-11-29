@@ -36,15 +36,18 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
     so real tokens never attend to padding and no padding mask is needed.
   - **RMSNorm** has a learnable gain (initialized to 1), computed in float32.
   - **SwiGLU:** `down(silu(gate(x)) * up(x))` with hidden size m.
-- **Loops:** the core is a `ModuleList` applied `n_loops` times, so weight sharing can be added
-  without restructuring. Only `n_loops = 1` is implemented (`NotImplementedError` otherwise); the
-  model is then P + C + K distinct layers.
+- **Loops:** the core is one `ModuleList` applied `n_loops` times (shared weights), with input
+  injection. With e the prelude's output, s₀ = 0 and sᵢ₊₁ = core(sᵢ + e); the coda reads s_n.
+  The first iteration sees exactly e, so `n_loops = 1` is the plain stack of P + C + K layers,
+  bit for bit. No step embedding. Every iteration runs over the whole sequence with causal
+  attention, the number of iterations is fixed (no halting), and gradients flow through all of
+  them.
 - **Head:** tied to the input embedding (`logits = h @ E^T`). Training applies it only at the
   positions that predict loss tokens; `model.logits(tokens)` gives the full logits.
 - **Initialization:** the embedding normal with std 1/√d (`embed_init_std`; 0.0625 at width 256,
   0.044 at 512), so each row starts with norm about 1; every other weight normal with std 0.02;
   the output projections of attention (`o_proj`) and MLP (`down_proj`) with std
-  0.02 / √(2 × (P + C + K)); norm gains 1.
+  0.02 / √(2 × (P + n_loops·C + K)), the effective depth; norm gains 1.
   - **Why the embedding is larger than 0.02:** with the tied head, a logit is the final-normed
     hidden state (norm about √d) times an embedding row, so the largest logit the model can give
     a token is about √d × that row's norm. At std 0.02 and width 256 that is about 5, too little
@@ -68,7 +71,7 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
 | `num_heads`, `head_dim` | 4, 64 | attention heads |
 | `mlp_hidden` | 704 | SwiGLU hidden size m (1,408 at width 512) |
 | `prelude_layers`, `core_layers`, `coda_layers` | 0, 8, 0 | P, C, K; the baseline uses P = K = 0, C = L |
-| `n_loops` | 1 | only 1 is implemented |
+| `n_loops` | 1 | iterations of the core (≥ 1; > 1 needs C ≥ 1); the parameter count doesn't depend on it |
 | `max_positions` | 8192 | longest sequence (rotary table); the companion sets reach 4,623 tokens |
 | `rope_base` | 10000 | |
 | `norm_eps` | 1e-5 | |
@@ -699,7 +702,7 @@ than any seen in training.
 ## 7. Tests
 
 ```bash
-python tests/looped_lm/test_model.py       # 12 tests, CPU, under a minute
+python tests/looped_lm/test_model.py       # 15 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 7 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 8 tests
@@ -746,7 +749,8 @@ python tests/looped_lm/test_induction.py   # 8 tests
   prediction positions agree with the objective); a short training run logs the first-query
   accuracy and the embedding norms without evaluation sets.
 
-- **Causality:** the logits at position t don't change when the tokens after t change.
+- **Causality:** the logits at position t, and the state after every iteration of the core,
+  don't change when the tokens after t change (n_loops 1, 2 and 4).
 - **First queries by d and b:** the objective's counts by depth and by branching match the
   first queries of each value and add up to `first_n` / `first_correct`; a short training run
   logs `train/first_query_accuracy_d<d>` / `_b<b>` for the task's values only.
@@ -774,11 +778,18 @@ python tests/looped_lm/test_induction.py   # 8 tests
   queries and add up, and a set with a single d and b has none; the same oracle shifted to the answer's own position scores 0, so
   `pred_pos` is what is used.
 - **Parameter counts** match the formula (also with prelude and coda, and heads × head_dim ≠
-  width) and the figures above.
-- **Structure and initialization:** `n_loops = 2` raises; layer counts; standard deviations of
-  the embedding (1/√width by default, or the given value, saved in the config), the projections
-  and the scaled output projections; norm gains 1; no biases; tied head; the logged embedding
+  width) and the figures above, and don't depend on `n_loops`.
+- **Structure and initialization:** `n_loops = 0`, and `n_loops > 1` without a core, are
+  refused; layer counts; standard deviations of the embedding (1/√width by default, or the given
+  value, saved in the config), the projections and the output projections scaled by the
+  effective depth (n_loops 1 and 2); norm gains 1; no biases; tied head; the logged embedding
   norms.
+- **Loops:** `n_loops = 1` equals a frozen copy of the model before looping, bit for bit (the
+  same weights at the same seed, outputs in float32 and bf16 autocast, state_dict keys), and
+  P2 C4 K2 equals P0 C8 K0. `n_loops = 2` and 4 match s₀ = 0, sᵢ₊₁ = core(sᵢ + e) computed by
+  hand. With iteration 1's input replaced by a detached copy, the prelude's output gets exactly
+  the sum of the gradients at the later iterations' core inputs, each nonzero: the prelude gets
+  gradient through every injection. Every parameter gets gradient.
 - **Learning-rate schedule** values at the warm-up, the middle and the end.
 - **Overfitting:** a tiny model reaches a loss below 0.05 on one fixed batch.
 - **Resuming:** a run stopped at step 6 and resumed gives the same losses on steps 7–12 as an

@@ -10,9 +10,11 @@ from ..dataset_generation.vocab import VOCAB
 class ModelConfig:
     """embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (K layers) -> RMSNorm -> head
 
+    The core's weights are shared across its n_loops iterations, with the prelude's output e
+    injected at each: s_0 = 0, s_{i+1} = core(s_i + e).
     width: residual stream size d; num_heads x head_dim: attention size (= width by default)
     mlp_hidden: SwiGLU hidden size m; init_std: std of every weight at initialization except the
-    embedding (the output projections of attention and MLP get init_std / sqrt(2 * num_layers));
+    embedding (the output projections of attention and MLP get init_std / sqrt(2 * effective_depth));
     embed_init_std: std of the (tied) embedding, 0 for 1 / sqrt(width), resolved at construction
     so that the saved config holds the value used."""
     vocab_size: int = VOCAB.size
@@ -38,6 +40,10 @@ class ModelConfig:
                 raise ValueError(f"{k} must be >= 1")
         if min(self.prelude_layers, self.core_layers, self.coda_layers) < 0 or self.num_layers < 1:
             raise ValueError("layer counts must be >= 0, with at least one layer")
+        if self.n_loops < 1:
+            raise ValueError("n_loops must be >= 1")
+        if self.n_loops > 1 and self.core_layers < 1:
+            raise ValueError("n_loops > 1 needs at least one core layer")
         if self.embed_init_std < 0:
             raise ValueError("embed_init_std must be >= 0 (0: 1 / sqrt(width))")
         if self.embed_init_std == 0:
@@ -45,8 +51,14 @@ class ModelConfig:
 
     @property
     def num_layers(self) -> int:
-        """Distinct layers (P + C + K): the depth used to scale the output projections."""
+        """Distinct layers (P + C + K): what the parameter count depends on."""
         return self.prelude_layers + self.core_layers + self.coda_layers
+
+    @property
+    def effective_depth(self) -> int:
+        """Layers applied in a forward pass (P + n_loops * C + K): the depth used to scale the
+        output projections."""
+        return self.prelude_layers + self.n_loops * self.core_layers + self.coda_layers
 
     def expected_num_params(self) -> int:
         """V*d (tied embedding) + d (final norm) + per layer: q, k, v, o + SwiGLU + 2 norm gains."""

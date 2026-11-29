@@ -2,9 +2,11 @@
 
     embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (K layers) -> RMSNorm -> head
 
-The core is a module list applied in a loop, so weight sharing across loops needs no
-restructuring. Only n_loops = 1 is implemented: the model is then P + C + K distinct layers.
-The head is tied to the input embedding.
+The core is one module list applied n_loops times (shared weights), with input injection: e is
+the prelude's output, s_0 = 0 and s_{i+1} = core(s_i + e), so the first iteration sees exactly e
+and n_loops = 1 is the plain stack of P + C + K layers. Every iteration runs over the whole
+sequence with causal attention; gradients flow through all iterations. The head is tied to the
+input embedding.
 """
 import math
 
@@ -18,8 +20,6 @@ from .layers import Block, RMSNorm, RotaryEmbedding
 class LoopedLM(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
-        if config.n_loops != 1:
-            raise NotImplementedError(f"n_loops = {config.n_loops}: only n_loops = 1 is implemented")
         self.config = c = config
 
         def stack(n):
@@ -34,8 +34,9 @@ class LoopedLM(nn.Module):
 
     def reset_parameters(self) -> None:
         """Normal(0, init_std) everywhere except the embedding, Normal(0, embed_init_std); attention
-        and MLP output projections scaled by 1 / sqrt(2 * num_layers); norm gains 1."""
-        std, out_std = self.config.init_std, self.config.init_std / math.sqrt(2 * self.config.num_layers)
+        and MLP output projections scaled by 1 / sqrt(2 * effective_depth) (P + n_loops * C + K);
+        norm gains 1."""
+        std, out_std = self.config.init_std, self.config.init_std / math.sqrt(2 * self.config.effective_depth)
         for name, p in self.named_parameters():
             if name.endswith("norm.weight"):
                 nn.init.ones_(p)
@@ -52,10 +53,13 @@ class LoopedLM(nn.Module):
         if S > self.config.max_positions:
             raise ValueError(f"sequence of {S} tokens, more than max_positions = {self.config.max_positions}")
         cos, sin = self.rotary(S)
-        x = self.embed(tokens)
+        e = self.embed(tokens)
         for block in self.prelude:
-            x = block(x, cos, sin)
-        for _ in range(self.config.n_loops):
+            e = block(e, cos, sin)
+        x = e  # iteration 1: s_0 + e = e
+        for i in range(self.config.n_loops):
+            if i:
+                x = x + e  # input injection
             for block in self.core:
                 x = block(x, cos, sin)
         for block in self.coda:
