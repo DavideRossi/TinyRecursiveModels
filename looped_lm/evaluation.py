@@ -66,6 +66,7 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
     tok = {"tok_kind": kind.cpu().numpy(), "tok_correct": correct.cpu().numpy(),
            "tok_depth": batch["depth"][b, t].cpu().numpy(), "tok_query_index": batch["query_index"][b, t].cpu().numpy()}
     tok["tok_branch_pos"] = branch_positions(b.cpu().numpy(), tok["tok_query_index"], target.cpu().numpy())
+    tok["tok_offset"] = answer_offsets(b.cpu().numpy(), tok["tok_query_index"])
     b, t, logits, target, correct, exact = b[final], t[final], logits[final], target[final], correct[final], exact[final]
     return {"correct": correct.cpu().numpy(), "exact": exact.cpu().numpy(), "level_ok": level_ok, "level_set": level_set,
             "loss": F.cross_entropy(logits, target, reduction="none").cpu().numpy(),
@@ -87,6 +88,19 @@ def branch_positions(rows, queries, targets):
     cs = np.cumsum(is_node)
     before = cs - is_node
     return cs - before[np.maximum.accumulate(np.where(start, np.arange(n), 0))]
+
+
+def answer_offsets(rows, queries):
+    """Per answer token (row-major order, the tokens of a query contiguous), its offset within its
+    query's answer: 0 for the answer's first token. In dfs_sep, branch k starts at offset
+    (k - 1) * 2d and its <bt> is at offset k * 2d - 1."""
+    n = len(rows)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    start = np.ones(n, dtype=bool)
+    start[1:] = (rows[1:] != rows[:-1]) | (queries[1:] != queries[:-1])
+    idx = np.arange(n)
+    return idx - np.maximum.accumulate(np.where(start, idx, 0))
 
 
 def bracket_levels(rows, queries, roles, targets, preds, correct):
@@ -166,10 +180,13 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
     path answers, first_query_token_kinds["d<d>"][kind] per depth of the first queries: n and
     accuracy of the answer tokens of each kind (score_batch: successor, backtrack, branch_start,
     separator), and for dfs_sep first_query_separator_by_position["d<d>"]: n[i - 1] and
-    accuracy[i - 1] of the separators after node i of a branch (i = 1 ... d - 1)."""
+    accuracy[i - 1] of the separators after node i of a branch (i = 1 ... d - 1). For dfs and
+    dfs_sep, also first_query_branch_start_by_offset["d<d>"] and first_query_backtrack_by_offset:
+    the offsets within the answer at which tokens of that kind occur (answer_offsets), with n and
+    accuracy at each."""
     was_training = model.training
     model.eval()
-    tok_keys = ("tok_kind", "tok_correct", "tok_depth", "tok_query_index", "tok_branch_pos")
+    tok_keys = ("tok_kind", "tok_correct", "tok_depth", "tok_query_index", "tok_branch_pos", "tok_offset")
     cols = {k: [] for k in ("correct", "exact", "level_ok", "level_set", "loss", "depth", "branching", "query_index",
                             "chance") + tok_keys}
     for batch in loaded["batches"]:
@@ -232,6 +249,16 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
                 out["first_query_separator_by_position"][f"d{int(d)}"] = {
                     "n": [int(x.sum()) for x in ms],
                     "accuracy": [float(c["tok_correct"][x].mean()) if x.any() else float("nan") for x in ms]}
+        if (c["tok_kind"] == TOKEN_KINDS.index("backtrack")).any():  # dfs and dfs_sep
+            for kind in ("branch_start", "backtrack"):
+                key = f"first_query_{kind}_by_offset"
+                out[key] = {}
+                for d in sorted(set(c["tok_depth"][tf].tolist())):
+                    m = tf & (c["tok_depth"] == d) & (c["tok_kind"] == TOKEN_KINDS.index(kind))
+                    offsets = sorted(set(c["tok_offset"][m].tolist()))
+                    ms = [m & (c["tok_offset"] == o) for o in offsets]
+                    out[key][f"d{int(d)}"] = {"offset": [int(o) for o in offsets], "n": [int(x.sum()) for x in ms],
+                                              "accuracy": [float(c["tok_correct"][x].mean()) for x in ms]}
     out["num_samples"] = loaded["num_samples"]
     out["tokens_mean"] = loaded["tokens_mean"]
     if "tokens_max" in loaded:

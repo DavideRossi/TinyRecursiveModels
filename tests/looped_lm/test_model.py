@@ -306,8 +306,8 @@ def test_frontier_levels():
 def test_dfs_token_kinds():
     """dfs and dfs_sep answers: token accuracy by kind (successor, backtrack, branch_start, and the
     ">" separators of dfs_sep) per depth of the first queries, against kinds recomputed from the
-    query records; an error at one token of each kind lowers that kind only. Direct and frontier
-    answers have no kinds."""
+    query records; an error at one token of each kind lowers that kind only. Branch starts and
+    backtracks also by their offset within the answer. Direct and frontier answers have no kinds."""
     for fmt, kinds_of_fmt in (("dfs", ("successor", "backtrack", "branch_start")),
                               ("dfs_sep", ("successor", "backtrack", "branch_start", "separator"))):
         data = loaded(MULTI.replace(answer_format=fmt, branching=2), 12)
@@ -353,6 +353,23 @@ def test_dfs_token_kinds():
                 assert got[f"d{d}"][kind]["n"] == len(cells)
                 assert abs(got[f"d{d}"][kind]["accuracy"] - (len(cells) - bad) / len(cells)) < 1e-12, (fmt, d, kind)
         assert abs(r["first_query_exact_match"] - (12 - len(kinds_of_fmt)) / 12) < 1e-12, fmt
+        # branch starts and backtracks by their offset within the answer
+        assert pick["branch_start"][1] - q0[pick["branch_start"][0]]["answer_start"] > 0
+        for kind in ("branch_start", "backtrack"):
+            by_off = r[f"first_query_{kind}_by_offset"]
+            for d in sorted({q["depth"] for q in q0}):
+                off = {}
+                for rt, k in kinds.items():
+                    if k == kind and q0[rt[0]]["depth"] == d:
+                        off.setdefault(rt[1] - q0[rt[0]]["answer_start"], []).append(rt)
+                got_d = by_off[f"d{d}"]
+                assert got_d["offset"] == sorted(off), (fmt, kind, d)
+                for o, n, acc in zip(got_d["offset"], got_d["n"], got_d["accuracy"]):
+                    bad = sum(rt in wrong for rt in off[o])
+                    assert n == len(off[o]) and abs(acc - (n - bad) / n) < 1e-12, (fmt, kind, d, o)
+                if fmt == "dfs_sep":  # branch k starts at (k - 1) * 2d, its <bt> at k * 2d - 1
+                    step = 2 * d
+                    assert all(o % step == (0 if kind == "branch_start" else step - 1) for o in off), (kind, d)
         # dfs_sep: separators by the index of the node before them in its branch (1 ... d - 1)
         if fmt == "dfs":
             assert "first_query_separator_by_position" not in r
