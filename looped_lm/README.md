@@ -15,11 +15,12 @@ looped_lm/
   train.py              training loop: python -m looped_lm.train
   curriculum.py         curricula of data stages for train.py (--curriculum)
   configs/              curriculum files (curriculum_depth.json)
+  pipeline.py           the full recipe as a chain of runs: python -m looped_lm.pipeline (§6)
   evaluate.py           evaluation of a checkpoint: python -m looped_lm.evaluate
   diagnostics/          MQAR and induction pretraining, checks of the training stack (§6)
   data/                 written evaluation suites (ignored by git)
-slurm/train_looped_lm.sbatch, slurm/bench_looped_lm.sbatch
-tests/looped_lm/: test_model.py, test_curriculum.py, test_mqar.py, test_induction.py
+slurm/train_looped_lm.sbatch, slurm/bench_looped_lm.sbatch, slurm/pipeline_looped_lm.sh
+tests/looped_lm/: test_model.py, test_curriculum.py, test_mqar.py, test_induction.py, test_pipeline.py
 ```
 
 ## 1. Model (`model/`)
@@ -324,7 +325,9 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
    not found. Add `--only cfg/` to write only the held-out sets of training configs (§2).
    Writing takes a few minutes on the CPU and creates `looped_lm/data/eval_suite/`.
 2. **Benchmark:** `sbatch slurm/bench_looped_lm.sbatch` times L = 2 and L = 16 at width 256 and
-   L = 8 at width 512, each with and without `torch.compile`, 300 steps each.
+   L = 8 at width 512, each with and without `torch.compile`, 300 steps each. `SPECS` sets
+   other models, `"P C K n_loops width"` separated by `;`, and `COMPILES` the modes (see the
+   script).
 3. **Pilot:** L = 8, width 256, 50,000 steps, evaluated every 1,000 steps:
    ```bash
    RUN_NAME=pilot_L8_w256_s0 DEPTH=8 WIDTH=256 SEED=0 sbatch slurm/train_looped_lm.sbatch \
@@ -351,7 +354,10 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
 (width W gives W/64 heads of 64 and m = 11W/4), passes any further arguments to `looped_lm.train`,
 and logs to wandb offline unless `WANDB_API_KEY` is set (`wandb sync <run>/wandb/offline-run-*`
 later). Slurm signals it 5 minutes before the time limit (12 h by default); the run saves its
-checkpoint and stops, and **submitting the same command again resumes it**.
+checkpoint and stops, and **submitting the same command again resumes it**. A run stopped that
+way before its end exits with status 5, so the job fails and a job chained after it with
+`--dependency=afterok` doesn't start from an unfinished run. The full recipe for one model and
+seed is a chain of such jobs: `slurm/pipeline_looped_lm.sh` (§6, "Pipeline").
 
 ## 5. Throughput (measured)
 
@@ -699,6 +705,45 @@ distance limit on branch starts is recorded as a property of explicit traces: th
 with the search, and the step that must look back to the query fails once the trace is longer
 than any seen in training.
 
+### Pipeline
+
+`looped_lm/pipeline.py` holds the full recipe for one model config and seed: four runs, each
+from the previous one's weights, with the settings of the L8 baseline runs.
+
+| stage | run | data | length, gate | the next stage starts from |
+|---|---|---|---|---|
+| `p1` | phase 1 | `induction_long.json` | 10,000 steps, cosine; gate at step 6,000: supervised-token accuracy > 0.9 | `model_step_10000.pt` |
+| `p2` | phase 2 | `diag_lookup_long.json` | 10,000 steps, cosine; gate at step 500: first-query accuracy > 0.5; evaluation every 500 steps | `model_step_10000.pt` |
+| `st1` | curriculum stage 1, direct format | `train.json`, depth 1 | until the stage passes (at most 10,000 steps), constant lr | `ckpt_latest.pt` (the weights that passed) |
+| `dfssep` | depth curriculum, dfs_sep | `train.json`, d1 → d1-8 | until the last stage passes (at most 10,000 steps per stage) | — |
+
+Every stage uses lr 3e-4 and `--compile true`. Run names are `NAME_<stage>_s<SEED>`.
+`slurm/pipeline_looped_lm.sh` submits the stages still to run as a chain of
+`train_looped_lm.sbatch` jobs, each starting when the previous one succeeded, then a small CPU
+job that writes the record. From the repo root, on the login node:
+
+```bash
+slurm/pipeline_looped_lm.sh loop_P2C4K2_n4 0 --prelude_layers 2 --core_layers 4 --coda_layers 2 --n_loops 4
+slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
+```
+
+- **Model options** go to every stage. Width 256 by default; set `WIDTH` for another, as for
+  `train_looped_lm.sbatch`.
+- **Failures:** a failed gate (exit status 3), a curriculum stage at its step limit (4), an
+  interrupted run (5) or a crash fails its job, and the jobs after it are cancelled
+  (`--kill-on-invalid-dep=yes`). The record job runs in any case.
+- **Resuming:** submitting the same command again skips the stages that are done and resumes an
+  interrupted one from its checkpoint. After a failed gate or curriculum it submits nothing.
+- **Record:** `python -m looped_lm.pipeline status NAME SEED` prints each stage's state (done,
+  incomplete, not started, gate failed, curriculum failed, or `steps_cap`: still in the
+  curriculum at the run's last step), with the gate values and the steps of each curriculum
+  stage. It writes `checkpoints/looped_lm/NAME_s<SEED>_pipeline.json`: the overall status
+  (`not_started`, `in_progress`, `completed`, `failed`), the failed stage, every stage's state
+  and the model config. `plan` prints the stages still to run.
+- **Time limits:** `TIME_P1`, `TIME_P2`, `TIME_ST1`, `TIME_DFSSEP` (default 3, 3, 3 and 8 hours).
+- `looped_lm/pipeline.py` uses only the standard library, so the script runs it with the login
+  node's `python3` (`PYTHON` overrides it).
+
 ## 7. Tests
 
 ```bash
@@ -706,7 +751,17 @@ python tests/looped_lm/test_model.py       # 15 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 7 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 8 tests
+python tests/looped_lm/test_pipeline.py    # 3 tests
 ```
+
+- **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
+  settings, each from the previous stage's checkpoint, and every stage's options parse with
+  train.py's and name existing files. On run directories built stage by stage: the plan starts
+  at the first stage not done (an interrupted one included), stops at a failed gate, a failed
+  curriculum or a curriculum still running at the step cap, and is empty when every stage is
+  done (a completed curriculum without its checkpoint is not done); the record has the overall
+  status, the failed stage, the gate values and the curriculum steps. A run stopped by SIGUSR1
+  before its end exits with status 5 and resumes from its checkpoint when started again.
 
 - **Curriculum:** the depth curriculum's stages are train.json with only the depth changed,
   with half the probability on the depths new in each stage and half on the earlier ones,

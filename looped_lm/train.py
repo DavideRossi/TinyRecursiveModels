@@ -15,7 +15,8 @@ task the accuracy on supervised tokens (--gate_enforce false: only record it). W
 FILE (looped_lm/curriculum.py), the data go through the file's stages, each a set of overrides of
 --data_config, advancing when a held-out check passes; the run ends when the last stage passes,
 or with exit status 4 when a stage reaches its step limit (curriculum.json in the run directory). SIGUSR1 or SIGTERM (Slurm's time limit, see slurm/train_looped_lm.sbatch) saves a
-checkpoint and stops.
+checkpoint and stops, with exit status 5 if the run hadn't ended, so that a Slurm job chained
+with --dependency=afterok doesn't start from an unfinished run.
 """
 import argparse
 import dataclasses
@@ -42,6 +43,7 @@ from .objective import loss_and_stats, pad_to_multiple, to_device
 
 GATE_FAILED = 3  # exit status of a run stopped by its gate
 CURRICULUM_FAILED = 4  # exit status of a run whose curriculum stage reached its step limit
+INTERRUPTED = 5  # exit status of a run stopped by a signal before its end (resume by starting it again)
 DEFAULT_EVAL_SETS = ("grid/d1_b1,grid/d2_b2,grid/d4_b2,grid/d8_b1,grid/d8_b4,grid/d16_b4,"
                      "mixed/q4_in_distribution")
 
@@ -500,8 +502,10 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             signal.signal(s, h)
         if logger is not None:
             logger.finish()
+    finished = step >= cfg.steps or (cstate is not None and cstate["status"] != "running")
     result = {"step": step, "losses": losses, "gate_failed": gate_failed,
-              "curriculum": cstate["status"] if cstate is not None else None}
+              "curriculum": cstate["status"] if cstate is not None else None,
+              "interrupted": bool(stop.requested) and not finished and not gate_failed}
     if bench:
         skip = min(30, len(step_times) // 3)
         st, wt = step_times[skip:], waits[skip:]
@@ -548,6 +552,8 @@ def main(argv=None):
         return GATE_FAILED
     if result.get("curriculum") == "failed":
         return CURRICULUM_FAILED
+    if result.get("interrupted"):
+        return INTERRUPTED
 
 
 if __name__ == "__main__":
