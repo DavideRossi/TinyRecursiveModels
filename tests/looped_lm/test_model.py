@@ -315,18 +315,24 @@ def test_dfs_token_kinds():
         tok = batch["tokens"]
         q0 = [qs[0] for qs in batch["queries"]]
         kinds = {}  # (row, position) -> kind, first queries only
+        sep_pos = {}  # (row, position) of a ">" -> the index within its branch of the node before it
         for r, q in enumerate(q0):
+            nodes = 0
             for t in range(q["answer_start"], q["answer_end"]):
                 if int(tok[r, t]) == BACKTRACK:
                     kinds[(r, t)] = "backtrack"
+                    nodes = 0
                 elif int(tok[r, t]) == ARROW:
                     kinds[(r, t)] = "separator"
+                    sep_pos[(r, t)] = nodes
                 elif t == q["answer_start"] or int(tok[r, t - 1]) == BACKTRACK:
                     kinds[(r, t)] = "branch_start"
                 else:
                     kinds[(r, t)] = "successor"
                     if fmt == "dfs_sep":
                         assert int(tok[r, t - 1]) == ARROW
+                if int(tok[r, t]) not in (BACKTRACK, ARROW):
+                    nodes += 1
         assert set(kinds.values()) == set(kinds_of_fmt), fmt
         pick = {}
         for kind in kinds_of_fmt:
@@ -347,6 +353,20 @@ def test_dfs_token_kinds():
                 assert got[f"d{d}"][kind]["n"] == len(cells)
                 assert abs(got[f"d{d}"][kind]["accuracy"] - (len(cells) - bad) / len(cells)) < 1e-12, (fmt, d, kind)
         assert abs(r["first_query_exact_match"] - (12 - len(kinds_of_fmt)) / 12) < 1e-12, fmt
+        # dfs_sep: separators by the index of the node before them in its branch (1 ... d - 1)
+        if fmt == "dfs":
+            assert "first_query_separator_by_position" not in r
+            continue
+        by_pos = r["first_query_separator_by_position"]
+        assert sep_pos[pick["separator"]] >= 1
+        for d in sorted({q["depth"] for q in q0}):
+            cells = [rt for rt in sep_pos if q0[rt[0]]["depth"] == d]
+            assert len(by_pos[f"d{d}"]["n"]) == (d - 1 if cells else 0)
+            for i in range(1, d):
+                at = [rt for rt in cells if sep_pos[rt] == i]
+                assert by_pos[f"d{d}"]["n"][i - 1] == len(at) > 0
+                bad = sum(rt in wrong for rt in at)
+                assert abs(by_pos[f"d{d}"]["accuracy"][i - 1] - (len(at) - bad) / len(at)) < 1e-12, (d, i)
     for fmt in ("direct", "frontier"):
         assert "first_query_token_kinds" not in evaluate_set(NextTokenOracle(offset=1),
                                                              loaded(MULTI.replace(answer_format=fmt), 4), "cpu")

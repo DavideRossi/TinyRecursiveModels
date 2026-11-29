@@ -23,7 +23,7 @@ from .evaluation import evaluate_set, find_sets, load_set
 from .model import LoopedLM, ModelConfig
 
 CSV_FIELDS = ("set", "depth", "branching", "n", "correct", "accuracy", "ci_low", "ci_high", "chance", "loss",
-              "num_samples", "tokens_mean", "first_query_n", "first_query_accuracy", "first_query_ci_low",
+              "num_samples", "tokens_mean", "tokens_max", "first_query_n", "first_query_accuracy", "first_query_ci_low",
               "first_query_ci_high", "first_query_chance")
 
 
@@ -70,6 +70,7 @@ def main(argv=None):
         results[name] = r
         print(f"{name:28s} acc {r['accuracy']:.4f} [{r['ci_low']:.4f}, {r['ci_high']:.4f}]  n {r['n']:6d}  "
               f"chance {r['chance']:.4f}  loss {r['loss']:.4f}  first query {r['first_query_accuracy']:.4f}  "
+              f"exact {r['first_query_exact_match']:.4f}  tokens {r['tokens_mean']:.0f} (max {r['tokens_max']})  "
               f"({time.time() - t0:.1f} s)", flush=True)
 
     out_dir = a.out or os.path.join(os.path.dirname(path), "eval")

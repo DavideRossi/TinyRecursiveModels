@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from .dataset_generation.dataset import collate, to_item
 from .dataset_generation.storage import StoredSet
-from .dataset_generation.vocab import ARROW, BACKTRACK, OPEN
+from .dataset_generation.vocab import ARROW, BACKTRACK, CLOSE, OPEN
 from .objective import ANSWER_ROLES, MAX_DEPTH, ROLE_FINAL, query_exact, to_device
 
 ROLE_INTERMEDIATE, ROLE_BACKTRACK = 2, 4
@@ -65,11 +65,28 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
                        torch.where(tokens[b, t] == ARROW, 3, torch.where(starts, 2, 0)))
     tok = {"tok_kind": kind.cpu().numpy(), "tok_correct": correct.cpu().numpy(),
            "tok_depth": batch["depth"][b, t].cpu().numpy(), "tok_query_index": batch["query_index"][b, t].cpu().numpy()}
+    tok["tok_branch_pos"] = branch_positions(b.cpu().numpy(), tok["tok_query_index"], target.cpu().numpy())
     b, t, logits, target, correct, exact = b[final], t[final], logits[final], target[final], correct[final], exact[final]
     return {"correct": correct.cpu().numpy(), "exact": exact.cpu().numpy(), "level_ok": level_ok, "level_set": level_set,
             "loss": F.cross_entropy(logits, target, reduction="none").cpu().numpy(),
             "depth": batch["depth"][b, t].cpu().numpy(), "branching": batch["branching"][b, t].cpu().numpy(),
             "query_index": batch["query_index"][b, t].cpu().numpy(), "row": b.cpu().numpy(), **tok}
+
+
+def branch_positions(rows, queries, targets):
+    """Per answer token (row-major order, the tokens of a query contiguous), its position within
+    the current branch of a dfs or dfs_sep answer: for a node its level (1 = the branch's first
+    node), for ">" and "<bt>" the level of the node before it. A branch starts at the answer's
+    first token and after each <bt>."""
+    n = len(rows)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    is_node = ~np.isin(targets, (ARROW, BACKTRACK, OPEN, CLOSE))
+    start = np.ones(n, dtype=bool)
+    start[1:] = (rows[1:] != rows[:-1]) | (queries[1:] != queries[:-1]) | (targets[:-1] == BACKTRACK)
+    cs = np.cumsum(is_node)
+    before = cs - is_node
+    return cs - before[np.maximum.accumulate(np.where(start, np.arange(n), 0))]
 
 
 def bracket_levels(rows, queries, roles, targets, preds, correct):
@@ -128,7 +145,8 @@ def load_set(path: str, num: Optional[int] = None, max_tokens: int = 131072) -> 
         batch["num_targets"] = torch.tensor([recs[i]["num_targets"] for i in g])
         batches.append(batch)
     return {"name": path, "config": st.config, "batches": batches, "num_samples": n,
-            "tokens_mean": float(np.mean([len(r["tokens"]) for r in recs]))}
+            "tokens_mean": float(np.mean([len(r["tokens"]) for r in recs])),
+            "tokens_max": int(max(len(r["tokens"]) for r in recs))}
 
 
 @torch.no_grad()
@@ -146,10 +164,12 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
     (bracket level k entirely right under teacher forcing), level_set[k - 1] (its nodes right as a
     set, in any order) and final (the final selection, given the correct brackets). For dfs and
     path answers, first_query_token_kinds["d<d>"][kind] per depth of the first queries: n and
-    accuracy of the answer tokens of each kind (score_batch: successor, backtrack, branch_start)."""
+    accuracy of the answer tokens of each kind (score_batch: successor, backtrack, branch_start,
+    separator), and for dfs_sep first_query_separator_by_position["d<d>"]: n[i - 1] and
+    accuracy[i - 1] of the separators after node i of a branch (i = 1 ... d - 1)."""
     was_training = model.training
     model.eval()
-    tok_keys = ("tok_kind", "tok_correct", "tok_depth", "tok_query_index")
+    tok_keys = ("tok_kind", "tok_correct", "tok_depth", "tok_query_index", "tok_branch_pos")
     cols = {k: [] for k in ("correct", "exact", "level_ok", "level_set", "loss", "depth", "branching", "query_index",
                             "chance") + tok_keys}
     for batch in loaded["batches"]:
@@ -203,8 +223,19 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
                 if m.any():
                     entry[kind] = {"n": int(m.sum()), "accuracy": float(c["tok_correct"][m].mean())}
             out["first_query_token_kinds"][f"d{int(d)}"] = entry
+        if (c["tok_kind"] == TOKEN_KINDS.index("separator")).any():
+            out["first_query_separator_by_position"] = {}
+            for d in sorted(set(c["tok_depth"][tf].tolist())):
+                m = tf & (c["tok_depth"] == d) & (c["tok_kind"] == TOKEN_KINDS.index("separator"))
+                pos = range(1, int(c["tok_branch_pos"][m].max()) + 1) if m.any() else []
+                ms = [m & (c["tok_branch_pos"] == i) for i in pos]
+                out["first_query_separator_by_position"][f"d{int(d)}"] = {
+                    "n": [int(x.sum()) for x in ms],
+                    "accuracy": [float(c["tok_correct"][x].mean()) if x.any() else float("nan") for x in ms]}
     out["num_samples"] = loaded["num_samples"]
     out["tokens_mean"] = loaded["tokens_mean"]
+    if "tokens_max" in loaded:
+        out["tokens_max"] = loaded["tokens_max"]
     if by_db is None:
         by_db = loaded["config"].num_queries.max > 1
     if by_db:

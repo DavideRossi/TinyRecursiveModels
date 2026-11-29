@@ -278,6 +278,12 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
     in canonical order.
   dfs answers average 1,060 tokens per train.json sample (at most about 1,630), as the direct format;
   dfs_sep adds about 15 (at most about 1,660).
+- **Separator by position** (dfs_sep; `first_query_separator_by_position["d<d>"]`): `n` and
+  `accuracy` of the `>` after node i of a branch, i = 1 … d − 1 (lists indexed i − 1). Errors
+  only past the training depths point to counting; errors spread over all i, to the check of
+  whether the node has a successor.
+- **Lengths:** `tokens_mean` and `tokens_max` per set (also printed), to compare with the
+  longest training samples (position extrapolation versus depth).
 - **Output:** `<run>/eval/<checkpoint>_step<N>.json` (all results, configs and paths) and `.csv`
   (one row per set, plus one per (d, b) with the `depth` and `branching` columns filled), for
   comparing runs in a notebook. `--out` changes the directory.
@@ -606,6 +612,34 @@ RUN_NAME=dfs_sep_L8_s0 ... --curriculum looped_lm/configs/curriculum_depth.json 
     --eval_suite looped_lm/data/eval_suite_dfs_sep --init_from checkpoints/looped_lm/s1_L8_s0/model_step_N.pt
 ```
 
+**Result (L8 seeds 0–2): every stage passed**, in 6,000–7,000 steps in total.
+
+| stage | s0 | s1 | s2 |
+|---|---|---|---|
+| d1 | 4,000 | 3,500 | 2,500 |
+| d1-2 | 1,750 | 1,500 | 1,250 |
+| d1-4 | 1,000 | 250 | 2,000 |
+| d1-8 | 250 | 750 | 1,000 |
+
+- **Final first-query exact match:** 0.90–0.96 at every depth 1–8. On the grid, 0.86–1.00 at
+  b1 and b2 at every depth, but 0.62–0.84 at b4, d1 included (already 0.70–0.72 at the d1
+  advance). The b4 errors are branch starts (0.94–0.98 at the end; every other kind ≥ 0.98):
+  choosing the source's next child, not depth.
+- **The separator fixed the successor.** At the d1 advance, before any depth-2 data, successors
+  were already at 0.32 / 0.92 / 0.95 at d2 (plain dfs from the same checkpoints: 0.000), and at
+  0.99–1.00 at every depth from the d1-2 advance on: with the `>` given, the model copies the
+  successor without training on it.
+- **The separator is the new bottleneck: first by counting.** At the d1-2 advance, separator
+  accuracy at depth d was 1/(d − 1) in all three runs (d3 0.50, d4 0.33, d6 0.20, d8 0.14): the
+  first `>` of a branch right, every later one replaced by `<bt>`, a branch length of 2 learned
+  as a count. The count also overrode depth 1 (backtracks at d1 down to 0.38, d1 exact match
+  0.52). At the d1-4 advance one run counted to 4 (d6 0.60 = 3/5, d8 0.43 = 3/7), the other two
+  were above the counting values. At the end, separators and backtracks were at 0.98–1.00 at
+  every depth.
+
+The open question is whether the final models check for a successor or count to at most 8: the
+depth-generalization test evaluates them on grid cells at d12, d16, d24 and d32.
+
 ## 7. Tests
 
 ```bash
@@ -673,7 +707,8 @@ python tests/looped_lm/test_induction.py   # 8 tests
 - **Token kinds (dfs, dfs_sep):** token accuracy by kind and depth matches kinds recomputed from
   the query records, and one error at a `<bt>`, one at a branch start, one at a successor and
   (dfs_sep) one at a `>` each lower their own kind only; in dfs_sep every successor follows a
-  `>`; direct and frontier answers have no kinds.
+  `>`; separator accuracy by position within the branch matches positions recomputed from the
+  answers, the error lowering its own position only; direct and frontier answers have no kinds.
 - **Evaluation:** with an oracle stub whose hidden state at position p encodes the token at
   p + 1, every answer is correct, chance and the Wilson interval are right, and the (d, b)
   breakdown adds up; the first-query results by depth and by branching count each value's first
