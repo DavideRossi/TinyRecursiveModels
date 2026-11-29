@@ -282,6 +282,11 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
   `accuracy` of the `>` after node i of a branch, i = 1 … d − 1 (lists indexed i − 1). Errors
   only past the training depths point to counting; errors spread over all i, to the check of
   whether the node has a successor.
+- **Branch starts and backtracks by offset** (dfs, dfs_sep;
+  `first_query_branch_start_by_offset["d<d>"]`, `first_query_backtrack_by_offset`): `offset`,
+  `n` and `accuracy` at each offset within the answer (0 = its first token) where a token of that
+  kind occurs. In dfs_sep, branch k starts at (k − 1)·2d and its `<bt>` is at k·2d − 1; the
+  latest branch start in training is at 48 (d8 b4, branch 4).
 - **Lengths:** `tokens_mean` and `tokens_max` per set (also printed), to compare with the
   longest training samples (position extrapolation versus depth).
 - **Output:** `<run>/eval/<checkpoint>_step<N>.json` (all results, configs and paths) and `.csv`
@@ -637,8 +642,59 @@ RUN_NAME=dfs_sep_L8_s0 ... --curriculum looped_lm/configs/curriculum_depth.json 
   were above the counting values. At the end, separators and backtracks were at 0.98–1.00 at
   every depth.
 
-The open question is whether the final models check for a successor or count to at most 8: the
-depth-generalization test evaluates them on grid cells at d12, d16, d24 and d32.
+**Depth generalization** (the final checkpoints on the grid at d12, d16, d24 and d32, b1, b2 and
+b4; 1,000 samples per cell, first queries). The longest training samples were 1,706 / 1,700 /
+1,686 tokens (s0 / s1 / s2, from a replay of each run's stream).
+
+| cell | b1 | b2 | b4 | tokens mean / max (b1, b2, b4) |
+|---|---|---|---|---|
+| d12 | 0.89–0.97 | 0.85–0.94 | 0.45–0.56 | 1,573 / 1,573, 1,585 / 1,597, 1,609 / 1,645 |
+| d16 | 0.86–0.95 | 0.79–0.87 | 0.22–0.41 | 1,581 / 1,581, 1,597 / 1,613, 1,629 / 1,677 |
+| d24 | 0.81–0.87 | 0.68–0.76 | 0.21–0.34 | 1,597 / 1,597, 1,619 / 1,645, 1,669 / 1,741 |
+| d32 | 0.73–0.78 | 0.39–0.42 | 0.18–0.19 | 1,613 / 1,613, 1,643 / 1,677, 1,709 / 1,805 |
+
+(exact match, range over the three runs). Only d24 b4 and d32 b4 have samples longer than any
+in training.
+
+- **The model checks for a successor; it doesn't count.** Separator accuracy is flat over the
+  position within the branch, 1 to 31: after nodes 1–7 (the training range) 0.996 / 0.999 /
+  0.998, after nodes 8–31 0.993 / 0.989 / 0.998; no position below 0.979 in any cell.
+  Successors are at 0.98–1.00 in every cell.
+- **b1 declines by accumulation.** A b1 answer has only successors and separators (63 tokens at
+  d32); per-token errors of about 0.5% compound to the observed exact match (s0 d32 b1: product
+  of the per-token accuracies 0.72, measured 0.736).
+- **Branch starts have a hard limit on their offset within the answer**, the same in all three
+  runs: at offsets up to 48, the training maximum, they stay usable; at every offset from 64 on
+  they fail (0.00–0.09), at any depth and branching.
+
+  | branch start | offsets ≤ 48 | offsets ≥ 64 |
+  |---|---|---|
+  | s0 | 0.70–0.99 | 0.00–0.09 |
+  | s1 | 0.74–0.99 | 0.00–0.01 |
+  | s2 | 0.64–0.99 (but 0.11–0.14 at d16 b4 and d24 b4) | 0.00–0.02 |
+
+  d32 b2 shows it within the training lengths: its second branch start, at offset 64, is at
+  0.07 / 0.00 / 0.01, while d24 b2's, at 48, is at 0.94 / 0.94 / 0.87. d12 b4's fourth branch
+  start, at offset 72, fails (0.00 in all runs) though the previous branch start is only 24
+  tokens back: the limit is the distance from the start of the answer (the query, where the
+  source is), not from the previous branch. Below 48, later branches are harder at the same
+  offset (offset 48: 0.70 / 0.74 / 0.64 as d12 b4's third branch, 0.94 / 0.94 / 0.87 as d24
+  b2's second). s2 also fails earlier at b4 (offset 32 at d16 b4: 0.11, against 0.99 at d16
+  b2), so offset isn't the only factor there.
+- **Backtracks depend on the run.** s1: ≥ 0.99 at every offset. s0: a gradual decline, 0.94–0.96 at
+  offset 63 and 0.77–0.81 from 71 on. s2: the same cutoff as its branch starts, 0.83–0.84 at
+  63, 0.14 at 71, 0.00–0.05 from 95 on. A backtrack depends only on the node just written (it
+  has no successor and isn't a target, which takes a look at the target list) and not on
+  anything earlier in the answer, and s1 shows it needn't degrade with distance.
+- **Exact match is explained by these limits.** With every branch start past offset 48 failing
+  and the target branch uniform among the b branches, the predicted exact match is 0.65 at d32
+  b2 (observed 0.66–0.69), 0.79 at d12 b4 (0.74–0.80), 0.62 at d16 and d24 b4 (0.62–0.65; s2
+  0.43) and 0.35 at d32 b4 (0.39–0.41).
+
+**No fix for now.** Within depths 1–8 the dfs_sep model is the chain-of-thought baseline. The
+distance limit on branch starts is recorded as a property of explicit traces: the trace grows
+with the search, and the step that must look back to the query fails once the trace is longer
+than any seen in training.
 
 ## 7. Tests
 
@@ -708,7 +764,10 @@ python tests/looped_lm/test_induction.py   # 8 tests
   the query records, and one error at a `<bt>`, one at a branch start, one at a successor and
   (dfs_sep) one at a `>` each lower their own kind only; in dfs_sep every successor follows a
   `>`; separator accuracy by position within the branch matches positions recomputed from the
-  answers, the error lowering its own position only; direct and frontier answers have no kinds.
+  answers, the error lowering its own position only; branch starts and backtracks by offset
+  within the answer match offsets recomputed from the query records (in dfs_sep, branch starts
+  at multiples of 2d, backtracks at 2d − 1 past them), the errors lowering their own offsets
+  only; direct and frontier answers have no kinds.
 - **Evaluation:** with an oracle stub whose hidden state at position p encodes the token at
   p + 1, every answer is correct, chance and the Wilson interval are right, and the (d, b)
   breakdown adds up; the first-query results by depth and by branching count each value's first
