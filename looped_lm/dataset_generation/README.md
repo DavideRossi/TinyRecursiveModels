@@ -46,6 +46,7 @@ Q: n11 ? n14 <eos>                                                   direct
 Q: n11 ? n23 n32 n14 <eos>                                           path
 Q: n11 ? [ n7 n23 n8 ] [ n27 n32 n24 ] [ n19 n14 n39 ] n14 <eos>     frontier
 Q: n11 ? n7 n27 n19 <bt> n23 n32 n14 <eos>                           dfs
+Q: n11 ? n7 > n27 > n19 <bt> n23 > n32 > n14 <eos>                   dfs_sep
 ```
 
 The queried source `n11` has three branches of three edges each:
@@ -254,7 +255,7 @@ Vocabulary (`vocab.json`, the same for every set): 11 special tokens, then the n
 | 0 | `<pad>` | padding (collate) |
 | 1 | `<bos>` | start of sample |
 | 2 | `<eos>` | after the last answer |
-| 3 | `>` | edge: `src > dst` (arrow syntax) |
+| 3 | `>` | edge: `src > dst` (arrow syntax); between the nodes of a branch (dfs_sep) |
 | 4 | `T:` | starts the target list |
 | 5 | `Q:` | starts a query |
 | 6 | `?` | ends the query prompt; the answer follows (arrow syntax) |
@@ -301,6 +302,7 @@ at level l of branch k (level 1 = first node after the source; level d = the end
 | `path` | the target branch's nodes, levels 1 … d (the last is `t`) | d |
 | `frontier` | for each level l = 1 … d: `[ b_1[l] … b_b[l] ]`; then `t` | d·(b + 2) + 1 |
 | `dfs` | branches in canonical order. A dead-end branch is written out in full (levels 1 … d), then `<bt>`. The target branch is written out (its last node is `t`), and the answer stops there. | k·(d + 1) + d, where k = dead-end branches before the target branch |
+| `dfs_sep` | `dfs` with the nodes of a branch joined by `>`: `b_1[1] > … > b_1[d] <bt> … > t` (arrow syntax only) | k·2d + 2d − 1 |
 
 **Frontier.** Every hop is written out explicitly. The last bracket holds the target and the
 b − 1 dead ends, so the final token is a pure selection among the last bracket. Nodes keep their
@@ -309,9 +311,13 @@ branch's rank at every level.
 **DFS.** Branches after the target branch are never visited. With the target branch first, the
 dfs answer is the same as the path answer.
 
+**dfs_sep.** Each successor is predicted right after a (node, `>`) pair, the pattern of an edge
+`x > t`, so it is found by the lookup of a query (§6). The `>` tokens have role 3 (bracket) and
+are in the loss: writing `>` instead of `<bt>` or the end token says the node has a successor.
+
 After every answer, the model must produce `;`, or `<eos>` after the last query. That token is
 in the loss, so the model learns to signal that an answer is complete (variable length in
-`path`, `frontier` and `dfs`).
+`path`, `frontier`, `dfs` and `dfs_sep`).
 
 ## 8. What a sample contains
 
@@ -359,7 +365,7 @@ compare the argmax at `pred_pos[t]` with `tokens[t]` wherever `role == 1`.
 | `trim_edges` | `null` | | `fixed` only: the budget the distractors are trimmed to, if smaller than the edge count; the rest is padding. Used by the companion sets B (§12) |
 | `edge_order` | `"random"` | | `random`, `reverse` or `forward` (§3) |
 | `targets_position` | `"after"` | | `after` or `before` the edges |
-| `answer_format` | `"direct"` | | `direct`, `path`, `frontier`, `dfs` or `copy` (§7) |
+| `answer_format` | `"direct"` | | `direct`, `path`, `frontier`, `dfs`, `dfs_sep` or `copy` (§7) |
 | `syntax` | `"arrow"` | | `arrow` (`s > d`, `Q: x ?`) or `pair` (`s d ;`, `Q: x`; needs `targets_position="after"`) (§6) |
 | `pool_size` | 2048 | | names are drawn from `n0 … n{pool_size−1}` |
 

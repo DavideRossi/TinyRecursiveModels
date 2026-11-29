@@ -209,9 +209,9 @@ cross-entropy on final answers), `eval/<set>/chance`, `eval/<set>/n`, and
 for sets that mix depths (branchings) `eval/<set>/first_query_accuracy_d<d>` (`_b<b>`), and
 `eval/<set>/exact_match` / `first_query_exact_match` (with `_d<d>` for sets mixing depths), and
 for frontier answers `eval/<set>/first_query_level<k>`, `_level<k>_set` and `_final` (§3; with
-`d<d>_` before `level` for sets mixing depths), and for dfs and path answers
-`eval/<set>/first_query_successor`, `_backtrack`, `_branch_start` (with `d<d>_` for sets mixing
-depths). **Watch the loss as well
+`d<d>_` before `level` for sets mixing depths), and for dfs, dfs_sep and path answers
+`eval/<set>/first_query_successor`, `_backtrack`, `_branch_start` and (dfs_sep) `_separator`
+(with `d<d>_` for sets mixing depths). **Watch the loss as well
 as the accuracy:** on these tasks accuracy can sit at chance and then jump, and the loss usually
 moves first. The run fails at start if a set is missing (write the suite first, §4). At step 0
 and at every evaluation it also logs the mean and maximum L2 norm of the embedding rows, over
@@ -268,13 +268,16 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
   Answers are d·(b + 2) + 1 tokens plus the end token: 7 at d1 b4, 25 at d4 b4, 49 at d8 b4.
   Samples of train.json are 5% longer than in the direct format (1,112 tokens on average at
   depths 1–8, at most about 1,700).
-- **Token kinds** (dfs and path answers; `first_query_token_kinds` in the JSON, per depth of the
-  first queries). Accuracy of the answer tokens of each kind, under teacher forcing:
-  - `successor`: the successor of the token just written, the final answer included;
+- **Token kinds** (dfs, dfs_sep and path answers; `first_query_token_kinds` in the JSON, per depth
+  of the first queries). Accuracy of the answer tokens of each kind, under teacher forcing:
+  - `successor`: the successor of the node just written, the final answer included (in dfs_sep,
+    the token after a `>`);
+  - `separator` (dfs_sep): `>` after a node that has a successor;
   - `backtrack`: `<bt>` after a dead end (it is a dead end, not a target);
   - `branch_start`: the answer's first token or the token after `<bt>`, the source's next child
     in canonical order.
-  dfs answers average 1,060 tokens per train.json sample (at most about 1,630), as the direct format.
+  dfs answers average 1,060 tokens per train.json sample (at most about 1,630), as the direct format;
+  dfs_sep adds about 15 (at most about 1,660).
 - **Output:** `<run>/eval/<checkpoint>_step<N>.json` (all results, configs and paths) and `.csv`
   (one row per set, plus one per (d, b) with the `depth` and `branching` columns filled), for
   comparing runs in a notebook. `--out` changes the directory.
@@ -578,6 +581,31 @@ Each dfs token is the successor of the token just written, a `<bt>` at a dead en
 check), or the source's next child after the one tried before. None needs counting. The token
 kinds (§3) show which step fails.
 
+**Result (L8 seeds 0–2, from the same stage-1 checkpoints).** Stage 1 passed at steps 2,500,
+3,500 and 2,500; stage 2 failed in all three (depth-2 first-query exact match 0.045–0.059 after
+10,000 steps; 0 at depths 3–8). **The failing step is the successor.** At depth 2, the final
+checkpoints had branch starts (the source's children, in order) at 0.96–0.99 and backtracks at
+1.00, but successors at 0.055–0.060; at the stage-1 checkpoints successors were at exactly 0
+(the depth-1 habit: a branch ends after one node). On grid d2_b1, where the successor is the
+final answer, it reached 0.085–0.120, about chance (0.125): the model learned that the last
+node is a target, not which one. The model finds a node's children only when that node is the
+queried one, which is also the step that fails in the direct format (the intermediate node is
+internal) and in the frontier format (level 2 starts from the nodes of level 1).
+
+**dfs_sep**, the same curriculum, from the same stage-1 checkpoints: the dfs answer with the
+nodes of a branch joined by `>` (`c1 > x1 > x2 <bt> c2 > x3 > t`; branch starts after `<bt>`
+unchanged). Rationale: every successor is then predicted right after a (node, `>`) pair, the
+same pattern as an edge, which is the lookup phase 1 trained ("match the last pair, copy the
+next token"), and the lookup of a query (`Q: x ?` mirrors `x > t`). In plain dfs the model
+stands on the node itself, and matching that single token finds `c > x` and copies `>`, not x.
+
+```bash
+python -m looped_lm.dataset_generation.cli write --suite looped_lm/dataset_generation/configs/eval_suite.json \
+    --answer_format dfs_sep --only grid/ cfg/train --check       # -> looped_lm/data/eval_suite_dfs_sep
+RUN_NAME=dfs_sep_L8_s0 ... --curriculum looped_lm/configs/curriculum_depth.json --answer_format dfs_sep \
+    --eval_suite looped_lm/data/eval_suite_dfs_sep --init_from checkpoints/looped_lm/s1_L8_s0/model_step_N.pt
+```
+
 ## 7. Tests
 
 ```bash
@@ -642,9 +670,10 @@ python tests/looped_lm/test_induction.py   # 8 tests
   set is right; with a wrong node at level 2, level 2 is wrong, set included; every other level
   and the final selection stay right, and exact match fails for both queries; a clean oracle
   gets every level; the direct format has no levels.
-- **Token kinds (dfs):** token accuracy by kind and depth matches kinds recomputed from the
-  query records, and one error at a `<bt>`, one at a branch start and one at a successor each
-  lower their own kind only; direct and frontier answers have no kinds.
+- **Token kinds (dfs, dfs_sep):** token accuracy by kind and depth matches kinds recomputed from
+  the query records, and one error at a `<bt>`, one at a branch start, one at a successor and
+  (dfs_sep) one at a `>` each lower their own kind only; in dfs_sep every successor follows a
+  `>`; direct and frontier answers have no kinds.
 - **Evaluation:** with an oracle stub whose hidden state at position p encodes the token at
   p + 1, every answer is correct, chance and the Wilson interval are right, and the (d, b)
   breakdown adds up; the first-query results by depth and by branching count each value's first

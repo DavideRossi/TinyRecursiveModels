@@ -14,12 +14,12 @@ import torch.nn.functional as F
 
 from .dataset_generation.dataset import collate, to_item
 from .dataset_generation.storage import StoredSet
-from .dataset_generation.vocab import BACKTRACK, OPEN
+from .dataset_generation.vocab import ARROW, BACKTRACK, OPEN
 from .objective import ANSWER_ROLES, MAX_DEPTH, ROLE_FINAL, query_exact, to_device
 
 ROLE_INTERMEDIATE, ROLE_BACKTRACK = 2, 4
-TOKEN_KINDS = ("successor", "backtrack", "branch_start")  # kinds of answer tokens (dfs, path): see score_batch
-KIND_FORMATS = ("dfs", "path")
+TOKEN_KINDS = ("successor", "backtrack", "branch_start", "separator")  # kinds of answer tokens: see score_batch
+KIND_FORMATS = ("dfs", "dfs_sep", "path")
 
 
 def wilson(k: int, n: int, z: float = 1.959964) -> tuple:
@@ -38,9 +38,10 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
     (every answer token of its query correct, objective.query_exact), the query's d and b, its index
     among the sample's queries, and the sample's row in the batch. Answer tokens other than the
     final one are predicted at their position - 1. Also, per answer token (tok_*): correct, its
-    query's index and depth, and its kind (index into TOKEN_KINDS): backtrack (<bt>), branch_start
-    (the answer's first token or the token after <bt>: the next child of the source to try) or
-    successor (every other token, the final answer included: the successor of the token before)."""
+    query's index and depth, and its kind (index into TOKEN_KINDS): backtrack (<bt>), separator (">"
+    inside an answer: dfs_sep), branch_start (the answer's first token or the token after <bt>: the
+    next child of the source to try) or successor (every other token, the final answer included: the
+    successor of the node before, which in dfs_sep is the token before the ">")."""
     tokens, role = batch["tokens"], batch["role"]
     answer = role == ROLE_FINAL
     for r in ANSWER_ROLES:
@@ -60,7 +61,8 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
     fin = final.cpu().numpy()
     level_ok, level_set = level_ok[fin], level_set[fin]
     starts = ~answer[b, t - 1] | (tokens[b, t - 1] == BACKTRACK)
-    kind = torch.where(role[b, t] == ROLE_BACKTRACK, 1, torch.where(starts, 2, 0))
+    kind = torch.where(role[b, t] == ROLE_BACKTRACK, 1,
+                       torch.where(tokens[b, t] == ARROW, 3, torch.where(starts, 2, 0)))
     tok = {"tok_kind": kind.cpu().numpy(), "tok_correct": correct.cpu().numpy(),
            "tok_depth": batch["depth"][b, t].cpu().numpy(), "tok_query_index": batch["query_index"][b, t].cpu().numpy()}
     b, t, logits, target, correct, exact = b[final], t[final], logits[final], target[final], correct[final], exact[final]

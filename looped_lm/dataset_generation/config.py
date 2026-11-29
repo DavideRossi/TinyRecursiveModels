@@ -11,7 +11,7 @@ from .vocab import NODE_POOL
 
 EDGE_ORDERS = ("random", "reverse", "forward")
 TARGET_POSITIONS = ("after", "before")
-ANSWER_FORMATS = ("direct", "path", "frontier", "dfs", "copy")
+ANSWER_FORMATS = ("direct", "path", "frontier", "dfs", "dfs_sep", "copy")
 TARGETS_MODES = ("per_component", "fixed")
 SYNTAXES = ("arrow", "pair")
 
@@ -109,7 +109,8 @@ class TaskConfig:
                 smaller than total_edges (the rest is padding); None: total_edges
     edge_order: random | reverse (each edge after its successor) | forward (each edge before it)
     targets_position: after | before the edges
-    answer_format: direct | path | frontier | dfs | copy (a pipeline check: the answer is the
+    answer_format: direct | path | frontier | dfs | dfs_sep (dfs with ">" between the nodes of a
+                   branch) | copy (a pipeline check: the answer is the
                    queried name itself, the token right after "Q:")
     syntax: how edges and query prompts are written. arrow (default): edges "x > t", prompts
             "Q: x ?", the answer after "?". pair: edges "x t ;", prompts "Q: x", the answer right
@@ -227,6 +228,8 @@ class TaskConfig:
             raise ValueError(f"answer_format must be one of {ANSWER_FORMATS}, got {self.answer_format!r}")
         if self.syntax not in SYNTAXES:
             raise ValueError(f"syntax must be one of {SYNTAXES}, got {self.syntax!r}")
+        if self.syntax == "pair" and self.answer_format == "dfs_sep":
+            raise ValueError("answer_format 'dfs_sep' needs syntax 'arrow': its \">\" mirrors the edges \"x > t\"")
         if self.syntax == "pair" and self.targets_position != "after":
             raise ValueError("syntax 'pair' needs targets_position 'after': a target list followed by "
                              "pairs 'x t ;' has no boundary")

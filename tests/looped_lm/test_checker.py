@@ -29,7 +29,8 @@ def seq(text):
 # Edge order: s>b1 before s>a1, so the canonical order is (b branch, a branch)
 EDGES = "u > c1 s > b1 c1 > c2 b1 > b2 u > e1 s > a1 e1 > e2 a1 > a2"
 TARGETS_LIST = "T: c2 a2"
-ANSWERS = {"direct": "a2", "path": "a1 a2", "frontier": "[ b1 a1 ] [ b2 a2 ] a2", "dfs": "b1 b2 <bt> a1 a2"}
+ANSWERS = {"direct": "a2", "path": "a1 a2", "frontier": "[ b1 a1 ] [ b2 a2 ] a2", "dfs": "b1 b2 <bt> a1 a2",
+           "dfs_sep": "b1 > b2 <bt> a1 > a2"}
 
 
 def sample_tokens(fmt, edges=EDGES, targets=TARGETS_LIST, answer=None, query="s"):
@@ -74,6 +75,9 @@ def test_wrong_answers_rejected():
     fails(analyze, sample_tokens("frontier", answer="[ b1 a1 ] a2"), "frontier", contains="expected")  # level missing
     fails(analyze, sample_tokens("dfs", answer="a1 a2"), "dfs", contains="expected")  # skipped the earlier branch
     fails(analyze, sample_tokens("dfs", answer="b1 b2 a1 a2"), "dfs", contains="expected")  # no backtrack marker
+    fails(analyze, sample_tokens("dfs_sep", answer="b1 b2 <bt> a1 a2"), "dfs_sep", contains="expected")  # no ">"
+    fails(analyze, sample_tokens("dfs_sep", answer="b1 > b2 <bt> a1 a2"), "dfs_sep", contains="expected")
+    fails(analyze, sample_tokens("dfs", answer="b1 > b2 <bt> a1 > a2"), "dfs", contains="expected")  # ">" in dfs
 
 
 def test_cycle_detected():
@@ -138,7 +142,8 @@ def full_metadata(tokens, fmt):
     start = int(np.nonzero(tokens == ASK)[0][0]) + 1
     end = L - 1
     roles_by_fmt = {"direct": [formats.ROLE_FINAL], "path": [formats.ROLE_INTERMEDIATE, formats.ROLE_FINAL],
-                    "frontier": [3, 2, 2, 3, 3, 2, 2, 3, 1], "dfs": [2, 2, 4, 2, 1]}
+                    "frontier": [3, 2, 2, 3, 3, 2, 2, 3, 1], "dfs": [2, 2, 4, 2, 1],
+                    "dfs_sep": [2, 3, 2, 4, 2, 3, 1]}
     role = np.zeros(L, int)
     role[start:end] = roles_by_fmt[fmt]
     role[end] = formats.ROLE_END

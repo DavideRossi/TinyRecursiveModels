@@ -63,7 +63,7 @@ def test_checker_accepts_every_configuration():
                      distractor_branching=[1, 5], answer_format="dfs")
     for i in range(50):
         check_sample(make_sample(cfg, 0, i), "dfs")
-    assert n == 25 * len(ANSWER_FORMATS) * len(EDGE_ORDERS) * len(TARGET_POSITIONS) == 750
+    assert n == 25 * len(ANSWER_FORMATS) * len(EDGE_ORDERS) * len(TARGET_POSITIONS) == 900
 
 
 def test_edge_count_and_targets():
@@ -145,13 +145,14 @@ def test_map_style_independent_of_access_order():
 
 def test_canonical_order_in_frontier_and_dfs():
     for order in EDGE_ORDERS:
-        for fmt in ("frontier", "dfs"):
+        for fmt in ("frontier", "dfs", "dfs_sep"):
             cfg = TaskConfig(depth={"range": [2, 5]}, branching={"range": [2, 5]}, num_queries=3, num_distractors=1,
                              edge_order=order, answer_format=fmt)
             for i in range(30):
                 s = make_sample(cfg, 0, i)
                 toks = s.tokens.tolist()
-                edges = [(toks[k], toks[k + 2]) for k in range(len(toks) - 2) if toks[k + 1] == ARROW]
+                head = toks[:s.queries[0]["prompt_pos"]]  # the edges (dfs_sep answers also hold ">")
+                edges = [(head[k], head[k + 2]) for k in range(len(head) - 2) if head[k + 1] == ARROW]
                 for q in s.queries:
                     pos = [edges.index((q["source"], f)) for f in q["branch_order"]]
                     assert pos == sorted(pos), "branch order is not the order of the first edges"
@@ -177,6 +178,9 @@ def test_canonical_order_in_frontier_and_dfs():
                             else:
                                 cur.append(t)
                         segments.append(cur)
+                        if fmt == "dfs_sep":  # node > node > ... within a branch
+                            assert all(all(t == ARROW for t in seg[1::2]) for seg in segments)
+                            segments = [seg[::2] for seg in segments]
                         assert [seg[0] for seg in segments] == q["branch_order"][:len(segments)]
                         assert segments[-1] == q["path"]
                         assert all(len(seg) == q["depth"] for seg in segments)
@@ -636,10 +640,10 @@ def test_copy_format():
 
 
 def test_pair_syntax():
-    """Pair syntax ("x t ;", "Q: x"): valid in every format and order; the same graph, targets and
+    """Pair syntax ("x t ;", "Q: x"): valid in every format but dfs_sep and every order; the same graph, targets and
     queries as arrow syntax; the answer predicted from the queried name, whose edge destination has
     it as predecessor; arrow samples unchanged; misuse rejected."""
-    for fmt, order in itertools.product(ANSWER_FORMATS, EDGE_ORDERS):
+    for fmt, order in itertools.product([f for f in ANSWER_FORMATS if f != "dfs_sep"], EDGE_ORDERS):
         for base in (FIXED, MIXED):
             arrow_cfg = TaskConfig(**base, answer_format=fmt, edge_order=order)
             pair_cfg = arrow_cfg.replace(syntax="pair")
@@ -670,7 +674,8 @@ def test_pair_syntax():
     assert all(np.array_equal(make_sample(cfg, 0, i).tokens, make_sample(cfg.replace(syntax="arrow"), 0, i).tokens)
                for i in range(5))
     # Misuse: pair with the target list before the edges, unknown syntax, mixed edges
-    for bad in (dict(syntax="pair", targets_position="before"), dict(syntax="slash")):
+    for bad in (dict(syntax="pair", targets_position="before"), dict(syntax="slash"),
+                dict(syntax="pair", answer_format="dfs_sep")):
         try:
             TaskConfig(**FIXED, **bad)
         except ValueError:

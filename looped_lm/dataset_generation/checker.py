@@ -74,7 +74,7 @@ def parse(tokens: Sequence[int], vocab: Vocab = VOCAB) -> Parsed:
         raise CheckError("no target list")
     if not p.edges:
         raise CheckError("no edges")
-    answer_tokens = {OPEN, CLOSE, BACKTRACK}
+    answer_tokens = {OPEN, CLOSE, BACKTRACK, ARROW}
     while i < n:
         if toks[i] != QUERY:
             raise CheckError(f"expected Q: at position {i}")
@@ -203,6 +203,16 @@ def expected_answer(fmt: str, branches: List[List[int]], target_branch: int,
                 return ids, roles + [INTERMEDIATE] * (len(br) - 1) + [FINAL]
             ids.append(BACKTRACK)
             roles += [INTERMEDIATE] * len(br) + [BACKTRACK_ROLE]
+    if fmt == "dfs_sep":
+        ids, roles = [], []
+        for k, br in enumerate(branches):
+            for i, node in enumerate(br):
+                ids += [ARROW, node] if i else [node]
+                roles += [BRACKET, INTERMEDIATE] if i else [INTERMEDIATE]
+            if k == target_branch:
+                return ids, roles[:-1] + [FINAL]
+            ids.append(BACKTRACK)
+            roles.append(BACKTRACK_ROLE)
     raise CheckError(f"unknown answer format {fmt!r}")
 
 

@@ -19,7 +19,7 @@ import numpy as np
 from .config import TaskConfig
 from .formats import ROLE_BACKTRACK, ROLE_BRACKET, ROLE_END, ROLE_FINAL, ROLE_INTERMEDIATE
 from .generate import Sample, make_sample
-from .vocab import BACKTRACK, CLOSE, OPEN, VOCAB, Vocab
+from .vocab import ARROW, BACKTRACK, CLOSE, OPEN, VOCAB, Vocab
 
 FORMAT_VERSION = 3
 READABLE_VERSIONS = (2, 3)
@@ -163,7 +163,7 @@ def token_metadata(tokens: np.ndarray, queries: List[dict]) -> Dict[str, np.ndar
         out["loss_mask"][a0:a1 + 1] = True
         ans = tokens[a0:a1]
         role = np.full(len(ans), ROLE_INTERMEDIATE, np.int8)
-        role[(ans == OPEN) | (ans == CLOSE)] = ROLE_BRACKET
+        role[(ans == OPEN) | (ans == CLOSE) | (ans == ARROW)] = ROLE_BRACKET  # ">": dfs_sep
         role[ans == BACKTRACK] = ROLE_BACKTRACK
         role[-1] = ROLE_FINAL
         out["role"][a0:a1] = role
