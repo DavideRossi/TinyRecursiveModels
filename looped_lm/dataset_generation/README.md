@@ -59,6 +59,38 @@ The distractor `n16` has the same shape, and its branch `n1 > n4 > n25` ends at 
 Seen from the target list, `n14` and `n25` look alike. Only following the edges from `n11`
 tells them apart.
 
+The same graph, drawn from the edge list:
+
+```mermaid
+flowchart TB
+    subgraph QC["queried component: Q: n11 ?"]
+        direction LR
+        n11(["n11<br/>queried source"]) --> n7 --> n27 --> n19["n19<br/>dead end"]
+        n11 ==> n23 ==> n32 ==> n14(["n14<br/>TARGET, reachable:<br/>the answer"])
+        n11 --> n8 --> n24 --> n39["n39<br/>dead end"]
+    end
+    subgraph DC["distractor component: not queried"]
+        direction LR
+        n16(["n16<br/>distractor source"]) --> n22 --> n26 --> n21["n21<br/>dead end"]
+        n16 --> n2 --> n28 --> n38["n38<br/>dead end"]
+        n16 --> n1 --> n4 --> n25(["n25<br/>TARGET, not reachable<br/>from n11"])
+    end
+    classDef source fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#000
+    classDef target fill:#fde68a,stroke:#b45309,stroke-width:3px,color:#000
+    classDef dead fill:#e5e7eb,stroke:#6b7280,color:#000
+    class n11,n16 source
+    class n14,n25 target
+    class n19,n39,n21,n38 dead
+```
+
+- **Yellow:** the two nodes listed after `T:`.
+- **Thick arrows:** the path from the queried source to its target, which is the `path` answer
+  `n23 n32 n14`.
+- **Branch order:** each source's branches are drawn top to bottom in the order in which the
+  source's edges appear in the list (the canonical order, §4). The `frontier`, `dfs` and
+  `dfs_sep` answers follow this order: `dfs` tries `n7` first, backtracks, then finds the
+  target through `n23`.
+
 **Guarantees, verified by the checker on every sample:**
 - **No cycles and no merges.** No node has two incoming edges, and no node is shared between
   components.
