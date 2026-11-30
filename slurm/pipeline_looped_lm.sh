@@ -3,7 +3,8 @@
 # chain of Slurm jobs: phase 1, phase 2, curriculum stage 1 (direct), the dfs_sep depth curriculum
 # (looped_lm/pipeline.py), each a job of slurm/train_looped_lm.sbatch started when the previous one
 # succeeded, then a small job that writes the record NAME_s<SEED>_pipeline.json (which stage
-# failed, if any). Run from the repo root, on the login node:
+# failed, if any). Jobs are named looped_lm_<run> (logs: slurm/logs/looped_lm_<run>_<job>.out).
+# Run from the repo root, on the login node:
 #
 #   slurm/pipeline_looped_lm.sh NAME SEED [model options...]
 #   slurm/pipeline_looped_lm.sh loop_P2C4K2_n4 0 --prelude_layers 2 --core_layers 4 --coda_layers 2 --n_loops 4
@@ -43,14 +44,14 @@ fi
 dep=""
 while read -r stage run opts; do
     # shellcheck disable=SC2086  # opts: the stage's options, one word each
-    job=$(RUN_NAME="${run}" SEED="${SEED}" sbatch --parsable --job-name="${run}" --time="${TIMES[${stage}]}" \
+    job=$(RUN_NAME="${run}" SEED="${SEED}" sbatch --parsable --job-name="looped_lm_${run}" --time="${TIMES[${stage}]}" \
           ${dep:+--dependency=afterok:${dep} --kill-on-invalid-dep=yes} \
           slurm/train_looped_lm.sbatch ${opts} "$@")
     echo "${stage}: job ${job} (${run})${dep:+, after ${dep}}"
     dep="${job}"
 done <<< "${PLAN}"
 
-job=$(sbatch --parsable --job-name="${NAME}_s${SEED}_status" --partition=amdepyc9754 --cpus-per-task=1 --mem=2G \
+job=$(sbatch --parsable --job-name="looped_lm_${NAME}_s${SEED}_status" --partition=amdepyc9754 --cpus-per-task=1 --mem=2G \
       --time=00:10:00 --dependency=afterany:${dep} --output="slurm/logs/%x_%j.out" \
       --wrap="apptainer exec --bind ${SCRATCH} ${SIF} python -m looped_lm.pipeline status ${NAME} ${SEED}")
 echo "record: job ${job} (writes checkpoints/looped_lm/${NAME}_s${SEED}_pipeline.json)"
