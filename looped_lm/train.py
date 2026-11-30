@@ -11,7 +11,10 @@ the step); a run started with --init_from takes only the model weights of that c
 fresh optimizer, schedule and data stream (ignored when resuming). With --gate_step N, the run stops
 at step N (exit status 3, no checkpoint, gate.json in the run directory) unless the gate metric
 over the last log interval is above --gate_threshold: first-query accuracy, or on the induction
-task the accuracy on supervised tokens (--gate_enforce false: only record it). With --curriculum
+task the accuracy on supervised tokens (--gate_enforce false: only record it). With --end_logs K,
+the run ends --end_extra steps after the gate metric has been above --end_threshold for K
+consecutive logs; --steps is then a cap, and a run that hasn't ended by it fails (exit status 6;
+end.json in the run directory). With --curriculum
 FILE (looped_lm/curriculum.py), the data go through the file's stages, each a set of overrides of
 --data_config, advancing when a held-out check passes; the run ends when the last stage passes,
 or with exit status 4 when a stage reaches its step limit (curriculum.json in the run directory). SIGUSR1 or SIGTERM (Slurm's time limit, see slurm/train_looped_lm.sbatch) saves a
@@ -44,6 +47,7 @@ from .objective import loss_and_stats, pad_to_multiple, to_device
 GATE_FAILED = 3  # exit status of a run stopped by its gate
 CURRICULUM_FAILED = 4  # exit status of a run whose curriculum stage reached its step limit
 INTERRUPTED = 5  # exit status of a run stopped by a signal before its end (resume by starting it again)
+END_FAILED = 6  # exit status of a run with --end_logs that reached --steps without meeting its end criterion
 DEFAULT_EVAL_SETS = ("grid/d1_b1,grid/d2_b2,grid/d4_b2,grid/d8_b1,grid/d8_b4,grid/d16_b4,"
                      "mixed/q4_in_distribution")
 
@@ -59,6 +63,9 @@ class TrainConfig:
     gate_step: int = 0                               # 0: off; else stop at this step unless the gate metric passes
     gate_threshold: float = 0.9                      # the gate: gate_metric(task) above this at gate_step
     gate_enforce: bool = True                        # false: record the gate (gate.json, gate/passed) but never stop
+    end_logs: int = 0                                # 0: off; else end end_extra steps after gate_metric(task) has
+    end_threshold: float = 0.95                      # been above end_threshold for end_logs consecutive logs
+    end_extra: int = 2000                            # (steps: the cap; reaching it first fails the run)
     curriculum: str = ""                             # curriculum file (looped_lm/curriculum.py); "": data_config throughout
     batch_size: int = 64
     steps: int = 50000
@@ -214,6 +221,39 @@ def gate_metric(task) -> str:
     return "final_accuracy" if isinstance(task, InductionConfig) else "first_query_accuracy"
 
 
+def end_initial_state(cfg: TrainConfig, metric: str) -> dict:
+    """The end criterion's state (--end_logs), as saved in end.json and the checkpoint. status:
+    running (not met), met (in the end_extra steps), completed (ended at end_step), failed
+    (reached --steps first). run: consecutive logs above the threshold so far; crossing_step: the
+    first of them; met_step: the log that met the criterion; end_step: met_step + end_extra."""
+    return {"status": "running", "metric": metric, "threshold": cfg.end_threshold, "logs": cfg.end_logs,
+            "extra": cfg.end_extra, "cap": cfg.steps, "run": 0, "crossing_step": None, "met_step": None,
+            "end_step": None}
+
+
+def end_after_log(state: dict, step: int, value: float) -> bool:
+    """Apply a log of the gate metric at `step` to the end criterion's state (in place): a value
+    above the threshold extends the run of consecutive logs, any other resets it. Returns True
+    when this log meets the criterion."""
+    if state["status"] != "running":
+        return False
+    if value > state["threshold"]:
+        state["run"] += 1
+        if state["run"] == 1:
+            state["crossing_step"] = step
+        if state["run"] >= state["logs"]:
+            state.update(status="met", met_step=step, end_step=step + state["extra"], value=value)
+            return True
+    else:
+        state.update(run=0, crossing_step=None)
+    return False
+
+
+def _write_end(run_dir: str, state: dict) -> None:
+    with open(os.path.join(run_dir, "end.json"), "w") as f:
+        json.dump(state, f, indent=1)
+
+
 def level_metrics(r: dict, prefix: str) -> dict:
     """Bracket-level results of evaluate_set (frontier answers), as flat metrics: prefix + level<k>,
     level<k>_set and final; with several depths, prefix + d<d>_level<k> and so on."""
@@ -231,7 +271,8 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
           stop_after: Optional[int] = None, record_losses: bool = False) -> dict:
     """Train (or resume) a run. stop_after: stop with a checkpoint once this step is reached, as if
     interrupted (tests). Returns {"step", "losses" (per step, with record_losses), "benchmark",
-    "gate_failed", "curriculum" (its status, with a curriculum)}."""
+    "gate_failed", "curriculum" (its status, with a curriculum), "end" (the end criterion's status,
+    with --end_logs), "interrupted"}."""
     task = task if task is not None else load_task(cfg)
     cur = Curriculum.load(cfg.curriculum) if cfg.curriculum else None
     stage_tasks = None
@@ -247,6 +288,17 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                 print(f"{cfg.run_dir}: curriculum already {done['status']} at stage {done['stage'] + 1}; "
                       f"not restarting it", flush=True)
                 return {"step": done["stages"][-1]["end_step"], "losses": [], "curriculum": done["status"]}
+    end_path = os.path.join(cfg.run_dir, "end.json")
+    if cfg.end_logs:
+        if cur is not None:
+            raise ValueError("--end_logs and --curriculum are exclusive: a curriculum ends the run itself")
+        if not cfg.benchmark and os.path.exists(end_path):
+            with open(end_path) as f:
+                ended = json.load(f)
+            if ended["status"] in ("completed", "failed"):
+                at = ended["end_step"] if ended["status"] == "completed" else ended["cap"]
+                print(f"{cfg.run_dir}: end criterion {ended['status']} at step {at}; not restarting it", flush=True)
+                return {"step": at, "losses": [], "end": ended["status"]}
     if cfg.gate_step:
         if cfg.gate_step % cfg.log_interval or cfg.gate_step > cfg.steps:
             raise ValueError(f"gate_step {cfg.gate_step} must be a multiple of log_interval {cfg.log_interval} "
@@ -274,6 +326,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                                   fused=device.type == "cuda")
     step = 0
     cstate = initial_state(cur) if cur is not None else None
+    estate = end_initial_state(cfg, gate_metric(task)) if cfg.end_logs else None
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
     if os.path.exists(ckpt_path) and not bench:
         saved = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -283,6 +336,11 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
         step = saved["step"]
         if cur is not None:
             cstate = saved["curriculum_state"]
+        if estate is not None:
+            if saved.get("end_state") is None:
+                raise ValueError(f"{cfg.run_dir} has a checkpoint of a run without --end_logs; "
+                                 f"use another run_name or out_dir")
+            estate = dict(saved["end_state"], cap=cfg.steps)
         print(f"resumed {cfg.run_dir} at step {step}", flush=True)
     elif cfg.init_from:
         init_weights(model, cfg.init_from, model_cfg, device)
@@ -292,6 +350,8 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             json.dump(configs, f, indent=1)
         if cur is not None:
             write_log(cfg.run_dir, cur, cstate)
+        if estate is not None:
+            _write_end(cfg.run_dir, estate)
     if step >= cfg.steps:
         print(f"{cfg.run_dir}: already at step {step} of {cfg.steps}", flush=True)
         return {"step": step, "losses": []}
@@ -300,7 +360,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
         payload = {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "step": step,
                    "model_config": model_cfg.to_dict(), "train_config": dataclasses.asdict(cfg),
                    "task_config": task.to_dict(), "curriculum": cur.to_dict() if cur is not None else None,
-                   "curriculum_state": cstate}
+                   "curriculum_state": cstate, "end_state": estate}
         _save(ckpt_path, payload)
         if milestone:
             _save(os.path.join(cfg.run_dir, f"model_step_{step}.pt"),
@@ -431,10 +491,14 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                     exact.update({"curriculum/stage": cstate["stage"] + 1,
                                   "curriculum/stage_step": step - cstate["stage_start"]})
                 dt = time.time() - t_last
+                metric = gate_metric(task)  # the gate's and the end criterion's
+                value = (a["final_correct"] / max(1, a["final_n"]) if metric == "final_accuracy"
+                         else a["first_correct"] / max(1, a["first_n"]))
+                if estate is not None and end_after_log(estate, step, value):
+                    _write_end(cfg.run_dir, estate)
+                    print(f"step {step}: {metric} above {estate['threshold']} for {estate['logs']} logs "
+                          f"(from step {estate['crossing_step']}); ending at step {estate['end_step']}", flush=True)
                 if cfg.gate_step and step == cfg.gate_step:
-                    metric = gate_metric(task)
-                    value = (a["final_correct"] / max(1, a["final_n"]) if metric == "final_accuracy"
-                             else a["first_correct"] / max(1, a["first_n"]))
                     gate = {"step": step, "metric": metric, metric: value, "threshold": cfg.gate_threshold,
                             "passed": value > cfg.gate_threshold, "enforced": cfg.gate_enforce,
                             "init_from": cfg.init_from}
@@ -481,17 +545,32 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                     loader = make_loader()
                     it = iter(loader)
             cur_done = cstate is not None and cstate["status"] != "running"
-            if cfg.eval_interval > 0 and (step % cfg.eval_interval == 0 or step == cfg.steps or stage_event):
+            end_done = estate is not None and estate["status"] == "met" and step >= estate["end_step"]
+            if end_done:
+                estate["status"] = "completed"
+                _write_end(cfg.run_dir, estate)
+            elif estate is not None and step == cfg.steps and estate["status"] != "completed":
+                estate["status"] = "failed"
+                _write_end(cfg.run_dir, estate)
+            if cfg.eval_interval > 0 and (step % cfg.eval_interval == 0 or step == cfg.steps or stage_event
+                                          or end_done):
                 logger.log(run_eval(), step=step)  # also at every stage change; norms even without sets
                 t_last = time.time()
-            done = step == cfg.steps or stop.requested or (stop_after is not None and step >= stop_after) or cur_done
+            done = (step == cfg.steps or stop.requested or (stop_after is not None and step >= stop_after) or cur_done
+                    or end_done)
             if done or (cfg.ckpt_interval and step % cfg.ckpt_interval == 0) or \
                     (cfg.keep_interval and step % cfg.keep_interval == 0):
                 checkpoint(milestone=bool(cfg.keep_interval and step % cfg.keep_interval == 0) or step == cfg.steps
-                           or cur_done)
+                           or cur_done or end_done)
             if cur_done:
                 print(f"curriculum {cstate['status']} at step {step}", flush=True)
                 break
+            if end_done:
+                print(f"end criterion completed at step {step}", flush=True)
+                break
+            if estate is not None and estate["status"] == "failed":
+                print(f"end criterion failed: {estate['metric']} not above {estate['threshold']} for "
+                      f"{estate['logs']} logs followed by {estate['extra']} steps within {cfg.steps} steps", flush=True)
             if stop.requested:
                 print(f"{stop.requested}: checkpoint saved at step {step}, stopping", flush=True)
                 break
@@ -502,9 +581,11 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             signal.signal(s, h)
         if logger is not None:
             logger.finish()
-    finished = step >= cfg.steps or (cstate is not None and cstate["status"] != "running")
+    finished = (step >= cfg.steps or (cstate is not None and cstate["status"] != "running")
+                or (estate is not None and estate["status"] == "completed"))
     result = {"step": step, "losses": losses, "gate_failed": gate_failed,
               "curriculum": cstate["status"] if cstate is not None else None,
+              "end": estate["status"] if estate is not None else None,
               "interrupted": bool(stop.requested) and not finished and not gate_failed}
     if bench:
         skip = min(30, len(step_times) // 3)
@@ -552,6 +633,8 @@ def main(argv=None):
         return GATE_FAILED
     if result.get("curriculum") == "failed":
         return CURRICULUM_FAILED
+    if result.get("end") == "failed":
+        return END_FAILED
     if result.get("interrupted"):
         return INTERRUPTED
 

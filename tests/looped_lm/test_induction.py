@@ -279,6 +279,75 @@ def test_gate():
         assert train(ok, ModelConfig(**TINY))["step"] == 6
 
 
+def test_end_criterion():
+    """--end_logs: the run ends end_extra steps after the gate metric has been above the threshold
+    (strictly) for end_logs consecutive logs; a log at or below it resets the count. The end
+    saves model_step_N.pt and end.json, and the run is not restarted; one that reaches --steps
+    first (also when the extra steps would pass it) fails with exit status 6. Resuming keeps the
+    count, and a checkpoint of a run without the criterion is refused."""
+    from looped_lm.train import END_FAILED, end_after_log, end_initial_state, main
+    state = end_initial_state(TrainConfig(end_logs=3, end_threshold=0.95, end_extra=2000, steps=15000),
+                              "final_accuracy")
+    values = [0.96, 0.97, 0.94, 0.96, 0.96, 0.95, 0.96, 0.97, 0.98, 0.5]
+    met = [end_after_log(state, 50 * (i + 1), v) for i, v in enumerate(values)]
+    assert met == [False] * 8 + [True, False]
+    assert (state["status"], state["crossing_step"], state["met_step"], state["end_step"]) == ("met", 350, 450, 2450)
+
+    def ended(d, name):
+        return json.load(open(os.path.join(d, name, "end.json")))
+
+    with tempfile.TemporaryDirectory() as d:
+        # Always above (threshold -1), logs every 2 steps: met at step 6 (from step 2), ends at 10
+        kw = dict(steps=20, end_logs=3, end_threshold=-1.0, end_extra=4)
+        out = train(_cfg(d, "ok", CONFIG, **kw), ModelConfig(**TINY))
+        assert out["step"] == 10 and out["end"] == "completed" and not out["interrupted"]
+        e = ended(d, "ok")
+        assert (e["status"], e["metric"], e["crossing_step"], e["met_step"], e["end_step"], e["cap"]) == \
+            ("completed", "final_accuracy", 2, 6, 10, 20)
+        assert os.path.exists(os.path.join(d, "ok", "model_step_10.pt"))
+        w_ok = torch.load(os.path.join(d, "ok", "ckpt_latest.pt"), weights_only=False)
+        assert w_ok["step"] == 10 and w_ok["end_state"]["status"] == "completed"
+        assert max(json.loads(l)["step"] for l in open(os.path.join(d, "ok", "metrics.jsonl"))) == 10
+        assert train(_cfg(d, "ok", CONFIG, **kw), ModelConfig(**TINY)) == {"step": 10, "losses": [], "end": "completed"}
+
+        # Interrupted at step 4 (two logs above) and resumed: the same end and the same weights
+        out = train(_cfg(d, "res", CONFIG, **kw), ModelConfig(**TINY), stop_after=4)
+        assert out["step"] == 4 and ended(d, "res")["status"] == "running"
+        assert torch.load(os.path.join(d, "res", "ckpt_latest.pt"), weights_only=False)["end_state"]["run"] == 2
+        assert train(_cfg(d, "res", CONFIG, **kw), ModelConfig(**TINY))["step"] == 10
+        assert ended(d, "res") == ended(d, "ok")
+        w_res = torch.load(os.path.join(d, "res", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert all(torch.equal(w_res[k], w_ok["model"][k]) for k in w_res)
+
+        # Never above (threshold 1.0): fails at the cap with a checkpoint; exit status 6, not restarted
+        argv = ["--run_name", "bad", "--out_dir", d, "--data_config", CONFIG, "--steps", "6", "--end_logs", "3",
+                "--end_threshold", "1.0", "--end_extra", "4", "--log_interval", "2", "--eval_interval", "0",
+                "--ckpt_interval", "0", "--keep_interval", "0", "--num_workers", "0", "--wandb", "off",
+                "--device", "cpu", "--width", "32", "--num_heads", "2", "--head_dim", "16", "--mlp_hidden", "64",
+                "--core_layers", "1", "--batch_size", "4", "--warmup_steps", "2"]
+        assert main(argv) == END_FAILED
+        e = ended(d, "bad")
+        assert e["status"] == "failed" and e["met_step"] is None and e["run"] == 0
+        assert torch.load(os.path.join(d, "bad", "ckpt_latest.pt"), weights_only=False)["step"] == 6
+        n = len(open(os.path.join(d, "bad", "metrics.jsonl")).readlines())
+        assert main(argv) == END_FAILED and len(open(os.path.join(d, "bad", "metrics.jsonl")).readlines()) == n
+
+        # Met at step 6, but the extra steps would end at 16, past the cap of 8: failed at 8
+        out = train(_cfg(d, "late", CONFIG, steps=8, end_logs=3, end_threshold=-1.0, end_extra=10), ModelConfig(**TINY))
+        assert out["step"] == 8 and out["end"] == "failed"
+        e = ended(d, "late")
+        assert (e["status"], e["met_step"], e["end_step"]) == ("failed", 6, 16)
+
+        # A run without the criterion is not resumed with it
+        train(_cfg(d, "plain", CONFIG, steps=4), ModelConfig(**TINY))
+        try:
+            train(_cfg(d, "plain", CONFIG, **kw), ModelConfig(**TINY))
+        except ValueError as err:
+            assert "end_logs" in str(err)
+        else:
+            raise AssertionError("a checkpoint without the end criterion must be refused")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

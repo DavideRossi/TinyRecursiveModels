@@ -5,8 +5,12 @@
 
 For one model config and seed, four runs of looped_lm.train, each from the previous one's weights:
 
-    p1      phase 1, induction_long.json, 10,000 steps; gate at step 6,000: supervised-token
-            accuracy > 0.9; the next stage starts from model_step_10000.pt
+    p1      phase 1, induction_long.json, constant lr; ends 2,000 steps after supervised-token
+            accuracy has been above 0.95 for 3 consecutive logs, fails if that hasn't happened by
+            step 15,000 (train.py --end_logs); the next stage starts from ckpt_latest.pt, the final
+            weights. (Earlier p1 runs had 10,000 steps, cosine, and a gate at step 6,000:
+            supervised-token accuracy > 0.9; they count as done with model_step_10000.pt, whose
+            weights are those of their ckpt_latest.pt.)
     p2      phase 2, diag_lookup_long.json, 10,000 steps; gate at step 500: first-query accuracy
             > 0.5; next from model_step_10000.pt
     st1     curriculum stage 1 (depth 1) in the direct format; next from ckpt_latest.pt, the
@@ -20,11 +24,12 @@ resume a run or start from a checkpoint with another model config.
 
 plan prints one line per stage still to run, from the first one not done (an interrupted stage
 resumes from its own checkpoint): "<stage> <run name> <train options...>". It prints nothing
-when every stage is done, and exits with status 3 if a stage failed (a gate, a curriculum stage
-at its step limit, or a curriculum still running at the step cap). status prints each stage's
+when every stage is done, and exits with status 3 if a stage failed (a gate, phase 1's end
+criterion at the step cap, a curriculum stage at its step limit, or a curriculum still running at
+the step cap). status prints each stage's
 state and writes the record NAME_s<SEED>_pipeline.json in out_dir: the overall status
 (not_started | in_progress | completed | failed), the failed stage if any, each stage's state
-with its gate and curriculum details, and the model config of the first run.
+with its gate, end criterion and curriculum details, and the model config of the first run.
 
 Standard library only (Python 3.6+), so that it runs on a login node without the container.
 """
@@ -39,11 +44,13 @@ LOOKUP_EVAL_SETS = "cfg/lookup_long,grid/d1_b1"
 DFS_SEP_EVAL_SETS = ",".join(["cfg/train_d1", "cfg/train_d2", "cfg/train_d3", "cfg/train_d4", "cfg/train_d6",
                               "cfg/train_d8"] + ["grid/d%d_b%d" % (d, b) for b in (1, 2, 4) for d in (1, 2, 4, 8)])
 
-# name, train options, steps, curriculum stage (True: the run is a curriculum), checkpoint for the next stage
+# name, train options, steps (the cap), curriculum stage (True: the run is a curriculum), checkpoint
+# for the next stage
 STAGES = [
-    ("p1", ["--data_config", "looped_lm/diagnostics/configs/induction_long.json", "--steps", "10000",
-            "--lr", "3e-4", "--compile", "true", "--gate_step", "6000", "--gate_threshold", "0.9"],
-     10000, False, "model_step_10000.pt"),
+    ("p1", ["--data_config", "looped_lm/diagnostics/configs/induction_long.json", "--steps", "15000",
+            "--lr", "3e-4", "--min_lr_ratio", "1.0", "--compile", "true",
+            "--end_logs", "3", "--end_threshold", "0.95", "--end_extra", "2000"],
+     15000, False, "ckpt_latest.pt"),
     ("p2", ["--data_config", "looped_lm/dataset_generation/configs/diag_lookup_long.json", "--steps", "10000",
             "--lr", "3e-4", "--compile", "true", "--gate_step", "500", "--gate_threshold", "0.5",
             "--eval_interval", "500", "--eval_sets", LOOKUP_EVAL_SETS, "--eval_samples", "1000"],
@@ -96,9 +103,10 @@ def _last_step(run_dir):
 
 def stage_status(run_dir, k):
     """State of stage k's run: not_started, incomplete (started, not ended: running or
-    interrupted), done, gate_failed, curriculum_failed (a stage reached its step limit) or
-    steps_cap (the curriculum still running at the run's last step); with the gate's and the
-    curriculum's details when present."""
+    interrupted), done, gate_failed, criterion_failed (the end criterion not met by the step
+    cap), curriculum_failed (a stage reached its step limit) or steps_cap (the curriculum still
+    running at the run's last step); with the gate's, the end criterion's and the curriculum's
+    details when present."""
     stage, _, steps, is_curriculum, _ = STAGES[k]
     out = {"stage": stage, "run": os.path.basename(run_dir)}
     if not os.path.exists(os.path.join(run_dir, "config.json")):
@@ -128,15 +136,29 @@ def stage_status(run_dir, k):
             out["state"] = "steps_cap"
         else:
             out["state"] = "incomplete"
-    else:
-        out["state"] = "done" if os.path.exists(os.path.join(run_dir, "model_step_%d.pt" % steps)) else "incomplete"
+        return out
+    end = _read_json(os.path.join(run_dir, "end.json"))
+    if end is not None:  # a run with an end criterion (train.py --end_logs)
+        out["end"] = {k: end[k] for k in ("status", "metric", "threshold", "logs", "extra", "cap", "crossing_step",
+                                          "met_step", "end_step")}
+        if end["status"] == "failed":
+            out["state"] = "criterion_failed"
+        elif end["status"] == "completed" and os.path.exists(os.path.join(run_dir, "ckpt_latest.pt")):
+            out["state"] = "done"
+        else:
+            out["state"] = "incomplete"
+        return out
+    # A fixed-length run: done at its last step (from its own config, so that runs of an earlier
+    # version of the stage are recognized)
+    length = _read_json(os.path.join(run_dir, "config.json")).get("train", {}).get("steps", steps)
+    out["state"] = "done" if os.path.exists(os.path.join(run_dir, "model_step_%d.pt" % length)) else "incomplete"
     return out
 
 
 def pipeline_status(name, seed, out_dir):
     """The record: overall status, failed stage, each stage's state, the first run's model config."""
     stages = [stage_status(os.path.join(out_dir, run_name(name, s, seed)), k) for k, s in enumerate(STAGE_NAMES)]
-    failed = [s for s in stages if s["state"] in ("gate_failed", "curriculum_failed", "steps_cap")]
+    failed = [s for s in stages if s["state"] in ("gate_failed", "criterion_failed", "curriculum_failed", "steps_cap")]
     if failed:
         status = "failed"
     elif all(s["state"] == "done" for s in stages):
@@ -191,6 +213,15 @@ def main(argv=None):
             g = s["gate"]
             extra.append("gate %s %.3f at step %d (%s %.2f)" % (g["metric"], g["value"], g["step"],
                                                                 "passed," if g["passed"] else "failed,", g["threshold"]))
+        if "end" in s:
+            e = s["end"]
+            crit = "%s > %.2f for %d logs" % (e["metric"], e["threshold"], e["logs"])
+            if e["met_step"] is None:
+                extra.append("end: %s %s (cap %d)" % (crit, "not met" if e["status"] == "failed" else "not met yet",
+                                                      e["cap"]))
+            else:
+                extra.append("end: %s from step %d, met at %d, end step %d" % (crit, e["crossing_step"], e["met_step"],
+                                                                              e["end_step"]))
         if "curriculum" in s:
             extra.append("stages " + ", ".join("%s %s (%s)" % (c["name"], c["steps"], c["reason"])
                                                for c in s["curriculum"]))

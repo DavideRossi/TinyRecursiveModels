@@ -12,8 +12,9 @@
 #
 # The model options go to every stage (width 256 by default: set WIDTH=512 for width 512, as for
 # train_looped_lm.sbatch). Submitting the same command again resumes the pipeline: done stages are
-# skipped, an interrupted one resumes from its checkpoint; after a failed gate or curriculum it
-# submits nothing. A failed job cancels the jobs after it (--kill-on-invalid-dep).
+# skipped, an interrupted one resumes from its checkpoint; after a failed stage (gate, phase 1's
+# end criterion, curriculum) it submits nothing: to run that stage again, move its run directory
+# away first. A failed job cancels the jobs after it (--kill-on-invalid-dep).
 # Time limits per stage: TIME_P1, TIME_P2, TIME_ST1, TIME_DFSSEP (Slurm format). PYTHON: the
 # interpreter for looped_lm.pipeline (standard library only; default python3).
 set -euo pipefail

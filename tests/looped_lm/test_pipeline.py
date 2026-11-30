@@ -40,9 +40,10 @@ def test_plan_from_scratch():
             for path in (cfg.data_config, cfg.curriculum):
                 assert not path or os.path.exists(path), path
         p1, p2, st1, dfs = runs["p1"], runs["p2"], runs["st1"], runs["dfssep"]
-        assert p1.init_from == "" and p1.data_config.endswith("induction_long.json") and p1.steps == 10000
-        assert (p1.gate_step, p1.gate_threshold) == (6000, 0.9)
-        assert p2.init_from == os.path.join(out, "loop_p1_s2", "model_step_10000.pt")
+        assert p1.init_from == "" and p1.data_config.endswith("induction_long.json") and p1.steps == 15000
+        assert (p1.end_logs, p1.end_threshold, p1.end_extra) == (3, 0.95, 2000)
+        assert p1.gate_step == 0 and p1.min_lr_ratio == 1.0
+        assert p2.init_from == os.path.join(out, "loop_p1_s2", "ckpt_latest.pt")
         assert p2.data_config.endswith("diag_lookup_long.json") and (p2.gate_step, p2.gate_threshold) == (500, 0.5)
         assert p2.eval_interval == 500 and p2.eval_sets == "cfg/lookup_long,grid/d1_b1"
         assert st1.init_from == os.path.join(out, "loop_p2_s2", "model_step_10000.pt")
@@ -63,10 +64,17 @@ def _write(path, obj=None):
             json.dump(obj, f)
 
 
-def _start(out, stage, model=None):
-    d = os.path.join(out, "x_%s_s0" % stage)
-    _write(os.path.join(d, "config.json"), {"model": model or {"n_loops": 4}})
+def _start(out, stage, model=None, steps=10000, name="x"):
+    d = os.path.join(out, "%s_%s_s0" % (name, stage))
+    _write(os.path.join(d, "config.json"), {"model": model or {"n_loops": 4}, "train": {"steps": steps}})
     return d
+
+
+def _end(d, status, crossing=None, met=None):
+    _write(os.path.join(d, "end.json"), {"status": status, "metric": "final_accuracy", "threshold": 0.95,
+                                         "logs": 3, "extra": 2000, "cap": 15000, "run": 3 if met else 0,
+                                         "crossing_step": crossing, "met_step": met,
+                                         "end_step": met + 2000 if met else None})
 
 
 def _gate(d, passed, metric="first_query_accuracy", value=0.7, step=500):
@@ -86,23 +94,26 @@ def test_status_and_resume():
     interrupted one included), stops at a failed gate or curriculum, and is empty when every stage
     is done; the status record has the failed stage, the gates and the curriculum steps."""
     with tempfile.TemporaryDirectory() as out:
-        p1 = _start(out, "p1")
+        p1 = _start(out, "p1", steps=15000)
+        _end(p1, "running")
         _write(os.path.join(p1, "ckpt_latest.pt"))  # started, interrupted
         failed, todo = pipeline.plan("x", 0, out)
         assert failed is None and todo[0][0] == "p1" and len(todo) == 4
         assert pipeline.pipeline_status("x", 0, out)["status"] == "in_progress"
-        _gate(p1, True, metric="final_accuracy", value=0.97, step=6000)
-        _write(os.path.join(p1, "model_step_10000.pt"))
+        _end(p1, "met", crossing=5000, met=5100)  # in the 2,000 steps after the criterion: not done
+        assert pipeline.plan("x", 0, out)[1][0][0] == "p1"
+        _end(p1, "completed", crossing=5000, met=5100)
         failed, todo = pipeline.plan("x", 0, out)
         assert [t[0] for t in todo] == ["p2", "st1", "dfssep"]
-        assert opt(todo[0][2], "init_from") == os.path.join(out, "x_p1_s0", "model_step_10000.pt")
+        assert opt(todo[0][2], "init_from") == os.path.join(out, "x_p1_s0", "ckpt_latest.pt")
         # A failed gate: nothing to run, the record names the stage
         p2 = _start(out, "p2")
         _gate(p2, False, value=0.05)
         assert pipeline.plan("x", 0, out) == ("p2", [])
         rec = pipeline.pipeline_status("x", 0, out)
         assert rec["status"] == "failed" and rec["failed_stage"] == "p2" and rec["model"] == {"n_loops": 4}
-        assert rec["stages"][0]["state"] == "done" and rec["stages"][0]["gate"]["value"] == 0.97
+        assert rec["stages"][0]["state"] == "done" and rec["stages"][0]["end"]["end_step"] == 7100
+        assert rec["stages"][0]["end"]["crossing_step"] == 5000 and "gate" not in rec["stages"][0]
         assert rec["stages"][1]["state"] == "gate_failed" and rec["stages"][1]["gate"]["value"] == 0.05
         # The gate passed and phase 2 ended; stage 1's curriculum at its step limit fails the pipeline
         _gate(p2, True, value=0.98)
@@ -143,6 +154,39 @@ def test_status_and_resume():
         assert pipeline.main(["plan", "x", "0", "--out_dir", out]) == 0
         _gate(p2, False, value=0.05)
         assert pipeline.main(["plan", "x", "0", "--out_dir", out]) == pipeline.FAILED
+
+
+def test_phase1_criterion_failed_and_earlier_phase1_runs():
+    """Phase 1 at its step cap without meeting the end criterion fails the pipeline. A phase 1 run
+    of the earlier recipe (10,000 steps, gate at step 6,000) is done at model_step_10000.pt and the
+    next stage starts from it; one that failed its gate fails the pipeline."""
+    with tempfile.TemporaryDirectory() as out:
+        p1 = _start(out, "p1", steps=15000)
+        _end(p1, "failed")
+        _write(os.path.join(p1, "ckpt_latest.pt"))
+        assert pipeline.plan("x", 0, out) == ("p1", [])
+        rec = pipeline.pipeline_status("x", 0, out)
+        assert rec["status"] == "failed" and rec["stages"][0]["state"] == "criterion_failed"
+        assert rec["stages"][0]["end"]["met_step"] is None
+        assert pipeline.main(["plan", "x", "0", "--out_dir", out]) == pipeline.FAILED
+        assert pipeline.main(["status", "x", "0", "--out_dir", out]) == 0
+
+        old = _start(out, "p1", name="old")  # config.json: 10,000 steps, no end.json
+        _gate(old, True, metric="final_accuracy", value=0.97, step=6000)
+        _write(os.path.join(old, "ckpt_latest.pt"))
+        assert pipeline.plan("old", 0, out)[1][0][0] == "p1"  # not at step 10,000 yet
+        _write(os.path.join(old, "model_step_10000.pt"))
+        failed, todo = pipeline.plan("old", 0, out)
+        assert failed is None and [t[0] for t in todo] == ["p2", "st1", "dfssep"]
+        assert opt(todo[0][2], "init_from") == os.path.join(out, "old_p1_s0", "ckpt_latest.pt")
+        st = pipeline.pipeline_status("old", 0, out)["stages"][0]
+        assert st["state"] == "done" and st["gate"]["value"] == 0.97 and "end" not in st
+
+        gated = _start(out, "p1", name="gated")
+        _gate(gated, False, metric="final_accuracy", value=0.631, step=6000)
+        _write(os.path.join(gated, "ckpt_latest.pt"))
+        assert pipeline.plan("gated", 0, out) == ("p1", [])
+        assert pipeline.pipeline_status("gated", 0, out)["stages"][0]["state"] == "gate_failed"
 
 
 def test_interrupted_run_exit_status():

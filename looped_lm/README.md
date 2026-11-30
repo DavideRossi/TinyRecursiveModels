@@ -127,7 +127,7 @@ Every field of `TrainConfig` and `ModelConfig` is an option (`--field value`; bo
 | `metrics.jsonl` | every logged metric, one JSON line per log, with `step` |
 | `ckpt_latest.pt` | model, optimizer, step and configs: everything to resume (every `ckpt_interval` = 2,000 steps, at the end, and on a signal) |
 | `model_step_N.pt` | weights and configs only, every `keep_interval` = 10,000 steps and at the end, for evaluation along training |
-| `gate.json`, `curriculum.json` | the gate's result (`--gate_step`), the curriculum's stage log (`--curriculum`) |
+| `gate.json`, `end.json`, `curriculum.json` | the gate's result (`--gate_step`), the end criterion's state (`--end_logs`), the curriculum's stage log (`--curriculum`) |
 | `wandb/`, `wandb_id.txt` | the wandb run (offline unless `WANDB_MODE` says otherwise) |
 
 **Resuming:** starting a run whose directory has `ckpt_latest.pt` resumes it: model, optimizer,
@@ -154,6 +154,18 @@ directory and logs `gate/<metric>` and `gate/passed`. Submitting a run that fail
 again does nothing (exit status 3). It costs N steps; see the two-phase recipe in §6.
 **`--gate_enforce false`** only records the gate (`gate.json` with `"enforced": false`,
 `gate/passed`) and never stops the run, to calibrate the gate step.
+
+**End criterion: `--end_logs K --end_threshold 0.95 --end_extra 2000`** (off by default): the
+run ends `end_extra` steps after the gate metric (as above) has been above the threshold for K
+consecutive logs; a log at or below it starts the count again. `--steps` is then only a cap: a
+run that hasn't ended by it fails, with a checkpoint, and exits with status 6 (also when the
+criterion was met but the extra steps would pass the cap). The end saves `ckpt_latest.pt` and
+`model_step_N.pt`. `end.json` in the run directory holds the state, written at the start, when
+the criterion is met and at the end: `status` (running | met | completed | failed), the metric,
+threshold, K, `end_extra` and cap, `crossing_step` (the first of the K logs), `met_step` (the
+K-th) and `end_step`. Resuming keeps the count. A run that has ended (completed or failed) is not
+restarted. The schedule's cosine still runs over `--steps`; with a criterion, a constant lr
+(`--min_lr_ratio 1.0`) keeps the learning rate independent of where the run ends.
 
 **Curriculum: `--curriculum FILE`** (`curriculum.py`; off by default). The file lists stages,
 each a set of overrides of `--data_config` and a check set of the suite, plus `threshold`,
@@ -712,12 +724,17 @@ from the previous one's weights, with the settings of the L8 baseline runs.
 
 | stage | run | data | length, gate | the next stage starts from |
 |---|---|---|---|---|
-| `p1` | phase 1 | `induction_long.json` | 10,000 steps, cosine; gate at step 6,000: supervised-token accuracy > 0.9 | `model_step_10000.pt` |
+| `p1` | phase 1 | `induction_long.json` | until supervised-token accuracy has been above 0.95 for 3 consecutive logs (150 steps), then 2,000 more steps; constant lr; fails at the cap of 15,000 steps | `ckpt_latest.pt` (the final weights) |
 | `p2` | phase 2 | `diag_lookup_long.json` | 10,000 steps, cosine; gate at step 500: first-query accuracy > 0.5; evaluation every 500 steps | `model_step_10000.pt` |
 | `st1` | curriculum stage 1, direct format | `train.json`, depth 1 | until the stage passes (at most 10,000 steps), constant lr | `ckpt_latest.pt` (the weights that passed) |
 | `dfssep` | depth curriculum, dfs_sep | `train.json`, d1 → d1-8 | until the last stage passes (at most 10,000 steps per stage) | — |
 
-Every stage uses lr 3e-4 and `--compile true`. Run names are `NAME_<stage>_s<SEED>`.
+Every stage uses lr 3e-4 and `--compile true`. Run names are `NAME_<stage>_s<SEED>`. Phase 1
+ended at a fixed 10,000 steps (cosine) with a gate at step 6,000 (supervised-token accuracy >
+0.9) until the sanity runs of the looped models, which reached 0.95 later than the fixed-depth
+ones (steps 5,250–6,850 against 3,200–4,700). Runs of that version count as done
+(`model_step_10000.pt`, from their own `config.json`), and the next stage starts from their
+`ckpt_latest.pt`, which holds the same weights.
 `slurm/pipeline_looped_lm.sh` submits the stages still to run as a chain of
 `train_looped_lm.sbatch` jobs, each starting when the previous one succeeded, then a small CPU
 job that writes the record. From the repo root, on the login node:
@@ -730,14 +747,15 @@ slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
 - **Model options** go to every stage. Width 256 by default; set `WIDTH` for another, as for
   `train_looped_lm.sbatch`.
 - **Failures:** a failed gate (exit status 3), a curriculum stage at its step limit (4), an
-  interrupted run (5) or a crash fails its job, and the jobs after it are cancelled
-  (`--kill-on-invalid-dep=yes`). The record job runs in any case.
+  interrupted run (5), phase 1 at its cap (6) or a crash fails its job, and the jobs after it
+  are cancelled (`--kill-on-invalid-dep=yes`). The record job runs in any case.
 - **Resuming:** submitting the same command again skips the stages that are done and resumes an
-  interrupted one from its checkpoint. After a failed gate or curriculum it submits nothing.
+  interrupted one from its checkpoint. After a failed stage it submits nothing; to run a failed
+  stage again, move its run directory away first.
 - **Record:** `python -m looped_lm.pipeline status NAME SEED` prints each stage's state (done,
-  incomplete, not started, gate failed, curriculum failed, or `steps_cap`: still in the
-  curriculum at the run's last step), with the gate values and the steps of each curriculum
-  stage. It writes `checkpoints/looped_lm/NAME_s<SEED>_pipeline.json`: the overall status
+  incomplete, not started, gate failed, criterion failed, curriculum failed, or `steps_cap`:
+  still in the curriculum at the run's last step), with the gate values, phase 1's end steps
+  (first of the 3 logs, criterion met, end) and the steps of each curriculum stage. It writes `checkpoints/looped_lm/NAME_s<SEED>_pipeline.json`: the overall status
   (`not_started`, `in_progress`, `completed`, `failed`), the failed stage, every stage's state
   and the model config. `plan` prints the stages still to run.
 - **Time limits:** `TIME_P1`, `TIME_P2`, `TIME_ST1`, `TIME_DFSSEP` (default 3, 3, 3 and 8 hours).
@@ -750,17 +768,20 @@ slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
 python tests/looped_lm/test_model.py       # 15 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 7 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
-python tests/looped_lm/test_induction.py   # 8 tests
-python tests/looped_lm/test_pipeline.py    # 3 tests
+python tests/looped_lm/test_induction.py   # 9 tests
+python tests/looped_lm/test_pipeline.py    # 4 tests
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
   settings, each from the previous stage's checkpoint, and every stage's options parse with
   train.py's and name existing files. On run directories built stage by stage: the plan starts
-  at the first stage not done (an interrupted one included), stops at a failed gate, a failed
-  curriculum or a curriculum still running at the step cap, and is empty when every stage is
-  done (a completed curriculum without its checkpoint is not done); the record has the overall
-  status, the failed stage, the gate values and the curriculum steps. A run stopped by SIGUSR1
+  at the first stage not done (an interrupted one included, and phase 1 within its 2,000 steps
+  after the criterion), stops at a failed gate, phase 1 at its cap, a failed curriculum or a
+  curriculum still running at the step cap, and is empty when every stage is done (a completed
+  curriculum without its checkpoint is not done); the record has the overall status, the failed
+  stage, the gate values, phase 1's end steps and the curriculum steps. A phase 1 run of the
+  earlier recipe is done at `model_step_10000.pt` (the next stage starts from its
+  `ckpt_latest.pt`), and fails the pipeline if it failed its gate. A run stopped by SIGUSR1
   before its end exits with status 5 and resumes from its checkpoint when started again.
 
 - **Curriculum:** the depth curriculum's stages are train.json with only the depth changed,
@@ -793,7 +814,14 @@ python tests/looped_lm/test_pipeline.py    # 3 tests
   restarted when submitted again, and the command line exits with status 3; on the induction
   task the gate measures the supervised-token accuracy (the logged `train/final_accuracy` at
   the gate step); a gate step that is not a multiple of `log_interval` or beyond `steps` is
-  refused; a record-only gate (`gate_enforce false`) is written and logged but the run continues. The
+  refused; a record-only gate (`gate_enforce false`) is written and logged but the run continues.
+  The end criterion (`--end_logs`): on a sequence of logged values, the count resets at a value
+  at or below the threshold and the criterion is met at the third consecutive value above it;
+  a run always above ends `end_extra` steps after its third log, with `end.json` and
+  `model_step_N.pt`, and is not restarted; interrupted before the criterion and resumed, it ends
+  at the same step with the same weights; a run never above, or one whose extra steps would pass
+  `--steps`, fails at `--steps` with a checkpoint and exit status 6 and is not restarted; a
+  checkpoint without the criterion is not resumed with it. The
   long config draws one length per batch (no padding) over 100–1,600 tokens, with the same
   supervised fraction and after-special share; the short config keeps one length per sample.
 
