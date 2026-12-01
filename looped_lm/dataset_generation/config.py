@@ -11,7 +11,7 @@ from .vocab import NODE_POOL
 
 EDGE_ORDERS = ("random", "reverse", "forward")
 TARGET_POSITIONS = ("after", "before")
-ANSWER_FORMATS = ("direct", "path", "frontier", "dfs", "dfs_sep", "copy")
+ANSWER_FORMATS = ("direct", "path", "frontier", "dfs", "dfs_sep", "dfs_term", "copy")
 TARGETS_MODES = ("per_component", "fixed")
 SYNTAXES = ("arrow", "pair")
 
@@ -110,8 +110,12 @@ class TaskConfig:
     edge_order: random | reverse (each edge after its successor) | forward (each edge before it)
     targets_position: after | before the edges
     answer_format: direct | path | frontier | dfs | dfs_sep (dfs with ">" between the nodes of a
-                   branch) | copy (a pipeline check: the answer is the
+                   branch) | dfs_term (dfs_sep with each branch ending in "> ⊥" or "> ★"; needs
+                   terminal_edges) | copy (a pipeline check: the answer is the
                    queried name itself, the token right after "Q:")
+    terminal_edges: every branch end gets one more edge, to "⊥" (a dead end) or "★" (a target), in
+                    every component; these edges count toward the edge count. Off by default, and
+                    then left out of the saved config, so existing configs are unchanged.
     syntax: how edges and query prompts are written. arrow (default): edges "x > t", prompts
             "Q: x ?", the answer after "?". pair: edges "x t ;", prompts "Q: x", the answer right
             after x, so that one lookup is the classic two-part induction circuit (the answer's
@@ -135,6 +139,7 @@ class TaskConfig:
     answer_format: str = "direct"
     syntax: str = "arrow"
     pool_size: int = NODE_POOL
+    terminal_edges: bool = False
 
     def __post_init__(self):
         self.depth = Dist.from_spec(self.depth)
@@ -162,6 +167,15 @@ class TaskConfig:
     def fixed(self) -> bool:
         return self.targets_mode == "fixed"
 
+    @property
+    def term(self) -> int:
+        """Edges per branch beyond its depth: 1 with terminal edges, else 0."""
+        return int(self.terminal_edges)
+
+    def component_edges(self, depth: int, branching: int) -> int:
+        """Edges of a component of this shape (terminal edges included)."""
+        return (depth + self.term) * branching
+
     def _query_distractor_counts(self):
         """(queries, distractors) pairs the sample can draw."""
         if self.fixed:
@@ -172,25 +186,30 @@ class TaskConfig:
         """The most edges a sample can need, before padding, in the worst case.
         per_component: every queried and distractor component at maximum size.
         fixed: queried components at maximum size, distractors trimmed to single chains of maximum
-        depth (trimming takes care of everything above that)."""
-        q_size = self.depth.max * self.branching.max
-        d_size = self.d_depth.max if self.fixed else self.d_depth.max * self.d_branching.max
+        depth (trimming takes care of everything above that). Terminal edges included."""
+        q_size = self.component_edges(self.depth.max, self.branching.max)
+        d_size = self._distractor_floor()
         return max(q * q_size + k * d_size for q, k in self._query_distractor_counts())
+
+    def _distractor_floor(self) -> int:
+        return (self.component_edges(self.d_depth.max, 1) if self.fixed
+                else self.component_edges(self.d_depth.max, self.d_branching.max))
 
     def max_untrimmed_edges(self) -> int:
         """The most edges of the queried and distractor components at their drawn shapes."""
-        return max(q * self.depth.max * self.branching.max + k * self.d_depth.max * self.d_branching.max
+        return max(q * self.component_edges(self.depth.max, self.branching.max)
+                   + k * self.component_edges(self.d_depth.max, self.d_branching.max)
                    for q, k in self._query_distractor_counts())
 
     def worst_case_text(self) -> str:
-        q, k = max(self._query_distractor_counts(),
-                   key=lambda qk: qk[0] * self.depth.max * self.branching.max
-                   + qk[1] * (self.d_depth.max if self.fixed else self.d_depth.max * self.d_branching.max))
+        q_size = self.component_edges(self.depth.max, self.branching.max)
+        q, k = max(self._query_distractor_counts(), key=lambda qk: qk[0] * q_size + qk[1] * self._distractor_floor())
+        term = ", terminal edges included" if self.terminal_edges else ""
         if self.fixed:
-            return (f"{q} queries x {self.depth.max * self.branching.max} edges at maximum depth and branching "
-                    f"+ {k} distractors as single chains of depth {self.d_depth.max}")
-        return (f"{q} queries x {self.depth.max * self.branching.max} + {k} distractors x "
-                f"{self.d_depth.max * self.d_branching.max}, at maximum depth and branching")
+            return (f"{q} queries x {q_size} edges at maximum depth and branching "
+                    f"+ {k} distractors as single chains of depth {self.d_depth.max}{term}")
+        return (f"{q} queries x {q_size} + {k} distractors x {self._distractor_floor()}, at maximum depth "
+                f"and branching{term}")
 
     def check_batch_edges(self) -> None:
         """Required for one edge count per batch (TrainStream): every edge count in total_edges must fit
@@ -228,8 +247,13 @@ class TaskConfig:
             raise ValueError(f"answer_format must be one of {ANSWER_FORMATS}, got {self.answer_format!r}")
         if self.syntax not in SYNTAXES:
             raise ValueError(f"syntax must be one of {SYNTAXES}, got {self.syntax!r}")
-        if self.syntax == "pair" and self.answer_format == "dfs_sep":
-            raise ValueError("answer_format 'dfs_sep' needs syntax 'arrow': its \">\" mirrors the edges \"x > t\"")
+        if self.syntax == "pair" and self.answer_format in ("dfs_sep", "dfs_term"):
+            raise ValueError(f"answer_format {self.answer_format!r} needs syntax 'arrow': its \">\" mirrors the "
+                             f"edges \"x > t\"")
+        if not isinstance(self.terminal_edges, bool):
+            raise ValueError(f"terminal_edges must be true or false, got {self.terminal_edges!r}")
+        if self.answer_format == "dfs_term" and not self.terminal_edges:
+            raise ValueError("answer_format 'dfs_term' needs terminal_edges: its branches end with the terminal edge")
         if self.syntax == "pair" and self.targets_position != "after":
             raise ValueError("syntax 'pair' needs targets_position 'after': a target list followed by "
                              "pairs 'x t ;' has no boundary")
@@ -280,6 +304,8 @@ class TaskConfig:
         out = {}
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
+            if f.name == "terminal_edges" and not v:
+                continue  # left out when off: the configs (and fingerprints) of existing data are unchanged
             out[f.name] = v.spec if isinstance(v, Dist) else v
         return out
 

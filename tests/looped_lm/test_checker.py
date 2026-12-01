@@ -11,7 +11,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from looped_lm.dataset_generation import formats  # noqa: E402
 from looped_lm.dataset_generation.checker import CheckError, analyze, check_sample  # noqa: E402
 from looped_lm.dataset_generation import checker  # noqa: E402
-from looped_lm.dataset_generation.vocab import ARROW, ASK, BACKTRACK, BOS, CLOSE, EOS, OPEN, QUERY, SEP, TARGETS, VOCAB  # noqa: E402
+from looped_lm.dataset_generation.vocab import (ARROW, ASK, BACKTRACK, BOS, CLOSE, DEAD_END, EOS, OPEN, QUERY,  # noqa: E402
+                                                SEP, TARGET_END, TARGETS, VOCAB)
 
 # Named nodes: s (queried source), its branches s>a1>a2 (target) and s>b1>b2 (dead end);
 # distractor u>c1>c2 (target) and u>e1>e2 (dead end).
@@ -22,7 +23,7 @@ N = {name: VOCAB.node(i) for i, name in enumerate(
 def seq(text):
     """Token ids from a readable string: names of N, or specials."""
     specials = {">": ARROW, "T:": TARGETS, "Q:": QUERY, "?": ASK, "[": OPEN, "]": CLOSE, "<bt>": BACKTRACK,
-                ";": SEP, "<eos>": EOS, "<bos>": BOS}
+                ";": SEP, "<eos>": EOS, "<bos>": BOS, "⊥": DEAD_END, "★": TARGET_END}
     return [specials[w] if w in specials else N[w] for w in text.split()]
 
 
@@ -143,7 +144,7 @@ def full_metadata(tokens, fmt):
     end = L - 1
     roles_by_fmt = {"direct": [formats.ROLE_FINAL], "path": [formats.ROLE_INTERMEDIATE, formats.ROLE_FINAL],
                     "frontier": [3, 2, 2, 3, 3, 2, 2, 3, 1], "dfs": [2, 2, 4, 2, 1],
-                    "dfs_sep": [2, 3, 2, 4, 2, 3, 1]}
+                    "dfs_sep": [2, 3, 2, 4, 2, 3, 1], "dfs_term": [2, 3, 2, 3, 6, 4, 2, 3, 1, 3, 6]}
     role = np.zeros(L, int)
     role[start:end] = roles_by_fmt[fmt]
     role[end] = formats.ROLE_END
@@ -154,7 +155,8 @@ def full_metadata(tokens, fmt):
     depth, branching = np.zeros(L, int), np.zeros(L, int)
     depth[start - 3:], branching[start - 3:] = 2, 2
     pred = np.full(L, -1)
-    pred[end - 1] = end - 2
+    final = end - (3 if fmt == "dfs_term" else 1)  # dfs_term: the target, before "> ★"
+    pred[final] = final - 1
     query = {"source": N["s"], "target": N["a2"], "path": [N["a1"], N["a2"]], "depth": 2, "branching": 2,
              "branch_order": [N["b1"], N["a1"]], "prompt_pos": start - 3, "answer_start": start, "answer_end": end}
     return {"tokens": tokens, "loss_mask": mask, "query_index": qidx, "depth": depth, "branching": branching,
@@ -203,8 +205,61 @@ def test_edge_order_checks():
 
 def test_roles_agree_with_formats():
     assert (checker.OTHER, checker.FINAL, checker.INTERMEDIATE, checker.BRACKET, checker.BACKTRACK_ROLE,
-            checker.END) == (formats.ROLE_OTHER, formats.ROLE_FINAL, formats.ROLE_INTERMEDIATE,
-                             formats.ROLE_BRACKET, formats.ROLE_BACKTRACK, formats.ROLE_END)
+            checker.END, checker.TERMINAL) == (formats.ROLE_OTHER, formats.ROLE_FINAL, formats.ROLE_INTERMEDIATE,
+                                               formats.ROLE_BRACKET, formats.ROLE_BACKTRACK, formats.ROLE_END,
+                                               formats.ROLE_TERMINAL)
+
+
+# Terminal edges: every leaf (b2, a2, e2, c2) gets one, ★ for the targets a2 and c2
+TERM_EDGES = EDGES + " b2 > ⊥ c2 > ★ e2 > ⊥ a2 > ★"
+TERM_ANSWER = "b1 > b2 > ⊥ <bt> a1 > a2 > ★"
+
+
+def test_terminal_edges_accepted():
+    """A sample with terminal edges, in every format (dfs_term only with them), with its metadata;
+    the isolated filler "w > ⊥" is allowed and is not a source; terminal edges count as edges."""
+    a = analyze(sample_tokens("dfs_term", TERM_EDGES, answer=TERM_ANSWER), "dfs_term", terminal_edges=True)
+    q = a["queries"][0]
+    assert q["target"] == N["a2"] and q["branch_order"] == [N["b1"], N["a1"]] and q["depth"] == 2
+    for fmt in ANSWERS:  # the other formats, unchanged, on the graph with terminal edges
+        analyze(sample_tokens(fmt, TERM_EDGES), fmt, terminal_edges=True)
+    s = full_metadata(sample_tokens("dfs_term", TERM_EDGES, answer=TERM_ANSWER), "dfs_term")
+    check_sample(s, "dfs_term", edge_order="random", num_edges=12, terminal_edges=True)
+    bad = dict(s, pred_pos=s["pred_pos"].copy())
+    bad["pred_pos"][-2], bad["pred_pos"][-4] = bad["pred_pos"][-4] + 2, -1  # the final answer on ★
+    fails(check_sample, bad, "dfs_term", contains="pred_pos")
+    a = analyze(sample_tokens("direct", TERM_EDGES + " w > ⊥"), "direct", terminal_edges=True)
+    assert N["w"] not in a["components"]
+    fails(analyze, sample_tokens("direct", TERM_EDGES + " w > ⊥", query="w", answer="a2"), "direct",
+          contains="not a source")
+
+
+def test_terminal_edges_rejected():
+    """Exactly one terminal edge per leaf, ★ iff the leaf is a target, none from a node with a
+    successor; terminal tokens never sources, targets or queried; present iff required; dfs_term
+    needs them and its answer is checked; edge order counts the terminal edge as the branch's last."""
+    def bad(edges, contains, fmt="direct", answer=None, targets=TARGETS_LIST, query="s", required=None):
+        fails(analyze, sample_tokens(fmt, edges, targets, answer, query), fmt, contains=contains,
+              terminal_edges=required)
+    bad(TERM_EDGES.replace(" e2 > ⊥", ""), "without a terminal edge")
+    bad(TERM_EDGES + " e2 > ⊥", "two terminal edges")
+    bad(TERM_EDGES.replace("b2 > ⊥", "b2 > ★"), "not a target")
+    bad(TERM_EDGES.replace("a2 > ★", "a2 > ⊥"), "is a target")
+    bad(TERM_EDGES + " a1 > ⊥", "has a successor")
+    bad(TERM_EDGES + " ⊥ > w", "unexpected token")                       # a terminal as a source
+    bad(TERM_EDGES, "unexpected token", targets="T: c2 a2 ★")            # in the target list
+    bad(TERM_EDGES, "malformed query prompt", query="⊥", answer="a2")    # queried
+    bad(TERM_EDGES, "without them", required=False)
+    bad(EDGES, "expected them", required=True)
+    bad(EDGES, "without terminal edges", fmt="dfs_term", answer=TERM_ANSWER)
+    bad(TERM_EDGES, "!= expected", fmt="dfs_term", answer="b1 > b2 <bt> a1 > a2 > ★")  # no "> ⊥"
+    bad(TERM_EDGES, "!= expected", fmt="dfs_term", answer="b1 > b2 > ⊥ <bt> a1 > a2")  # no "> ★"
+    fwd = "u > c1 c1 > c2 c2 > ★ s > b1 b1 > b2 b2 > ⊥ u > e1 e1 > e2 e2 > ⊥ s > a1 a1 > a2 a2 > ★"
+    s = full_metadata(sample_tokens("direct", fwd), "direct")
+    check_sample(s, "direct", edge_order="forward", terminal_edges=True)
+    early = fwd.replace(" a2 > ★", "").replace("u > c1", "a2 > ★ u > c1")  # a terminal edge before its branch
+    fails(check_sample, full_metadata(sample_tokens("direct", early), "direct"), "direct", edge_order="forward",
+          contains="forward")
 
 
 # Fixed-mode structure: the query s (2 branches of depth 2, target a2), a distractor trimmed to a

@@ -10,10 +10,16 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .vocab import ARROW, ASK, BACKTRACK, BOS, CLOSE, EOS, OPEN, PAD, QUERY, SEP, TARGETS, VOCAB, Vocab
+from .vocab import (ARROW, ASK, BACKTRACK, BOS, CLOSE, DEAD_END, EOS, OPEN, PAD, QUERY, SEP, TARGET_END, TARGETS,
+                    TERM_VOCAB, Vocab)
 
 # Roles, redefined here on purpose (must agree with formats.ROLE_*; a test compares them)
-OTHER, FINAL, INTERMEDIATE, BRACKET, BACKTRACK_ROLE, END = range(6)
+OTHER, FINAL, INTERMEDIATE, BRACKET, BACKTRACK_ROLE, END, TERMINAL = range(7)
+TERMINAL_TOKENS = (DEAD_END, TARGET_END)
+
+
+def _terminal(t: int) -> bool:
+    return t in TERMINAL_TOKENS
 
 
 class CheckError(Exception):
@@ -33,7 +39,7 @@ class Parsed:
         self.length = 0  # tokens up to EOS included (trailing PAD excluded)
 
 
-def parse(tokens: Sequence[int], vocab: Vocab = VOCAB) -> Parsed:
+def parse(tokens: Sequence[int], vocab: Vocab = TERM_VOCAB) -> Parsed:
     toks = [int(t) for t in tokens]
     p = Parsed()
     n = len(toks)
@@ -55,9 +61,10 @@ def parse(tokens: Sequence[int], vocab: Vocab = VOCAB) -> Parsed:
                 raise CheckError(f"edge at position {i} after the target list")
             if i + 2 >= n:
                 raise CheckError(f"malformed edge at position {i}")
-            if toks[i + 1] == ARROW and vocab.is_node(toks[i + 2]):
+            # the destination: a node, or a terminal token (terminal edges); a source is always a node
+            if toks[i + 1] == ARROW and (vocab.is_node(toks[i + 2]) or _terminal(toks[i + 2])):
                 syntax, dest = "arrow", i + 2
-            elif vocab.is_node(toks[i + 1]) and toks[i + 2] == SEP:
+            elif (vocab.is_node(toks[i + 1]) or _terminal(toks[i + 1])) and toks[i + 2] == SEP:
                 syntax, dest = "pair", i + 1
             else:
                 raise CheckError(f"malformed edge at position {i}")
@@ -74,7 +81,7 @@ def parse(tokens: Sequence[int], vocab: Vocab = VOCAB) -> Parsed:
         raise CheckError("no target list")
     if not p.edges:
         raise CheckError("no edges")
-    answer_tokens = {OPEN, CLOSE, BACKTRACK, ARROW}
+    answer_tokens = {OPEN, CLOSE, BACKTRACK, ARROW, DEAD_END, TARGET_END}
     while i < n:
         if toks[i] != QUERY:
             raise CheckError(f"expected Q: at position {i}")
@@ -105,9 +112,12 @@ def parse(tokens: Sequence[int], vocab: Vocab = VOCAB) -> Parsed:
 
 
 class Graph:
-    """Directed graph of the parsed edges, with the structural checks of the task."""
+    """Directed graph of the parsed edges between nodes (terminal edges excluded), with the
+    structural checks of the task. extra_nodes: nodes without such edges (the isolated filler
+    node of terminal_edges). edge_index: an edge's rank among these edges, which orders them as
+    the full edge list does."""
 
-    def __init__(self, edges: List[Tuple[int, int]]):
+    def __init__(self, edges: List[Tuple[int, int]], extra_nodes: Sequence[int] = ()):
         self.edges = edges
         self.edge_index = {}
         self.out: Dict[int, List[int]] = {}
@@ -124,6 +134,9 @@ class Graph:
             self.indeg[v] = self.indeg.get(v, 0) + 1
             self.indeg.setdefault(u, 0)
             self.parent[v] = u
+        for v in extra_nodes:
+            self.out.setdefault(v, [])
+            self.indeg.setdefault(v, 0)
         self.nodes = list(self.out)
 
     def check_no_merges(self):
@@ -213,21 +226,66 @@ def expected_answer(fmt: str, branches: List[List[int]], target_branch: int,
                 return ids, roles[:-1] + [FINAL]
             ids.append(BACKTRACK)
             roles.append(BACKTRACK_ROLE)
+    if fmt == "dfs_term":  # every branch: its nodes joined by ">", then "> ⊥" (then <bt>) or "> ★"
+        ids, roles = [], []
+        for k, br in enumerate(branches):
+            for i, node in enumerate(br):
+                ids += [ARROW, node] if i else [node]
+                roles += [BRACKET, INTERMEDIATE] if i else [INTERMEDIATE]
+            if k == target_branch:
+                return ids + [ARROW, TARGET_END], roles[:-1] + [FINAL, BRACKET, TERMINAL]
+            ids += [ARROW, DEAD_END, BACKTRACK]
+            roles += [BRACKET, TERMINAL, BACKTRACK_ROLE]
     raise CheckError(f"unknown answer format {fmt!r}")
 
 
-def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = VOCAB, num_targets: Optional[int] = None) -> dict:
+def check_terminals(p: Parsed, g: Graph, target_set: set, vocab: Vocab, required: Optional[bool]) -> bool:
+    """Terminal edges, if any: exactly one per leaf (a node without a successor), "★" iff the leaf is
+    a target, none from a node with a successor. required: True / False (whether the set must have
+    them), None: either. Returns whether the sample has them."""
+    term = [(u, v) for u, v in p.edges if _terminal(v)]
+    if required is not None and bool(term) != required:
+        raise CheckError("no terminal edges, expected them" if required else "terminal edges in a set without them")
+    if not term:
+        return False
+    of = {}
+    for u, v in term:
+        if u in of:
+            raise CheckError(f"node {vocab.tokens[u]} has two terminal edges")
+        of[u] = v
+    for v in g.nodes:
+        if g.out[v]:
+            if v in of:
+                raise CheckError(f"terminal edge from {vocab.tokens[v]}, which has a successor")
+        elif v not in of:
+            raise CheckError(f"leaf {vocab.tokens[v]} without a terminal edge")
+        elif of[v] != (TARGET_END if v in target_set else DEAD_END):
+            raise CheckError(f"leaf {vocab.tokens[v]}: {vocab.tokens[of[v]]}, but it is "
+                             f"{'' if v in target_set else 'not '}a target")
+    return True
+
+
+def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = TERM_VOCAB, num_targets: Optional[int] = None,
+            terminal_edges: Optional[bool] = None) -> dict:
     """Parse and check the graph and the answers. Returns what was derived; raises CheckError.
 
     Invariants: no self-loops, duplicate edges, merges or cycles; every component is a root whose
     branches all have the same depth and never branch (branching only at roots); at most one target
     per component, each target at the end of a branch; at least 2 targets (exactly num_targets if
-    given). Components without a target are allowed."""
+    given). Components without a target are allowed. Terminal edges (check_terminals; required or
+    forbidden by terminal_edges, if given) are not part of the graph; with them, a node whose only
+    edge is its terminal edge "x > ⊥" (the isolated filler) is allowed, and is not a source."""
     p = parse(tokens, vocab)
-    g = Graph(p.edges)
+    regular = [(u, v) for u, v in p.edges if not _terminal(v)]
+    in_regular = {x for e in regular for x in e}
+    isolated = [u for u, v in p.edges if _terminal(v) and u not in in_regular]
+    g = Graph(regular, isolated)
     g.check_no_merges()
     g.check_acyclic()
     target_set = set(p.targets)
+    has_terminals = check_terminals(p, g, target_set, vocab, terminal_edges)
+    if fmt == "dfs_term" and not has_terminals:
+        raise CheckError("answer format dfs_term without terminal edges")
     if len(target_set) != len(p.targets):
         raise CheckError("duplicate target in the target list")
     if len(p.targets) < 2:
@@ -243,6 +301,8 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = VOCAB, num_targets: 
     reached_by: Dict[int, int] = {}
     components = {}
     for r in g.roots():
+        if r in isolated:
+            continue
         brs = g.branches(r)
         if len({len(b) for b in brs}) != 1:
             raise CheckError(f"source {vocab.tokens[r]}: paths of different lengths")
@@ -295,11 +355,15 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = VOCAB, num_targets: 
 
 
 def check_edge_order(p: Parsed, g: Graph, edge_order: str) -> None:
+    """reverse: every edge after the edges leaving its destination; forward: before them (a branch's
+    terminal edge included: it leaves the branch's end)."""
     if edge_order == "random":
         return
+    leaving: Dict[int, List[int]] = {}
     for k, (u, v) in enumerate(p.edges):
-        for w in g.out[v]:
-            later = g.edge_index[(v, w)]
+        leaving.setdefault(u, []).append(k)
+    for k, (u, v) in enumerate(p.edges):
+        for later in leaving.get(v, []):
             if edge_order == "reverse" and later > k:
                 raise CheckError(f"reverse order: edge {u}>{v} appears before its successor")
             if edge_order == "forward" and later < k:
@@ -307,17 +371,18 @@ def check_edge_order(p: Parsed, g: Graph, edge_order: str) -> None:
 
 
 def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_position: Optional[str] = None,
-                 num_edges: Optional[int] = None, num_targets: Optional[int] = None, vocab: Vocab = VOCAB,
-                 syntax: Optional[str] = None) -> dict:
+                 num_edges: Optional[int] = None, num_targets: Optional[int] = None, vocab: Vocab = TERM_VOCAB,
+                 syntax: Optional[str] = None, terminal_edges: Optional[bool] = None) -> dict:
     """Full check of a sample (generate.Sample, or a dict with the same fields as arrays).
 
     Checks the graph and the answers from the tokens, then the metadata against them. Raises
     CheckError with the first problem found; returns the analysis otherwise. num_targets: the
     exact number of targets required (fixed mode); syntax: the edge and prompt syntax required
-    (arrow | pair; the parser reads it from the edges)."""
+    (arrow | pair; the parser reads it from the edges); terminal_edges: whether the sample must
+    have terminal edges (None: either)."""
     get = (lambda k: sample[k]) if isinstance(sample, dict) else (lambda k: getattr(sample, k))
     tokens = np.asarray(get("tokens"))
-    a = analyze(tokens, fmt, vocab, num_targets=num_targets)
+    a = analyze(tokens, fmt, vocab, num_targets=num_targets, terminal_edges=terminal_edges)
     p, g = a["parsed"], a["graph"]
     if edge_order is not None:
         check_edge_order(p, g, edge_order)
@@ -339,7 +404,7 @@ def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_pos
         exp["loss_mask"][q["answer_start"]:hi] = True
         exp["role"][q["answer_start"]:q["answer_end"]] = q["roles"]
         exp["role"][q["answer_end"]] = END
-        final = q["answer_end"] - 1
+        final = q["answer_start"] + q["roles"].index(FINAL)  # the last answer token, but in dfs_term the target
         exp["pred_pos"][final] = final - 1
     for k, v in exp.items():
         got = np.asarray(get(k))

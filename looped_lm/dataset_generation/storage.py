@@ -17,9 +17,9 @@ from typing import Dict, Iterable, List, Optional
 import numpy as np
 
 from .config import TaskConfig
-from .formats import ROLE_BACKTRACK, ROLE_BRACKET, ROLE_END, ROLE_FINAL, ROLE_INTERMEDIATE
+from .formats import ROLE_BACKTRACK, ROLE_BRACKET, ROLE_END, ROLE_FINAL, ROLE_INTERMEDIATE, ROLE_TERMINAL
 from .generate import Sample, make_sample
-from .vocab import ARROW, BACKTRACK, CLOSE, OPEN, VOCAB, Vocab
+from .vocab import ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, TARGET_END, TERM_VOCAB, VOCAB, Vocab, vocab_for
 
 FORMAT_VERSION = 3
 READABLE_VERSIONS = (2, 3)
@@ -36,7 +36,10 @@ def stream_id(name: str) -> int:
 
 
 def write_set(out_dir: str, config: TaskConfig, num_samples: int, seed: int, stream: int,
-              split: str = "eval", readable: int = 5, vocab: Vocab = VOCAB) -> dict:
+              split: str = "eval", readable: int = 5, vocab: Optional[Vocab] = None) -> dict:
+    """vocab: the set's vocabulary, by default VOCAB, or TERM_VOCAB with terminal edges (so sets
+    without them keep VOCAB's fingerprint)."""
+    vocab = vocab if vocab is not None else vocab_for(config.terminal_edges)
     assert vocab.size <= np.iinfo(np.uint16).max + 1
     os.makedirs(out_dir, exist_ok=True)
     tok = []
@@ -105,14 +108,18 @@ class StoredSet:
     """Read access to a set written by write_set. get(i) returns a dict with the fields of
     generate.Sample (arrays, and the list of query records)."""
 
-    def __init__(self, path: str, vocab: Vocab = VOCAB):
+    def __init__(self, path: str, vocab: Optional[Vocab] = None):
+        """vocab: the vocabulary the set must have been written with; None: VOCAB or TERM_VOCAB
+        (self.vocab is the one it was written with)."""
         self.path = path
         with open(os.path.join(path, "meta.json")) as f:
             self.meta = json.load(f)
         if self.meta["format_version"] not in READABLE_VERSIONS:
             raise ValueError(f"{path}: format version {self.meta['format_version']}, readable: {READABLE_VERSIONS}")
-        if self.meta["vocab_fingerprint"] != vocab.fingerprint():
+        known = {v.fingerprint(): v for v in ([vocab] if vocab is not None else [VOCAB, TERM_VOCAB])}
+        if self.meta["vocab_fingerprint"] not in known:
             raise ValueError(f"{path} was written with a different vocabulary")
+        self.vocab = known[self.meta["vocab_fingerprint"]]
         self.config = TaskConfig.from_dict(self.meta["config"])
         self.a = {}
         for name in os.listdir(path):
@@ -163,10 +170,13 @@ def token_metadata(tokens: np.ndarray, queries: List[dict]) -> Dict[str, np.ndar
         out["loss_mask"][a0:a1 + 1] = True
         ans = tokens[a0:a1]
         role = np.full(len(ans), ROLE_INTERMEDIATE, np.int8)
-        role[(ans == OPEN) | (ans == CLOSE) | (ans == ARROW)] = ROLE_BRACKET  # ">": dfs_sep
+        role[(ans == OPEN) | (ans == CLOSE) | (ans == ARROW)] = ROLE_BRACKET  # ">": dfs_sep, dfs_term
         role[ans == BACKTRACK] = ROLE_BACKTRACK
-        role[-1] = ROLE_FINAL
+        terminal = (ans == DEAD_END) | (ans == TARGET_END)
+        role[terminal] = ROLE_TERMINAL
+        final = len(ans) - (3 if terminal[-1] else 1)  # dfs_term: the target, before "> ★"
+        role[final] = ROLE_FINAL
         out["role"][a0:a1] = role
         out["role"][a1] = ROLE_END
-        out["pred_pos"][a1 - 1] = a1 - 2
+        out["pred_pos"][a0 + final] = a0 + final - 1
     return out

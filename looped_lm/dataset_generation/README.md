@@ -280,7 +280,9 @@ its root. The audit reports them and doesn't count them as shortcuts (§14).
 ## 6. Tokens and layout
 
 Vocabulary (`vocab.json`, the same for every set): 11 special tokens, then the node names
-`n0` … `n2047`, 2059 tokens in total.
+`n0` … `n2047`, 2059 tokens in total. Sets with terminal edges (below) use the same vocabulary
+with two tokens appended, 2061 in all (`TERM_VOCAB`); every other id is unchanged, and sets
+without terminal edges keep the 2059-token vocabulary and its fingerprint.
 
 | id | token | use |
 |---:|---|---|
@@ -295,6 +297,7 @@ Vocabulary (`vocab.json`, the same for every set): 11 special tokens, then the n
 | 9 | `<bt>` | backtrack marker (dfs) |
 | 10 | `;` | query separator: after every answer except the last; in pair syntax also ends each edge |
 | 11 … 2058 | `n0` … `n2047` | node names |
+| 2059, 2060 | `⊥`, `★` | terminal edges only: the successor of a dead end, of a target |
 
 Layout with `targets_position="after"` (the default):
 
@@ -322,6 +325,24 @@ telling the two apart is part of the chase. Pair syntax needs `targets_position=
 graph, edge order, targets and queries as arrow syntax, and the same number of tokens per edge;
 each prompt is one token shorter.
 
+**Terminal edges** (`terminal_edges=true`; off by default, and then absent from the saved config,
+so existing configs, samples and sets are unchanged). Every branch end of every component
+(queried, distractor, padding, filler) gets one more edge: `x > ⊥` for a dead end, `t > ★` for a
+target. Every leaf of the graph then has exactly one outgoing edge, so that "this node has no
+successor" becomes "this node's successor is `⊥`", a lookup like any other (the reason for the
+option: looped_lm/README.md §6, "Terminal edges").
+- **Ordinary edges:** shuffled with the others in random order; in forward and reverse order a
+  terminal edge is the last edge of its branch. They count toward the edge count, so a branch
+  costs d + 1 edges and a component (d + 1)·b. The worst-case check (`check_batch_edges`)
+  counts them: `configs/train.json` needs 216 edges with them (4 queries × 36 + 8 single-chain
+  distractors × 9), so `configs/train_term.json` (train.json with terminal edges) draws 216–512.
+- **Unchanged:** d (edges from the source to the branch end, the terminal edge excluded), b,
+  the target list and the queries.
+- **A remainder of 1 edge:** no component has fewer than 2 edges, so padding never takes a
+  component that would leave exactly 1 edge, and when the required components alone leave 1, the
+  filler is an isolated node with its terminal edge, `x > ⊥` (not a source: never queried, no
+  target). With padding avoiding it, this never happened in 2,000 samples of train_term.json.
+
 ## 7. Answer formats
 
 Throughout, `b_1 … b_b` are the source's branches in canonical order, and `b_k[l]` is the node
@@ -335,6 +356,7 @@ at level l of branch k (level 1 = first node after the source; level d = the end
 | `frontier` | for each level l = 1 … d: `[ b_1[l] … b_b[l] ]`; then `t` | d·(b + 2) + 1 |
 | `dfs` | branches in canonical order. A dead-end branch is written out in full (levels 1 … d), then `<bt>`. The target branch is written out (its last node is `t`), and the answer stops there. | k·(d + 1) + d, where k = dead-end branches before the target branch |
 | `dfs_sep` | `dfs` with the nodes of a branch joined by `>`: `b_1[1] > … > b_1[d] <bt> … > t` (arrow syntax only) | k·2d + 2d − 1 |
+| `dfs_term` | `dfs_sep` with each branch closed by its terminal edge: `b_1[1] > … > b_1[d] > ⊥ <bt> … > t > ★` (needs terminal edges; arrow syntax only) | k·(2d + 2) + 2d + 1 |
 
 **Frontier.** Every hop is written out explicitly. The last bracket holds the target and the
 b − 1 dead ends, so the final token is a pure selection among the last bracket. Nodes keep their
@@ -347,9 +369,15 @@ dfs answer is the same as the path answer.
 `x > t`, so it is found by the lookup of a query (§6). The `>` tokens have role 3 (bracket) and
 are in the loss: writing `>` instead of `<bt>` or the end token says the node has a successor.
 
+**dfs_term.** Every node of the answer is followed by `>`, since every node now has an outgoing
+edge, and the token after it is that edge's destination: the next node, `⊥` or `★`, each a
+lookup. `<bt>` follows `⊥` and the end token follows `★`, both fixed by the token copied before.
+`⊥` and `★` have role 6 (terminal); the final answer (role 1, its predicting position in
+`pred_pos`) is still the target t, three tokens before the end.
+
 After every answer, the model must produce `;`, or `<eos>` after the last query. That token is
 in the loss, so the model learns to signal that an answer is complete (variable length in
-`path`, `frontier`, `dfs` and `dfs_sep`).
+`path`, `frontier`, `dfs`, `dfs_sep` and `dfs_term`).
 
 ## 8. What a sample contains
 
@@ -362,7 +390,7 @@ the datasets return them as tensors.
 | `loss_mask` | bool [L] | true on answer tokens (including intermediate nodes, brackets and `<bt>`) and on the `;` / `<eos>` ending each answer; false on `<bos>`, edges, the target list and query prompts (`Q: x ?`) |
 | `query_index` | int [L] | the token's query (from its `Q:` to its end token), −1 elsewhere |
 | `depth`, `branching` | int [L] | d and b of the token's query, 0 elsewhere |
-| `role` | int [L] | 0 other, 1 final answer, 2 intermediate node, 3 bracket, 4 backtrack marker, 5 end (`;` / `<eos>` after an answer) |
+| `role` | int [L] | 0 other, 1 final answer, 2 intermediate node, 3 bracket, 4 backtrack marker, 5 end (`;` / `<eos>` after an answer), 6 terminal (`⊥` / `★` in dfs_term) |
 | `pred_pos` | int [L] | at a final answer: the position whose output predicts it (its position − 1); −1 elsewhere |
 | `queries` | list of dicts | per query, in query order: `source`, `target`, `path` (levels 1 … d, ending at the target), `depth`, `branching`, `branch_order` (first node of each branch, canonical order), `prompt_pos` (position of `Q:`), `answer_start`, `answer_end` (position of the end token; the answer is `tokens[answer_start:answer_end]`) |
 | `num_edges`, `num_components`, `num_targets` | int | sample-level counts |
@@ -397,9 +425,10 @@ compare the argmax at `pred_pos[t]` with `tokens[t]` wherever `role == 1`.
 | `trim_edges` | `null` | | `fixed` only: the budget the distractors are trimmed to, if smaller than the edge count; the rest is padding. Used by the companion sets B (§12) |
 | `edge_order` | `"random"` | | `random`, `reverse` or `forward` (§3) |
 | `targets_position` | `"after"` | | `after` or `before` the edges |
-| `answer_format` | `"direct"` | | `direct`, `path`, `frontier`, `dfs`, `dfs_sep` or `copy` (§7) |
+| `answer_format` | `"direct"` | | `direct`, `path`, `frontier`, `dfs`, `dfs_sep`, `dfs_term` (needs `terminal_edges`) or `copy` (§7) |
 | `syntax` | `"arrow"` | | `arrow` (`s > d`, `Q: x ?`) or `pair` (`s d ;`, `Q: x`; needs `targets_position="after"`) (§6) |
 | `pool_size` | 2048 | | names are drawn from `n0 … n{pool_size−1}` |
+| `terminal_edges` | `false` | | every branch end gets an edge to `⊥` (dead end) or `★` (target), counted in the edge count (§6); left out of the saved config when false |
 
 **Distributions** (`Dist`), for every field marked "sampled":
 - `4`: always 4;
@@ -710,9 +739,18 @@ never the generator or `formats.py`, so a generator bug can't hide itself. It:
 
    Optionally it also checks the edge order (each edge before or after its successor), the
    target-list position, and the edge count.
+5. **Checks terminal edges**, when the sample has any (`terminal_edges=True` requires them,
+   `False` forbids them). They are kept out of the graph of step 2:
+   - exactly one terminal edge from every leaf (a node without a successor), and none from a
+     node with a successor;
+   - `★` iff the leaf is in the target list;
+   - `⊥` and `★` only as edge destinations: never a source, in the target list or queried;
+   - a node whose only edge is `x > ⊥` (the isolated filler) is allowed and is not a source;
+   - in forward and reverse order, a terminal edge counts as the successor of its branch's
+     last edge; `dfs_term` answers need terminal edges.
 
-`check_sample(sample, fmt, edge_order, targets_position, num_edges, num_targets)` raises
-`CheckError` with the first problem found.
+`check_sample(sample, fmt, edge_order, targets_position, num_edges, num_targets, syntax,
+terminal_edges)` raises `CheckError` with the first problem found.
 
 ### Audit (`audit.py`)
 
@@ -884,8 +922,8 @@ Measured in `fixed` mode, 2,000 samples per set.
 ## 16. Tests
 
 ```bash
-python tests/looped_lm/test_checker.py      # the checker on hand-written graphs (18 tests)
-python tests/looped_lm/test_generator.py    # generator, datasets, storage, suites, audit (31 tests)
+python tests/looped_lm/test_checker.py      # the checker on hand-written graphs (20 tests)
+python tests/looped_lm/test_generator.py    # generator, datasets, storage, suites, audit (34 tests)
 ```
 
 `tests/looped_lm/per_component_reference.json` holds fingerprints of `per_component` samples
@@ -963,3 +1001,26 @@ They run standalone (no pytest needed) and also under pytest. They cover:
 - **The exclusion heuristics on a hand-built sample** with 3 targets: when the nearest and most
   recent target is the answer, both score 0; when they're another target, both score 1/2. And
   over the T possible excluded targets, the mean is exactly 1/T.
+- **Terminal edges:**
+  - off by default and absent from the saved config; `VOCAB` and its fingerprint unchanged;
+    `TERM_VOCAB` = `VOCAB` + `⊥`, `★` (ids 2059, 2060, not node names); both vocabulary files
+    round-trip; a set records `VOCAB` without terminal edges and `TERM_VOCAB` with them, reads
+    back identical to the generated samples (dfs_term roles and `pred_pos` rebuilt), and a
+    terminal-edge set is refused as `VOCAB`; `dfs_term` without terminal edges is refused;
+  - every format, order and target position passes the checker with and without terminal
+    edges (1,950 samples); in fixed, per-component and tight trimming configs and every order,
+    `★` count = T, the exact edge count, trimming no more than needed at d + 1 edges per branch,
+    and dfs_term answers: `> ★` then the end token at the target, `<bt>` after every `⊥`, `>`
+    after every node, the length bound reached when the target branch is last;
+  - `configs/train_term.json` is train.json with terminal edges and 216–512 edges (its worst
+    case); train.json's 192 is refused with the explanation; batches of train_term.json have the
+    batch's edge count and pass the checker;
+  - a remainder of 1 edge gives the isolated filler `x > ⊥`; padding never leaves 1; filler shapes
+    have (d + 1)·b = r edges; the isolated filler is rare in train_term.json;
+  - the checker (hand-written graphs): a valid dfs_term sample with its metadata (and a final
+    answer misplaced onto `★` rejected); the isolated filler accepted and not a source; rejected:
+    a leaf without a terminal edge, two terminal edges, `★` on a dead end, `⊥` on a target, a
+    terminal edge from an inner node, a terminal token as a source, in the target list or
+    queried, terminal edges where they're forbidden or missing where required, dfs_term without
+    them, dfs_term answers missing `> ⊥` or `> ★`, and a terminal edge before its branch in
+    forward order.

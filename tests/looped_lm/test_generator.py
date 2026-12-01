@@ -21,7 +21,8 @@ from looped_lm.dataset_generation.config import ANSWER_FORMATS, EDGE_ORDERS, TAR
 from looped_lm.dataset_generation.dataset import GeneratedDataset, StoredDataset, TrainStream, collate  # noqa: E402
 from looped_lm.dataset_generation.generate import batch_edges, make_batch, make_sample  # noqa: E402
 from looped_lm.dataset_generation.storage import StoredSet, write_set  # noqa: E402
-from looped_lm.dataset_generation.vocab import ARROW, ASK, BACKTRACK, CLOSE, OPEN, QUERY, SEP, VOCAB  # noqa: E402
+from looped_lm.dataset_generation.vocab import (ARROW, ASK, BACKTRACK, CLOSE, DEAD_END, EOS, OPEN, QUERY, SEP,  # noqa: E402
+                                                TARGET_END, TERM_VOCAB, VOCAB, Vocab)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_checker import N, seq  # noqa: E402
 
@@ -37,6 +38,7 @@ TIGHT = dict(targets_mode="fixed", depth={"range": [2, 6]}, branching={"range": 
              num_queries={"range": [1, 2]}, num_targets={"range": [6, 10]}, total_edges={"range": [126, 200]})
 SUITE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "looped_lm", "dataset_generation",
                      "configs", "eval_suite.json")
+CONFIGS = os.path.join(os.path.dirname(SUITE))
 
 
 def same_sample(a, b):
@@ -52,18 +54,20 @@ def same_sample(a, b):
 
 def test_checker_accepts_every_configuration():
     n = 0
-    for fmt, order, pos in itertools.product(ANSWER_FORMATS, EDGE_ORDERS, TARGET_POSITIONS):
-        cfg = TaskConfig(**MIXED, answer_format=fmt, edge_order=order, targets_position=pos)
+    for fmt, order, pos, term in itertools.product(ANSWER_FORMATS, EDGE_ORDERS, TARGET_POSITIONS, (False, True)):
+        if fmt == "dfs_term" and not term:
+            continue
+        cfg = TaskConfig(**MIXED, answer_format=fmt, edge_order=order, targets_position=pos, terminal_edges=term)
         for i in range(25):
             s = make_sample(cfg, 5, i)
-            check_sample(s, fmt, order, pos, num_edges=s.num_edges)
+            check_sample(s, fmt, order, pos, num_edges=s.num_edges, terminal_edges=term)
             n += 1
     # Separate distractor distributions and no padding
     cfg = TaskConfig(depth=3, branching=2, num_queries=2, num_distractors=4, distractor_depth={"range": [1, 9]},
                      distractor_branching=[1, 5], answer_format="dfs")
     for i in range(50):
         check_sample(make_sample(cfg, 0, i), "dfs")
-    assert n == 25 * len(ANSWER_FORMATS) * len(EDGE_ORDERS) * len(TARGET_POSITIONS) == 900
+    assert n == 25 * (2 * len(ANSWER_FORMATS) - 1) * len(EDGE_ORDERS) * len(TARGET_POSITIONS) == 1950
 
 
 def test_edge_count_and_targets():
@@ -188,7 +192,7 @@ def test_canonical_order_in_frontier_and_dfs():
 
 def test_loss_mask():
     for fmt in ANSWER_FORMATS:
-        cfg = TaskConfig(**MIXED, answer_format=fmt, targets_position="before")
+        cfg = TaskConfig(**MIXED, answer_format=fmt, targets_position="before", terminal_edges=fmt == "dfs_term")
         for i in range(30):
             s = make_sample(cfg, 0, i)
             expected = np.zeros(len(s), bool)
@@ -465,7 +469,8 @@ def test_fixed_mode_targets_trimming_and_queries():
     tight = TaskConfig(**dict(TIGHT, total_edges=126))
     loose = TaskConfig(**dict(TIGHT, total_edges=400))  # never trims: at most 10 x 36 = 360
     num_trimmed, n = 0, 0
-    for c, (fmt, order, pos) in enumerate(itertools.product(ANSWER_FORMATS, EDGE_ORDERS, TARGET_POSITIONS)):
+    formats = [f for f in ANSWER_FORMATS if f != "dfs_term"]  # terminal edges: test_terminal_edges_budget
+    for c, (fmt, order, pos) in enumerate(itertools.product(formats, EDGE_ORDERS, TARGET_POSITIONS)):
         t_cfg, l_cfg = (c.replace(answer_format=fmt, edge_order=order, targets_position=pos) for c in (tight, loose))
         for i in range(12 * c, 12 * c + 12):
             n += 1
@@ -640,10 +645,10 @@ def test_copy_format():
 
 
 def test_pair_syntax():
-    """Pair syntax ("x t ;", "Q: x"): valid in every format but dfs_sep and every order; the same graph, targets and
-    queries as arrow syntax; the answer predicted from the queried name, whose edge destination has
+    """Pair syntax ("x t ;", "Q: x"): valid in every format but dfs_sep and dfs_term and every order; the same graph,
+    targets and queries as arrow syntax; the answer predicted from the queried name, whose edge destination has
     it as predecessor; arrow samples unchanged; misuse rejected."""
-    for fmt, order in itertools.product([f for f in ANSWER_FORMATS if f != "dfs_sep"], EDGE_ORDERS):
+    for fmt, order in itertools.product([f for f in ANSWER_FORMATS if f not in ("dfs_sep", "dfs_term")], EDGE_ORDERS):
         for base in (FIXED, MIXED):
             arrow_cfg = TaskConfig(**base, answer_format=fmt, edge_order=order)
             pair_cfg = arrow_cfg.replace(syntax="pair")
@@ -692,6 +697,144 @@ def test_pair_syntax():
         assert "syntax" in str(e)
     else:
         raise AssertionError("mixed syntaxes must be rejected")
+
+def test_terminal_edges_off_by_default_and_vocabularies():
+    """terminal_edges is off by default and then absent from the saved config; VOCAB and its
+    fingerprint are unchanged; TERM_VOCAB appends ⊥ and ★, which are not node names; a set records
+    VOCAB without terminal edges and TERM_VOCAB with them, and reads back either way; dfs_term
+    needs terminal edges."""
+    cfg = TaskConfig(**FIXED)
+    assert not cfg.terminal_edges and "terminal_edges" not in cfg.to_dict()
+    assert cfg.replace(terminal_edges=True).to_dict()["terminal_edges"] is True
+    assert TaskConfig.from_dict(cfg.replace(terminal_edges=True).to_dict()).terminal_edges
+    assert VOCAB.size == 2059 and VOCAB.fingerprint() == "b3cf5d159aec9718"  # the fingerprint of every existing set
+    assert TERM_VOCAB.size == 2061 and TERM_VOCAB.tokens[:VOCAB.size] == VOCAB.tokens
+    assert TERM_VOCAB.decode([DEAD_END, TARGET_END]) == ["⊥", "★"] and (DEAD_END, TARGET_END) == (2059, 2060)
+    assert not any(v.is_node(t) for v in (VOCAB, TERM_VOCAB) for t in (DEAD_END, TARGET_END))
+    assert TERM_VOCAB.is_node(DEAD_END - 1) and TERM_VOCAB.is_terminal(DEAD_END) and not VOCAB.is_terminal(DEAD_END)
+    for bad in (dict(answer_format="dfs_term"), dict(terminal_edges="yes")):
+        try:
+            TaskConfig(**FIXED, **bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(bad)
+    with tempfile.TemporaryDirectory() as d:
+        for v in (VOCAB, TERM_VOCAB):
+            v.save(os.path.join(d, "v.json"))
+            assert Vocab.load(os.path.join(d, "v.json")).tokens == v.tokens
+            assert ("terminals" in json.load(open(os.path.join(d, "v.json")))) == v.terminals
+        term = cfg.replace(terminal_edges=True, answer_format="dfs_term")
+        for c, name, vocab in ((cfg, "plain", VOCAB), (term, "term", TERM_VOCAB)):
+            meta = write_set(os.path.join(d, name), c, 20, seed=1, stream=3, readable=2)
+            assert (meta["vocab_fingerprint"], meta["vocab_size"]) == (vocab.fingerprint(), vocab.size)
+            st = StoredSet(os.path.join(d, name))
+            assert st.vocab is vocab and st.config.to_dict() == c.to_dict()
+            for i in range(20):
+                rec = st.get(i)
+                assert same_sample(rec, make_sample(c, 1, i, "eval", 3))  # roles and pred_pos rebuilt, dfs_term too
+                check_sample(rec, c.answer_format, num_edges=rec["num_edges"], terminal_edges=c.terminal_edges)
+        try:
+            StoredSet(os.path.join(d, "term"), vocab=VOCAB)
+        except ValueError as e:
+            assert "different vocabulary" in str(e)
+        else:
+            raise AssertionError("a terminal-edge set must not read as VOCAB")
+
+
+def _answer(s, q):
+    return [int(t) for t in s.tokens[q["answer_start"]:q["answer_end"]]]
+
+
+def test_terminal_edges_structure_and_budget():
+    """With terminal edges, every branch end of every component has one, ★ exactly at the targets
+    (the checker), the sample has exactly its edge count (each branch costing depth + 1), trimming
+    removes no more than needed, and dfs_term answers are dfs_sep with each branch closed by "> ⊥"
+    (then <bt>) or "> ★" (then the end token), within max_answer_length."""
+    tight = dict(TIGHT, total_edges=160)  # worst case with terminal edges: 2 x 42 + 9 chains x 7 = 147
+    for base, order in itertools.product((FIXED, MIXED, tight), EDGE_ORDERS):
+        cfg = TaskConfig(**base, edge_order=order, terminal_edges=True, answer_format="dfs_term")
+        for i in range(40):
+            s = make_sample(cfg, 2, i)
+            check_sample(s, "dfs_term", order, num_edges=s.num_edges, terminal_edges=True,
+                         num_targets=s.num_targets if cfg.fixed else None)
+            p = parse(s.tokens)
+            assert sum(v == TARGET_END for _, v in p.edges) == s.num_targets
+            if base is tight:
+                assert s.num_edges == 160
+                need = sum((q["depth"] + 1) * q["branching"] for q in s.queries) + \
+                    sum((x["depth"] + 1) * x["branching"] for x in s.distractors)
+                assert need <= 160
+                if s.trimmed:
+                    assert any(need + x["depth"] + 1 > 160 for x in s.distractors if x["branching"] < x["drawn_branching"])
+            for q in s.queries:
+                ans = _answer(s, q)
+                end = int(s.tokens[q["answer_end"]])
+                assert ans[-2:] == [ARROW, TARGET_END] and ans[-3] == q["target"] and end in (SEP, EOS)
+                assert ans.count(TARGET_END) == 1 and ans.count(DEAD_END) == ans.count(BACKTRACK) == q["branch_order"].index(
+                    q["path"][0])
+                for k, t in enumerate(ans[:-1]):
+                    if t == DEAD_END:
+                        assert ans[k + 1] == BACKTRACK
+                    if VOCAB.is_node(t):
+                        assert ans[k + 1] == ARROW
+                assert len(ans) <= formats.max_answer_length("dfs_term", q["depth"], q["branching"])
+                if q["path"][0] == q["branch_order"][-1]:  # the target's branch is the last: the worst case
+                    assert len(ans) == formats.max_answer_length("dfs_term", q["depth"], q["branching"])
+    # train_term.json: train.json with terminal edges and the worst case 4 x 36 + 8 chains x 9 = 216
+    train = TaskConfig.load(os.path.join(CONFIGS, "train.json"))
+    term = TaskConfig.load(os.path.join(CONFIGS, "train_term.json"))
+    assert {k: v for k, v in term.to_dict().items() if k not in ("name", "total_edges", "terminal_edges")} == \
+        {k: v for k, v in train.to_dict().items() if k not in ("name", "total_edges")}
+    assert term.terminal_edges and term.total_edges.spec == {"range": [216, 512]} and term.max_required_edges() == 216
+    try:
+        TrainStream(train.replace(terminal_edges=True))
+    except ValueError as e:
+        assert "starts at 192, but a sample can need 216" in str(e) and "terminal edges included" in str(e), str(e)
+    else:
+        raise AssertionError("train.json's edge range must not fit terminal edges")
+    stream = TrainStream(term.replace(answer_format="dfs_term"), seed=0, batch_size=8)
+    for b in range(6):
+        batch = make_batch(stream.config, 0, b, 8)
+        n = batch_edges(stream.config, 0, b)
+        for s in batch:
+            assert s.num_edges == n
+            check_sample(s, "dfs_term", num_edges=n, num_targets=s.num_targets, terminal_edges=True)
+
+
+def test_terminal_edges_remainder_of_one():
+    """No component has fewer than 2 edges with terminal edges: padding never leaves exactly 1
+    edge, the filler has (depth + 1) x branching edges, and a remainder of 1 left by the required
+    components is the isolated filler "x > ⊥"."""
+    from looped_lm.dataset_generation.generate import _filler_shape, _fits
+    cfg = TaskConfig(targets_mode="fixed", depth=1, branching=1, num_queries=1, num_targets=2, total_edges=5,
+                     terminal_edges=True)  # 2 + 2 edges required: 1 left
+    for i in range(5):
+        s = make_sample(cfg, 0, i)
+        check_sample(s, "direct", num_edges=5, num_targets=2, terminal_edges=True)
+        p = parse(s.tokens)
+        regular = {x for u, v in p.edges if VOCAB.is_node(v) for x in (u, v)}
+        isolated = [(u, v) for u, v in p.edges if not VOCAB.is_node(v) and u not in regular]
+        assert len(isolated) == 1 and isolated[0][1] == DEAD_END
+    assert not _fits(4, 5, 1) and _fits(4, 5, 0) and _fits(5, 5, 1) and _fits(3, 5, 1) and not _fits(6, 5, 1)
+    rng = np.random.default_rng(0)
+    big = TaskConfig(**FIXED, terminal_edges=True)
+    assert _filler_shape(1, big, rng) == (0, 1)
+    for r in range(2, 60):
+        d, b = _filler_shape(r, big, rng)
+        assert (d + 1) * b == r and d >= 1
+        d, b = _filler_shape(r, TaskConfig(**FIXED), rng)
+        assert d * b == r
+    # In the training config, the isolated filler appears only for a remainder of 1: rarely
+    term = TaskConfig.load(os.path.join(CONFIGS, "train_term.json"))
+    n_iso = 0
+    for i in range(300):
+        s = make_sample(term, 0, i)
+        p = parse(s.tokens)
+        regular = {x for u, v in p.edges if VOCAB.is_node(v) for x in (u, v)}
+        n_iso += sum(1 for u, v in p.edges if not VOCAB.is_node(v) and u not in regular)
+    assert n_iso < 30, n_iso
+
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
