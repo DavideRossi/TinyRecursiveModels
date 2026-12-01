@@ -168,11 +168,13 @@ restarted. The schedule's cosine still runs over `--steps`; with a criterion, a 
 (`--min_lr_ratio 1.0`) keeps the learning rate independent of where the run ends.
 
 **Curriculum: `--curriculum FILE`** (`curriculum.py`; off by default). The file lists stages,
-each a set of overrides of `--data_config` and a check set of the suite, plus `threshold`,
-`check_metric` (default `first_query_exact_match`), `check_interval`, `check_samples` and
-`max_stage_steps`. The run starts in stage 1. Every `check_interval` steps within a stage it
-evaluates the check metric on the first `check_samples` samples of the stage's check set. When
-it reaches the threshold (≥), the next stage starts from the next step. The model, optimizer
+each a set of overrides of `--data_config` and a check set of the suite (`check_set`: a set
+name, or a list of them), plus `threshold`, `check_metric` (default `first_query_exact_match`),
+`check_interval`, `check_samples` and `max_stage_steps`. The run starts in stage 1. Every
+`check_interval` steps within a stage it evaluates the check metric on the first
+`check_samples` samples of each of the stage's check sets, in order, stopping at the first one
+below the threshold. When every check set reaches the threshold (≥), the next stage starts from
+the next step. The model, optimizer
 and learning-rate schedule carry on; only the data change. The run ends when the last stage
 passes ("completed"), or when a stage has run `max_stage_steps` steps without passing
 ("failed": exit status 4, so the Slurm job fails). Either way it saves `ckpt_latest.pt` and
@@ -185,20 +187,25 @@ chained with `--dependency=afterok` and `--init_from RUN_DIR/ckpt_latest.pt`.
 - **Resuming** restores the stage and its start step, and refuses another curriculum file. A run
   whose curriculum has ended is not restarted (exit status 4 again if it failed).
 - **Logged:** `curriculum/stage` (1-based) and `curriculum/stage_step` every `log_interval`;
-  `curriculum/check` and `curriculum/check_stage` at every check, and for frontier answers the
-  check set's bracket levels (`curriculum/check_level<k>`, `_level<k>_set`,
-  `curriculum/check_final`, see §3). The periodic evaluation also runs at every stage change.
+  `curriculum/check` (the lowest value over the check sets evaluated) and
+  `curriculum/check_stage` at every check, and for frontier answers the check set's bracket
+  levels (`curriculum/check_level<k>`, `_level<k>_set`, `curriculum/check_final`, see §3). With
+  several check sets, also each evaluated set's value, `curriculum/check/<set>` (and its levels
+  under `curriculum/check/<set>_`). The periodic evaluation also runs at every stage change.
 - **`curriculum.json`** in the run directory, rewritten at every change: `status` (running |
   completed | failed), the current stage and its start step, and per stage started its name,
-  `start_step`, `end_step`, `reason` (advanced | completed | max_steps | running) and the last
-  check value.
+  `start_step`, `end_step`, `reason` (advanced | completed | max_steps | running), the last
+  check value and, with several check sets, `checks`: the last value of each set evaluated.
 - **`configs/curriculum_depth.json`** (§6, "Depth curriculum") grows the depth of train.json:
   stage 1 depth 1, then depths 1–2, 1–4 and 1–8. Each stage gives half its queries to the
   depths new in it and half to the earlier ones, uniform within each: 1/2 each in stage 2, which
   makes stages 3 and 4 uniform over their depths. Stage 4 is therefore train.json itself.
   Branching 1–4, T 5–12 and 192–512 edges per batch are those of train.json in every stage.
-  Each stage is checked at its maximum depth, on `cfg/train_d1`, `_d2`, `_d4` and `_d8`
-  (threshold 0.9, every 250 steps, 1,000 samples, at most 10,000 steps per stage).
+  Each stage is checked at every depth from 1 to its maximum, on `cfg/train_d1` to `_d8`
+  (threshold 0.9 at each, every 250 steps, 1,000 samples, at most 10,000 steps per stage).
+  Earlier runs checked only the stage's maximum depth, which a model counting to that depth
+  passes: the dfs_sep runs of the looped-model sanity check ended at about 0.9 at d8 and 0.5 at
+  d1–d6. Their `config.json` and `curriculum.json` keep the curriculum they ran with.
 
 **Logged every `log_interval` = 50 steps** (averages over the interval): `train/loss`,
 `train/final_loss` (final answers only), `train/final_accuracy` (role 1, argmax),
@@ -543,8 +550,9 @@ chance at depth 2 or beyond. From the phase 1 checkpoints, every run stayed at c
 
 **The curriculum** `configs/curriculum_depth.json` (§2) starts at depth 1 with branching 1–4,
 where the model has to pick, among the source's children, the one that is a target. It then
-adds depths 2, 3–4 and 5–8. Each stage must reach first-query exact match 0.9 at its maximum
-depth (`cfg/train_d<d>`), with at most 10,000 steps per stage. The learning rate is constant
+adds depths 2, 3–4 and 5–8. In the runs of this section, each stage had to reach first-query
+exact match 0.9 at its maximum depth (`cfg/train_d<d>`); the file now checks every depth of
+the stage (§2). At most 10,000 steps per stage. The learning rate is constant
 after warm-up (`--min_lr_ratio 1.0`), since the run length is not known in advance. Write the
 check sets with `cli write --only cfg/train_d` (§2), then:
 
@@ -727,7 +735,7 @@ from the previous one's weights, with the settings of the L8 baseline runs.
 | `p1` | phase 1 | `induction_long.json` | until supervised-token accuracy has been above 0.95 for 3 consecutive logs (150 steps), then 2,000 more steps; constant lr; fails at the cap of 15,000 steps | `ckpt_latest.pt` (the final weights) |
 | `p2` | phase 2 | `diag_lookup_long.json` | 10,000 steps, cosine; gate at step 500: first-query accuracy > 0.5; evaluation every 500 steps | `model_step_10000.pt` |
 | `st1` | curriculum stage 1, direct format | `train.json`, depth 1 | until the stage passes (at most 10,000 steps), constant lr | `ckpt_latest.pt` (the weights that passed) |
-| `dfssep` | depth curriculum, dfs_sep | `train.json`, d1 → d1-8 | until the last stage passes (at most 10,000 steps per stage) | — |
+| `dfssep` | depth curriculum, dfs_sep | `train.json`, d1 → d1-8 | until the last stage passes, each stage checked at every one of its depths (at most 10,000 steps per stage) | — |
 
 Every stage uses lr 3e-4 and `--compile true`. Run names are `NAME_<stage>_s<SEED>`. Phase 1
 ended at a fixed 10,000 steps (cosine) with a gate at step 6,000 (supervised-token accuracy >
@@ -766,7 +774,7 @@ slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
 
 ```bash
 python tests/looped_lm/test_model.py       # 15 tests, CPU, under a minute
-python tests/looped_lm/test_curriculum.py  # 7 tests
+python tests/looped_lm/test_curriculum.py  # 8 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 9 tests
 python tests/looped_lm/test_pipeline.py    # 4 tests
@@ -786,10 +794,15 @@ python tests/looped_lm/test_pipeline.py    # 4 tests
 
 - **Curriculum:** the depth curriculum's stages are train.json with only the depth changed,
   with half the probability on the depths new in each stage and half on the earlier ones,
-  each half uniform; the check sets are at each stage's maximum depth and exist in the suite
-  as train.json with that depth. A stage's stream is deterministic in (seed, stage, step
-  within stage), differs from other stages and seeds, and has the stage's depth mix. The
-  stage logic advances, completes and fails at the step limit, and rejects invalid files. A
+  each half uniform; the check sets are every depth from 1 to the stage's maximum and exist in
+  the suite as train.json with that depth. A stage's stream is deterministic in (seed, stage,
+  step within stage), differs from other stages and seeds, and has the stage's depth mix. The
+  stage logic advances, completes and fails at the step limit, and rejects invalid files; with
+  several check sets it passes only when every set was evaluated and reached the threshold, and
+  records each set's value. A model with the count-to-max profile (exact match 1.0 at the
+  stage's maximum depth, 0.5 below) passes a stage checked at its maximum depth alone but fails
+  one checked at every depth at its step limit, each check stopping at d1; a model above the
+  threshold at every depth passes, with every set evaluated and logged. A
   run with checks that always pass goes through the stages at the expected steps, logs the
   stage, writes `curriculum.json`, a `model_step_N.pt` at every stage advance and at the end,
   and is not restarted. With frontier answers, the checks and the periodic evaluation log the

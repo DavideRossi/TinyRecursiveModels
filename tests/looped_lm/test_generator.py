@@ -304,7 +304,7 @@ def test_suite_configs_section():
 def test_eval_suite_held_out_configs():
     """The suite's cfg/ sets are the training configs they name, under their set name."""
     specs = {x.name: x for x in suite.expand(suite.load(SUITE)) if x.name.startswith("cfg/")}
-    depths = (1, 2, 3, 4, 6, 8)
+    depths = range(1, 9)
     assert set(specs) == {"cfg/lookup_q16", "cfg/lookup_long", "cfg/train"} | {f"cfg/train_d{d}" for d in depths}
     cases = [("cfg/lookup_q16", "diag_lookup_q16.json", 1000, {}), ("cfg/lookup_long", "diag_lookup_long.json", 1000, {}),
              ("cfg/train", "train.json", 2000, {})] + [(f"cfg/train_d{d}", "train.json", 1000, {"depth": d}) for d in depths]

@@ -37,7 +37,7 @@ STAGES = [{"name": "a", "overrides": {"depth": 1}, "check_set": "cfg/c1"},
 def test_depth_curriculum_file():
     """configs/curriculum_depth.json: the stages are train.json with only the depth changed; half the
     probability on the depths new in the stage, half on the earlier ones, uniform within each;
-    checks at each stage's maximum depth, on cfg/train_d<max> sets of the suite."""
+    checks at every depth from 1 to the stage's maximum, on cfg/train_d<d> sets of the suite."""
     cur = Curriculum.load(DEPTH_FILE)
     base = TaskConfig.load(TRAIN_JSON)
     tasks = cur.stage_tasks(base)
@@ -58,8 +58,8 @@ def test_depth_curriculum_file():
             {k: v for k, v in base.to_dict().items() if k not in ("depth", "name")}
     specs = {x.name: x for x in suite.expand(suite.load(SUITE))}
     for st, t in zip(cur.stages, tasks):
-        assert st.check_set == f"cfg/train_d{t.depth.max}"
-    for d in (1, 2, 3, 4, 6, 8):
+        assert st.check_sets == [f"cfg/train_d{d}" for d in range(1, t.depth.max + 1)]
+    for d in range(1, 9):
         cfg = specs[f"cfg/train_d{d}"].config
         assert cfg.depth.support == [d] and specs[f"cfg/train_d{d}"].num_samples == 1000
         assert {k: v for k, v in cfg.to_dict().items() if k not in ("depth", "name")} == \
@@ -96,7 +96,29 @@ def test_after_check():
     for step in (2, 4, 6):
         after_check(cur, s, step, 1.0)
     assert s["status"] == "completed" and [e["reason"] for e in s["log"]] == ["advanced", "advanced", "completed"]
-    for bad in (dict(check_interval=3, max_stage_steps=4), dict(check_metric="loss"), dict(stages=[])):
+    # Several check sets: the stage passes when every one of them reaches the threshold
+    multi = [dict(STAGES[0]), dict(STAGES[1], check_set=["cfg/c1", "cfg/c2"])]
+    cur = Curriculum(stages=multi, threshold=0.5, check_interval=2, max_stage_steps=8)
+    assert cur.stages[0].check_sets == ["cfg/c1"] and cur.stages[1].check_sets == ["cfg/c1", "cfg/c2"]
+    s = initial_state(cur)
+    assert after_check(cur, s, 2, {"cfg/c1": 0.9}) == "advanced"
+    assert "checks" not in s["log"][0] and s["log"][0]["check"] == 0.9
+    assert after_check(cur, s, 4, {"cfg/c1": 0.3}) is None  # stopped at the first set below
+    assert s["log"][-1]["checks"] == {"cfg/c1": 0.3} and s["log"][-1]["check"] == 0.3
+    assert after_check(cur, s, 6, {"cfg/c1": 0.6}) is None  # cfg/c2 not evaluated: no pass
+    assert after_check(cur, s, 8, {"cfg/c1": 0.6, "cfg/c2": 0.5}) == "completed"
+    assert s["log"][-1]["check"] == 0.5 and s["log"][-1]["checks"] == {"cfg/c1": 0.6, "cfg/c2": 0.5}
+    s = initial_state(cur)
+    after_check(cur, s, 2, 1.0)
+    try:
+        after_check(cur, s, 4, 1.0)  # one value for a stage with two check sets
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a single value for several check sets must be refused")
+    for bad in (dict(check_interval=3, max_stage_steps=4), dict(check_metric="loss"), dict(stages=[]),
+                dict(stages=[dict(STAGES[0], check_set=[])]),
+                dict(stages=[dict(STAGES[0], check_set=["cfg/c1", "cfg/c1"])])):
         try:
             Curriculum(**dict(dict(stages=STAGES), **bad))
         except ValueError:
@@ -201,6 +223,54 @@ def test_curriculum_failure():
         assert main(argv) == CURRICULUM_FAILED
         n = len(_rows(d, "fail2"))
         assert main(argv) == CURRICULUM_FAILED and len(_rows(d, "fail2")) == n  # not restarted
+
+
+def test_count_to_max_cannot_pass():
+    """A model that gets only the stage's maximum depth right (exact match 1.0 at d3, 0.5 below: the
+    profile of the dfs_sep runs that count to the maximum) passes a stage checked at its maximum
+    depth alone, but not one checked at every depth: that stage fails at its step limit, each
+    check stopping at d1. A model right at every depth passes, with every set evaluated and logged."""
+    import looped_lm.train as train_module
+    real = train_module.evaluate_set
+
+    def profile(scores):
+        def evaluate(model, loaded, device, **kw):
+            r = real(model, loaded, device, **kw)
+            r["first_query_exact_match"] = scores[loaded["config"].depth.max]
+            return r
+        return evaluate
+
+    every = [{"name": "d1-3", "overrides": {"depth": {"range": [1, 3]}}, "check_set": ["cfg/c1", "cfg/c2", "cfg/c3"]}]
+    only_max = [dict(every[0], check_set="cfg/c3")]
+    count_to_max, right = profile({1: 0.5, 2: 0.5, 3: 1.0}), profile({1: 0.95, 2: 0.92, 3: 0.9})
+    with tempfile.TemporaryDirectory() as d:
+        suite_dir, _ = _setup(d)
+        m = ModelConfig(**TINY)
+
+        def run(name, stages, stub):
+            path = os.path.join(d, name + ".json")
+            with open(path, "w") as f:
+                json.dump(dict(stages=stages, threshold=0.9, check_interval=2, check_samples=6, max_stage_steps=4), f)
+            train_module.evaluate_set = stub
+            try:
+                out = train(_cfg(d, name, suite_dir, path), m, BASE)
+            finally:
+                train_module.evaluate_set = real
+            return out, json.load(open(os.path.join(d, name, "curriculum.json")))["stages"]
+
+        out, log = run("old_check", only_max, count_to_max)
+        assert out["curriculum"] == "completed" and log[0]["end_step"] == 2  # the old check lets it through
+        out, log = run("count", every, count_to_max)
+        assert out["curriculum"] == "failed" and out["step"] == 4
+        assert log[0]["reason"] == "max_steps" and log[0]["check"] == 0.5 and log[0]["checks"] == {"cfg/c1": 0.5}
+        checks = [r for r in _rows(d, "count") if "curriculum/check" in r]
+        assert len(checks) == 2 and all(r["curriculum/check/cfg/c1"] == 0.5 and "curriculum/check/cfg/c2" not in r
+                                        for r in checks)
+        out, log = run("right", every, right)
+        assert out["curriculum"] == "completed" and log[0]["end_step"] == 2
+        assert log[0]["checks"] == {"cfg/c1": 0.95, "cfg/c2": 0.92, "cfg/c3": 0.9} and log[0]["check"] == 0.9
+        r = [r for r in _rows(d, "right") if "curriculum/check" in r][0]
+        assert (r["curriculum/check/cfg/c1"], r["curriculum/check/cfg/c3"], r["curriculum/check"]) == (0.95, 0.9, 0.9)
 
 
 def test_frontier_curriculum_logs_levels():

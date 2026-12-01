@@ -398,12 +398,12 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                                         f"(python -m looped_lm.dataset_generation.cli write --suite ...)")
             eval_data[name] = load_set(path, cfg.eval_samples, cfg.eval_max_tokens)
     check_data = {}
-    if cur is not None and not bench:  # every stage's check set, so a missing one fails at the start
-        for st in cur.stages:
-            path = os.path.join(cfg.eval_suite, st.check_set)
+    if cur is not None and not bench:  # every stage's check sets, so a missing one fails at the start
+        for name in dict.fromkeys(s for st in cur.stages for s in st.check_sets):
+            path = os.path.join(cfg.eval_suite, name)
             if not os.path.exists(os.path.join(path, "meta.json")):
                 raise FileNotFoundError(f"curriculum check set {path} not found: write the suite first")
-            check_data[st.check_set] = load_set(path, cur.check_samples, cfg.eval_max_tokens)
+            check_data[name] = load_set(path, cur.check_samples, cfg.eval_max_tokens)
 
     stop = _Stop()
     old_handlers = {s: signal.signal(s, stop) for s in (signal.SIGUSR1, signal.SIGTERM)}
@@ -529,11 +529,21 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             if cur is not None and (step - cstate["stage_start"]) % cur.check_interval == 0 \
                     and step > cstate["stage_start"]:
                 k = cstate["stage"]
-                r = evaluate_set(model, check_data[cur.stages[k].check_set], device)
-                value = r[cur.check_metric]
-                stage_event = after_check(cur, cstate, step, value)
-                logger.log({"curriculum/check": value, "curriculum/check_stage": k + 1,
-                            **level_metrics(r, "curriculum/check_")}, step=step)
+                sets = cur.stages[k].check_sets
+                values, logged = {}, {}
+                for name in sets:  # in order, up to the first below the threshold
+                    r = evaluate_set(model, check_data[name], device)
+                    values[name] = r[cur.check_metric]
+                    if len(sets) == 1:
+                        logged.update(level_metrics(r, "curriculum/check_"))
+                    else:
+                        logged.update({f"curriculum/check/{name}": values[name],
+                                       **level_metrics(r, f"curriculum/check/{name}_")})
+                    if values[name] < cur.threshold:
+                        break
+                value = min(values.values())
+                stage_event = after_check(cur, cstate, step, values)
+                logger.log({"curriculum/check": value, "curriculum/check_stage": k + 1, **logged}, step=step)
                 t_last = time.time()
                 if stage_event is not None:
                     write_log(cfg.run_dir, cur, cstate)

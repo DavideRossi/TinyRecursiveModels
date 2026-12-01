@@ -4,8 +4,8 @@ check passes (looped_lm/README.md section 2, "Curriculum").
 A curriculum file (configs/curriculum_depth.json) holds:
 
     stages           list of {"name", "overrides" (TaskConfig fields over --data_config),
-                     "check_set" (a set of the evaluation suite)}
-    threshold        advance when the check reaches this (>=)
+                     "check_set" (a set of the evaluation suite, or a list of sets)}
+    threshold        advance when the check reaches this (>=) on every check set of the stage
     check_metric     the check set's metric: first_query_exact_match (default)
     check_interval   steps between checks, counted within the stage
     check_samples    the first N samples of the check set
@@ -21,12 +21,18 @@ State (saved in checkpoints and in curriculum.json in the run directory):
     stage_start      the global step at which it started
     status           running | completed (the last stage passed) | failed (a stage hit max_stage_steps)
     log              one entry per stage started: stage, name, start_step, end_step, reason
-                     (advanced | completed | max_steps | running), check (its last value)
+                     (advanced | completed | max_steps | running), check (its last value: the
+                     lowest over the check sets evaluated), checks (the last value of each set
+                     evaluated, with several check sets)
+
+With several check sets (the depth curriculum: every depth from 1 to the stage's maximum, so that
+a model that only gets the maximum depth right can't pass), a check evaluates them in order and
+stops at the first one below the threshold.
 """
 import dataclasses
 import json
 import os
-from typing import List, Optional
+from typing import Dict, List, Optional, Union
 
 from .dataset_generation.config import TaskConfig
 
@@ -37,7 +43,16 @@ CHECK_METRICS = ("first_query_exact_match", "exact_match", "first_query_accuracy
 class Stage:
     name: str
     overrides: dict
-    check_set: str
+    check_set: Union[str, List[str]]  # one set, or several that must all pass
+
+    def __post_init__(self):
+        sets = self.check_sets
+        if not sets or not all(isinstance(s, str) and s for s in sets) or len(set(sets)) != len(sets):
+            raise ValueError(f"stage {self.name}: check_set must be a set name or a list of distinct set names")
+
+    @property
+    def check_sets(self) -> List[str]:
+        return [self.check_set] if isinstance(self.check_set, str) else list(self.check_set)
 
 
 @dataclasses.dataclass
@@ -92,13 +107,23 @@ def initial_state(cur: Curriculum) -> dict:
                      "reason": "running", "check": None}]}
 
 
-def after_check(cur: Curriculum, state: dict, step: int, value: float) -> Optional[str]:
-    """Apply a check of the current stage at global step `step` (in place). Returns "advanced",
-    "completed", "failed" or None (stay)."""
+def after_check(cur: Curriculum, state: dict, step: int, value: Union[float, Dict[str, float]]) -> Optional[str]:
+    """Apply a check of the current stage at global step `step` (in place): value is the check
+    metric, or {check set: value} for the sets evaluated; the stage passes when the lowest reaches
+    the threshold and every check set of the stage was evaluated. Returns "advanced", "completed",
+    "failed" or None (stay)."""
     k = state["stage"]
     entry = state["log"][-1]
+    complete = True
+    if isinstance(value, dict):
+        complete = set(value) == set(cur.stages[k].check_sets)
+        if len(cur.stages[k].check_sets) > 1:
+            entry["checks"] = dict(value)
+        value = min(value.values())
+    elif len(cur.stages[k].check_sets) > 1:
+        raise ValueError(f"stage {cur.stages[k].name} has several check sets: pass their values as a dict")
     entry["check"] = value
-    if value >= cur.threshold:
+    if complete and value >= cur.threshold:
         entry.update(end_step=step, reason="advanced" if k + 1 < len(cur.stages) else "completed")
         if k + 1 == len(cur.stages):
             state["status"] = "completed"
