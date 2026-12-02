@@ -770,6 +770,26 @@ slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
 - `looped_lm/pipeline.py` uses only the standard library, so the script runs it with the login
   node's `python3` (`PYTHON` overrides it).
 
+### Terminal edges
+
+**Why.** In dfs_sep every step of the trace is a lookup except one: writing `<bt>` at a dead
+end requires establishing that the node has **no** outgoing edge, and that it isn't a target.
+That is an absence check, which attention handles poorly: there is no key to match, only the
+lack of one. The deeper and looped models stall on exactly that decision. With the every-depth
+curriculum check, 9 of the 14 dfs_sep reruns from the stage-1 checkpoints failed (L8 3/3
+completed; P2C4K2 ×2 1/3, L12 1/3, P2C4K2 ×4 0/2, L20 0/3), 8 of them at stage d1-2 with
+depth-1 exact match flat at 0.51–0.52 for most of the 10,000 steps: depth-1 backtracks at
+0.38–0.61 (0.85 in one run), against branch starts at 0.96–0.99. The model writes `>` where a
+depth-1 dead end ends, as if counting to the stage's maximum depth.
+
+**The change.** Making branch ends explicit turns that decision into the same lookup as every
+other step: with `terminal_edges` every leaf has one outgoing edge, `x > ⊥` (dead end) or
+`t > ★` (target), and the `dfs_term` answer copies it: `c1 > x1 > ⊥ <bt> c2 > x2 > t > ★`.
+Every node of the trace is followed by `>`, the token after `>` is the destination of the node's
+edge (a node, `⊥` or `★`), and `<bt>` after `⊥` and the end token after `★` follow from the token
+copied before. The data side (the budget, the vocabulary, the checker, lengths, trimming and the
+audit, which finds no new shortcut) is in dataset_generation/README.md §6, §7 and §15.
+
 ## 7. Tests
 
 ```bash

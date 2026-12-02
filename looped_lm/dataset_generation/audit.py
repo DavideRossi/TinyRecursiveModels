@@ -19,7 +19,7 @@ from typing import Callable, Dict, List, Optional
 
 import numpy as np
 
-from .checker import Graph, parse
+from .checker import Graph, _terminal, parse
 from .config import TaskConfig
 from .generate import make_batch, make_sample
 from .vocab import VOCAB
@@ -53,15 +53,21 @@ def _argbest(targets: List[int], score: Callable[[int], float], rng) -> int:
 
 
 def heuristic_guesses(tokens, depths: List[int], rng: np.random.Generator) -> Dict[str, List[int]]:
-    """For each heuristic except elimination, its guess for every query of the sample (in query order)."""
+    """For each heuristic except elimination, its guess for every query of the sample (in query order).
+    With terminal edges, the graph they walk leaves the terminal edges out (as the checker's), edge
+    positions are those of the full edge list, and a target's terminal edge "t > ★" is a mention of
+    it (recent); without terminal edges all of this is as before."""
     p = parse(tokens)
-    g = Graph(p.edges)
+    g = Graph([(u, v) for u, v in p.edges if not _terminal(v)])
+    pos = {e: k for k, e in enumerate(p.edges)}
     targets = p.targets
     # Last mention of each target in the graph description (edges and target list)
     last = {t: -1 for t in targets}
     for k, (u, v) in enumerate(p.edges):
         if v in last:
             last[v] = max(last[v], p.edge_dest_pos[k])
+        if u in last:  # only a terminal edge starts at a target
+            last[u] = max(last[u], p.edge_token_pos[k])
     for k, t in enumerate(targets):
         last[t] = max(last[t], p.targets_pos + 1 + k)
     # Length of each target's path and its root, walking back to its source (backward, not from the query)
@@ -73,7 +79,7 @@ def heuristic_guesses(tokens, depths: List[int], rng: np.random.Generator) -> Di
             n += 1
         length[t], root[t] = n, u
     branching_roots = [t for t in targets if len(g.out[root[t]]) > 1]
-    in_edge = {t: g.edge_index[(g.parent[t], t)] for t in targets}
+    in_edge = {t: pos[(g.parent[t], t)] for t in targets}
     out = {k: [] for k in ("recent", "first_listed", "in_degree", "depth_match", "branching_root", "proximity",
                            "random")}
     for qi, q in enumerate(p.queries):
@@ -84,7 +90,7 @@ def heuristic_guesses(tokens, depths: List[int], rng: np.random.Generator) -> Di
         matching = [t for t in targets if length[t] == depths[qi]]
         out["depth_match"].append(_pick(matching or targets, rng))
         out["branching_root"].append(_pick(branching_roots or targets, rng))
-        src_edges = [g.edge_index[(s, v)] for v in g.out[s]]
+        src_edges = [pos[(s, v)] for v in g.out[s]]
         out["proximity"].append(_argbest(targets, lambda t: -min(abs(in_edge[t] - e) for e in src_edges), rng))
         out["random"].append(_pick(targets, rng))
     return out

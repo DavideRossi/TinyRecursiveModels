@@ -349,6 +349,11 @@ def test_audit_at_chance_and_detects_a_planted_shortcut():
     r = audit_mod.audit(cfg, 600)
     for name in audit_mod.HEURISTICS:
         assert r[name]["flag"] == "", (name, r[name])
+    # With terminal edges (the heuristics walk the graph without them), in both target positions
+    for pos in ("after", "before"):
+        r = audit_mod.audit(cfg.replace(total_edges=72, terminal_edges=True, targets_position=pos), 600)
+        for name in audit_mod.HEURISTICS:
+            assert r[name]["flag"] == "", (pos, name, r[name])
     # Plant a shortcut: the answer moved to the front of the target list
     orig = audit_mod.make_sample
 
@@ -800,6 +805,36 @@ def test_terminal_edges_structure_and_budget():
         for s in batch:
             assert s.num_edges == n
             check_sample(s, "dfs_term", num_edges=n, num_targets=s.num_targets, terminal_edges=True)
+
+
+def test_terminal_edge_suite():
+    """configs/eval_suite_term.json: eval_suite.json with terminal edges in every set; its cfg/
+    sets are train_term.json (with the depth of train_d<d>); every grid cell has 512 edges and 8
+    targets, and 9 cells trim (8 x (d + 1) x b > 512)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        specs = {x.name: x for x in suite.expand(suite.load(os.path.join(CONFIGS, "eval_suite_term.json")))}
+        plain = {x.name: x for x in suite.expand(suite.load(SUITE))}
+    assert all(s.config.terminal_edges for s in specs.values())
+    term = TaskConfig.load(os.path.join(CONFIGS, "train_term.json"))
+    assert {n for n in specs if n.startswith("cfg/")} == {"cfg/train"} | {f"cfg/train_d{d}" for d in range(1, 9)}
+    for d in range(1, 9):
+        assert specs[f"cfg/train_d{d}"].config.to_dict() == term.replace(depth=d, name=f"cfg/train_d{d}").to_dict()
+    grid = {n: s for n, s in specs.items() if n.startswith("grid/")}
+    assert set(grid) == {n for n in plain if n.startswith("grid/")} and len(grid) == 32
+    trims = set()
+    for n, s in grid.items():
+        c = s.config
+        assert c.total_edges.spec == 512 and c.num_targets.spec == 8 and s.stream == plain[n].stream
+        assert {k: v for k, v in c.to_dict().items() if k != "terminal_edges"} == plain[n].config.to_dict()
+        if 8 * (c.depth.max + 1) * c.branching.max > 512:
+            trims.add(n)
+    assert trims == {f"grid/d{d}_b{b}" for d, b in ((8, 8), (12, 8), (16, 4), (16, 8), (24, 4), (24, 8), (32, 2),
+                                                     (32, 4), (32, 8))}
+    for n in sorted(trims)[:3] + ["grid/d1_b1", "grid/d4_b2"]:
+        s = make_sample(grid[n].config, 1, 0, "eval", grid[n].stream)
+        assert s.num_edges == 512 and s.trimmed == (n in trims)
+        check_sample(s, "direct", num_edges=512, num_targets=8, terminal_edges=True)
 
 
 def test_terminal_edges_remainder_of_one():

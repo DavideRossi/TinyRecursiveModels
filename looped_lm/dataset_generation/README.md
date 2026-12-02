@@ -20,7 +20,8 @@ looped_lm/dataset_generation/
   checker.py    independent validation from token ids alone
   audit.py      shortcut audit and length statistics
   cli.py        command line
-  configs/      train.json (training stream), eval_suite.json (evaluation sets)
+  configs/      train.json (training stream), eval_suite.json (evaluation sets); train_term.json and
+                eval_suite_term.json: the same with terminal edges
 looped_lm/data/            default output of `write` (ignored by git, like every data/ directory)
 ```
 
@@ -245,6 +246,8 @@ distractors trimmed):
 | `grid/d12_b8`, `d16_b8`, `d24_b4`, `d24_b8`, `d32_b4`, `d32_b8` | 100% | 84–100% | d and b fixed, so every sample needs 8 × d·b > 512 edges |
 | `mixed/q4_in_distribution`, `mixed/q4_deep` | 0 | 0 | 8 × 32 = 256 and 8 × 64 = 512 fit exactly |
 | `diag/*` (512 edges) | 0, except `b8_t9` and `b8_t12`: 100% | 66% and 95% in those two | §12 |
+| `configs/train_term.json`, edges 216–512 (terminal edges) | 0.1% | ≈ 0 | as train.json |
+| grid cells with terminal edges | 0 in 23 cells, 100% in 9 | | the six above plus `d8_b8`, `d16_b4`, `d32_b2`: 8 × (d + 1)·b > 512 (§15) |
 
 In the six always-trimmed grid cells, the untrimmed subset of the audit is empty. The **companion
 pairs** (§12) compare trimmed and untrimmed distractors at the same length instead.
@@ -545,6 +548,11 @@ values are: `loss_mask` false, `query_index` −1, `pred_pos` −1, `role` 0, `d
 - `distractors`, a list per sample of its distractor dicts.
 
 ## 12. Evaluation suites and files on disk
+
+**`configs/eval_suite_term.json`** is the same suite with terminal edges: `terminal_edges` in
+the base, and its `cfg/train`, `cfg/train_d1` … `_d8` sets drawn from `configs/train_term.json`
+(no lookup sets). It writes to `looped_lm/data/eval_suite_term` (direct) and, with
+`--answer_format dfs_term`, `eval_suite_term_dfs_term`. Its sets record `TERM_VOCAB`.
 
 A suite JSON describes every fixed set, as in `configs/eval_suite.json`:
 
@@ -919,11 +927,82 @@ Measured in `fixed` mode, 2,000 samples per set.
   are longer than any training sample; the grid and the diagnostic (1,549–1,555 tokens) are
   inside the training range.
 
+### With terminal edges
+
+`configs/train_term.json` against `configs/train.json` (4,000 samples each), and the grid
+cells of `configs/eval_suite_term.json` against those of `eval_suite.json` (1,000 samples per
+cell). The suite is `eval_suite.json` with `terminal_edges` in the base and its `cfg/train*`
+sets drawn from train_term.json (§12).
+
+**Lengths.** The edge count is the same budget, so a prompt has the same tokens; the graphs
+have fewer real (node-to-node) edges, and the dfs answers grow by `> ⊥` per branch tried
+(`> ★` for the target's).
+
+| | tokens, direct (mean / max) | real edges (mean) | padding components per sample | samples trimmed | dfs answer tokens, dfs_sep → dfs_term (mean / max) | tokens, dfs answers (mean / max) |
+|---|---|---|---|---|---|---|
+| train.json | 1,070 / 1,570 | 349 | 24.7 | 0.1% | 14.7 / 63 (dfs_sep) | 1,104 / 1,690 |
+| train_term.json | 1,107 / 1,570 | 294 | 19.5 | 0.1% | 18.2 / 71 (dfs_term) | 1,150 / 1,684 |
+
+train_term.json draws 216–512 edges instead of 192–512, so its direct samples are 37 tokens
+longer on average; its longest sample is unchanged (512 edges).
+
+**Grid cells:** 512 edges and 1,551 tokens in direct format in every cell, as before. Real edges
+per sample, and padding components per sample (the filler included) before → with terminal
+edges:
+
+| d | b1 | b2 | b4 | b8 |
+|---:|---|---|---|---|
+| 1 | 256 · 504 → 248 | 256 · 248 → 120 | 256 · 120 → 56 | 256 · 56 → 24 |
+| 2 | 341 · 248 → 163 | 341 · 120 → 78 | 340 · 56 → 35 | 342 · 24 → 14 |
+| 4 | 409 · 120 → 95 | 409 · 56 → 44 | 408 · 24 → 18 | 408 · 8 → 5 |
+| 8 | 455 · 56 → 49 | 454 · 24 → 21 | 452 · 8 → 7 | 454 · 0 → 1 |
+| 12 | 472 · 35 → 32 | 472 · 14 → 12 | 472 · 3 → 2 | 472 · 1 → 1 |
+| 16 | 481 · 24 → 23 | 481 · 8 → 8 | 481 · 0 → 1 | 481 · 0 → 1 |
+| 24 | 491 · 14 → 13 | 490 · 3 → 3 | 488 · 1 → 1 | 489 · 1 → 1 |
+| 32 | 496 · 8 → 8 | 496 · 0 → 1 | 496 · 0 → 1 | 496 · 0 → 1 |
+
+At d = 1 half the edges are terminal edges (256 real edges of 512); at d = 32, 3%.
+**Trimming:** 9 cells are trimmed in every sample, the six of §4 plus `d8_b8`, `d16_b4` and
+`d32_b2`, where 8 × (d + 1)·b > 512; the other 23 never are. In a trimmed cell the remainder after
+trimming is no longer a multiple of the branch size, so it gets a filler (1 padding component
+instead of 0). The companion pairs follow the trimmed cells: 6 pairs (d16_b4 and d32_b2 added,
+d32_b8 still skipped for the name pool).
+
+First-query dfs answer tokens, dfs_sep → dfs_term, mean (max): + 2 per branch tried.
+
+| d | b1 | b2 | b4 | b8 |
+|---:|---|---|---|---|
+| 1 | 1.0 → 3.0 (1 → 3) | 2.0 → 5.0 (3 → 7) | 4.0 → 8.8 (7 → 15) | 8.0 → 16.4 (15 → 31) |
+| 2 | 3.0 → 5.0 (3 → 5) | 5.0 → 7.9 (7 → 11) | 8.8 → 14.1 (15 → 23) | 16.4 → 26.2 (31 → 47) |
+| 4 | 7.0 → 9.0 (7 → 9) | 10.9 → 13.9 (15 → 19) | 18.8 → 23.2 (31 → 39) | 35.6 → 43.8 (63 → 79) |
+| 8 | 15.0 → 17.0 (15 → 17) | 22.8 → 26.3 (31 → 35) | 39.2 → 44.2 (63 → 71) | 71.8 → 80.7 (127 → 143) |
+| 12 | 23.0 → 25.0 (23 → 25) | 35.3 → 38.0 (47 → 51) | 58.6 → 64.9 (95 → 103) | 107.8 → 116.8 (191 → 207) |
+| 16 | 31.0 → 33.0 (31 → 33) | 46.0 → 49.2 (63 → 67) | 79.3 → 84.4 (127 → 135) | 146.1 → 150.5 (255 → 271) |
+| 24 | 47.0 → 49.0 (47 → 49) | 69.9 → 73.7 (95 → 99) | 117.4 → 125.0 (191 → 199) | 217.6 → 225.4 (383 → 399) |
+| 32 | 63.0 → 65.0 (63 → 65) | 93.9 → 98.2 (127 → 131) | 159.8 → 162.7 (255 → 263) | 293.0 → 295.1 (511 → 527) |
+
+The longest dfs_term grid sample has 2,077 tokens (d32_b8), against 2,061 in dfs_sep.
+
+**Audit.** `★` marks the targets in the edge list, which the target list already does, so no
+heuristic should change. None does:
+- **train_term.json vs train.json,** 16,000 samples each (4 seeds): every shortcut heuristic at
+  chance in both (|z| ≤ 1.5); `depth_match` 0.6455 vs 0.6450 (chance 0.127; backward search);
+  `branching_root` 0.1289 vs 0.1280 (z 1.0 vs 0.5). With 4,000 samples, `branching_root` read
+  z 3.1 vs 1.3: noise, gone on the larger sample.
+- **The grid, pooled over the 32 cells:** every shortcut heuristic at chance with and without
+  terminal edges (|z| ≤ 2.2), and no shortcut heuristic flagged in any cell with terminal edges
+  (Bonferroni threshold 3.6 over 320 tests; without them, `proximity` in d8_b1 at 4.9 and
+  `in_degree` in d16_b4 at 3.7 on this sample). `branching_root` (backward search) is above
+  chance in the trimmed cells, as before, more so because there are more of them: pooled 0.159
+  vs 0.140 (chance 0.125), and below chance on the untrimmed queries in both.
+- The heuristics walk the graph without the terminal edges (as the checker does) and count
+  `t > ★` as a mention of t (for `recent`); on data without terminal edges they are unchanged.
+
 ## 16. Tests
 
 ```bash
 python tests/looped_lm/test_checker.py      # the checker on hand-written graphs (20 tests)
-python tests/looped_lm/test_generator.py    # generator, datasets, storage, suites, audit (34 tests)
+python tests/looped_lm/test_generator.py    # generator, datasets, storage, suites, audit (35 tests)
 ```
 
 `tests/looped_lm/per_component_reference.json` holds fingerprints of `per_component` samples
@@ -968,8 +1047,9 @@ They run standalone (no pytest needed) and also under pytest. They cover:
     shows the test can see a dependence;
   - the configuration check accepts a minimum that fits the worst case exactly, rejects one edge
     less, one distractor more, and `total_edges: null`, and accepts `configs/train.json`.
-- **The audit:** at chance on a clean configuration (all 10 heuristics), and it flags a planted
-  shortcut (the answer moved to the front of the target list).
+- **The audit:** at chance on a clean configuration (all 10 heuristics), also with terminal
+  edges (targets after and before the edges), and it flags a planted shortcut (the answer moved
+  to the front of the target list).
 - **The old mode reproduces previous samples exactly:** tokens, per-token metadata, queries and
   counts of `per_component` samples in all formats, orders and target positions, map-style and
   in batches, against the stored fingerprints.
@@ -1015,6 +1095,10 @@ They run standalone (no pytest needed) and also under pytest. They cover:
   - `configs/train_term.json` is train.json with terminal edges and 216–512 edges (its worst
     case); train.json's 192 is refused with the explanation; batches of train_term.json have the
     batch's edge count and pass the checker;
+  - `configs/eval_suite_term.json`: terminal edges in every set; its cfg/ sets are
+    train_term.json at each depth; its 32 grid cells are those of eval_suite.json (same streams)
+    with terminal edges, 512 edges, 8 targets, and trimming in exactly the 9 cells with
+    8 × (d + 1)·b > 512;
   - a remainder of 1 edge gives the isolated filler `x > ⊥`; padding never leaves 1; filler shapes
     have (d + 1)·b = r edges; the isolated filler is rare in train_term.json;
   - the checker (hand-written graphs): a valid dfs_term sample with its metadata (and a final
