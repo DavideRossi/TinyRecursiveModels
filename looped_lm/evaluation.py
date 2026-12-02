@@ -14,12 +14,14 @@ import torch.nn.functional as F
 
 from .dataset_generation.dataset import collate, to_item
 from .dataset_generation.storage import StoredSet
-from .dataset_generation.vocab import ARROW, BACKTRACK, CLOSE, OPEN
-from .objective import ANSWER_ROLES, MAX_DEPTH, ROLE_FINAL, query_exact, to_device
+from .dataset_generation.vocab import ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, TARGET_END
+from .objective import ANSWER_ROLES, MAX_DEPTH, ROLE_END, ROLE_FINAL, query_exact, to_device
 
 ROLE_INTERMEDIATE, ROLE_BACKTRACK = 2, 4
-TOKEN_KINDS = ("successor", "backtrack", "branch_start", "separator")  # kinds of answer tokens: see score_batch
-KIND_FORMATS = ("dfs", "dfs_sep", "path")
+# kinds of answer tokens and of the end token after an answer: see score_batch
+TOKEN_KINDS = ("successor", "backtrack", "branch_start", "separator", "terminal", "end")
+KIND_FORMATS = ("dfs", "dfs_sep", "dfs_term", "path")
+NOT_NODES = (ARROW, BACKTRACK, OPEN, CLOSE, DEAD_END, TARGET_END)  # answer tokens that are not nodes
 
 
 def wilson(k: int, n: int, z: float = 1.959964) -> tuple:
@@ -37,11 +39,13 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
     """Per final answer: correct (argmax at pred_pos == answer token), its cross-entropy, exact
     (every answer token of its query correct, objective.query_exact), the query's d and b, its index
     among the sample's queries, and the sample's row in the batch. Answer tokens other than the
-    final one are predicted at their position - 1. Also, per answer token (tok_*): correct, its
-    query's index and depth, and its kind (index into TOKEN_KINDS): backtrack (<bt>), separator (">"
-    inside an answer: dfs_sep), branch_start (the answer's first token or the token after <bt>: the
-    next child of the source to try) or successor (every other token, the final answer included: the
-    successor of the node before, which in dfs_sep is the token before the ">")."""
+    final one are predicted at their position - 1. Also, per answer token and per end token after
+    an answer (tok_*; the end tokens after all the answer tokens): correct, its query's index and
+    depth, and its kind (index into TOKEN_KINDS): backtrack (<bt>), separator (">" inside an
+    answer: dfs_sep, dfs_term), branch_start (the answer's first token or the token after <bt>: the
+    next child of the source to try), terminal (⊥ or ★: dfs_term), end (the ; or EOS after the
+    answer) or successor (every other token, the final answer included: the successor of the node
+    before, which in dfs_sep and dfs_term is the token before the ">")."""
     tokens, role = batch["tokens"], batch["role"]
     answer = role == ROLE_FINAL
     for r in ANSWER_ROLES:
@@ -61,12 +65,22 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
     fin = final.cpu().numpy()
     level_ok, level_set = level_ok[fin], level_set[fin]
     starts = ~answer[b, t - 1] | (tokens[b, t - 1] == BACKTRACK)
+    terminal = (tokens[b, t] == DEAD_END) | (tokens[b, t] == TARGET_END)
     kind = torch.where(role[b, t] == ROLE_BACKTRACK, 1,
-                       torch.where(tokens[b, t] == ARROW, 3, torch.where(starts, 2, 0)))
+                       torch.where(tokens[b, t] == ARROW, 3, torch.where(terminal, 4, torch.where(starts, 2, 0))))
     tok = {"tok_kind": kind.cpu().numpy(), "tok_correct": correct.cpu().numpy(),
            "tok_depth": batch["depth"][b, t].cpu().numpy(), "tok_query_index": batch["query_index"][b, t].cpu().numpy()}
     tok["tok_branch_pos"] = branch_positions(b.cpu().numpy(), tok["tok_query_index"], target.cpu().numpy())
     tok["tok_offset"] = answer_offsets(b.cpu().numpy(), tok["tok_query_index"])
+    # The end tokens (; or EOS after an answer), appended to the tok_* arrays with kind "end"
+    be, te = ((role == ROLE_END) & (batch["query_index"] >= 0)).nonzero(as_tuple=True)
+    end_ok = (model.head(hidden[be, te - 1]).float().argmax(-1) == tokens[be, te]).cpu().numpy()
+    tok = {"tok_kind": np.concatenate([tok["tok_kind"], np.full(len(be), TOKEN_KINDS.index("end"))]),
+           "tok_correct": np.concatenate([tok["tok_correct"], end_ok]),
+           "tok_depth": np.concatenate([tok["tok_depth"], batch["depth"][be, te].cpu().numpy()]),
+           "tok_query_index": np.concatenate([tok["tok_query_index"], batch["query_index"][be, te].cpu().numpy()]),
+           "tok_branch_pos": np.concatenate([tok["tok_branch_pos"], np.zeros(len(be), dtype=np.int64)]),
+           "tok_offset": np.concatenate([tok["tok_offset"], np.full(len(be), -1, dtype=np.int64)])}
     b, t, logits, target, correct, exact = b[final], t[final], logits[final], target[final], correct[final], exact[final]
     return {"correct": correct.cpu().numpy(), "exact": exact.cpu().numpy(), "level_ok": level_ok, "level_set": level_set,
             "loss": F.cross_entropy(logits, target, reduction="none").cpu().numpy(),
@@ -76,13 +90,13 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
 
 def branch_positions(rows, queries, targets):
     """Per answer token (row-major order, the tokens of a query contiguous), its position within
-    the current branch of a dfs or dfs_sep answer: for a node its level (1 = the branch's first
-    node), for ">" and "<bt>" the level of the node before it. A branch starts at the answer's
-    first token and after each <bt>."""
+    the current branch of a dfs, dfs_sep or dfs_term answer: for a node its level (1 = the branch's
+    first node), for ">", "⊥", "★" and "<bt>" the level of the node before it. A branch starts at
+    the answer's first token and after each <bt>."""
     n = len(rows)
     if n == 0:
         return np.zeros(0, dtype=np.int64)
-    is_node = ~np.isin(targets, (ARROW, BACKTRACK, OPEN, CLOSE))
+    is_node = ~np.isin(targets, NOT_NODES)
     start = np.ones(n, dtype=bool)
     start[1:] = (rows[1:] != rows[:-1]) | (queries[1:] != queries[:-1]) | (targets[:-1] == BACKTRACK)
     cs = np.cumsum(is_node)
@@ -173,15 +187,17 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
     branching (first_query_by_branching["b1"], ...). Exact match (every answer token right, see
     objective.query_exact; the final answer's accuracy in the direct format): exact_match and
     first_query_exact_match, and for sets mixing depths, exact_match_by_depth["d1"] and
-    first_query_exact_match_by_depth["d1"], ... (summaries like the others). For answers with
+    first_query_exact_match_by_depth["d1"], ... (summaries like the others), likewise by
+    branching for sets mixing branchings (exact_match_by_branching["b1"], ...). For answers with
     brackets (frontier), first_query_levels["d<d>"] per depth of the first queries: n, level[k - 1]
     (bracket level k entirely right under teacher forcing), level_set[k - 1] (its nodes right as a
     set, in any order) and final (the final selection, given the correct brackets). For dfs and
     path answers, first_query_token_kinds["d<d>"][kind] per depth of the first queries: n and
     accuracy of the answer tokens of each kind (score_batch: successor, backtrack, branch_start,
-    separator), and for dfs_sep first_query_separator_by_position["d<d>"]: n[i - 1] and
-    accuracy[i - 1] of the separators after node i of a branch (i = 1 ... d - 1). For dfs and
-    dfs_sep, also first_query_branch_start_by_offset["d<d>"] and first_query_backtrack_by_offset:
+    separator, terminal, end), and for dfs_sep and dfs_term first_query_separator_by_position["d<d>"]:
+    n[i - 1] and accuracy[i - 1] of the separators after node i of a branch (i = 1 ... d - 1 in
+    dfs_sep, ... d in dfs_term, where ">" also follows the branch's end). For dfs, dfs_sep and
+    dfs_term, also first_query_branch_start_by_offset["d<d>"] and first_query_backtrack_by_offset:
     the offsets within the answer at which tokens of that kind occur (answer_offsets), with n and
     accuracy at each."""
     was_training = model.training
@@ -216,10 +232,11 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
     everything = np.ones(len(c["correct"]), dtype=bool)
     out["exact_match"] = summary(everything, "exact")["accuracy"]
     out["first_query_exact_match"] = summary(first, "exact")["accuracy"]
-    depths = sorted(set(c["depth"].tolist()))
-    if len(depths) > 1:
-        for key, m in (("exact_match_by_depth", everything), ("first_query_exact_match_by_depth", first)):
-            out[key] = {f"d{int(v)}": summary(m & (c["depth"] == v), "exact") for v in depths}
+    for col, prefix in (("depth", "d"), ("branching", "b")):  # sets mixing depths (branchings) only
+        values = sorted(set(c[col].tolist()))
+        if len(values) > 1:
+            for key, m in ((f"exact_match_by_{col}", everything), (f"first_query_exact_match_by_{col}", first)):
+                out[key] = {f"{prefix}{int(v)}": summary(m & (c[col] == v), "exact") for v in values}
     lv, ls = c["level_ok"], c["level_set"]
     if lv.ndim == 2 and (lv >= 0).any():
         out["first_query_levels"] = {}

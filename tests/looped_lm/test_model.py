@@ -16,7 +16,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from looped_lm.dataset_generation.config import TaskConfig  # noqa: E402
 from looped_lm.dataset_generation.dataset import collate, to_item  # noqa: E402
 from looped_lm.dataset_generation.generate import make_sample  # noqa: E402
-from looped_lm.dataset_generation.vocab import ARROW, BACKTRACK, CLOSE, OPEN, PAD, VOCAB  # noqa: E402
+from looped_lm.dataset_generation.vocab import (ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, PAD, TARGET_END,  # noqa: E402
+                                                TERM_VOCAB, VOCAB)
 from looped_lm.evaluation import evaluate_set, wilson  # noqa: E402
 from looped_lm.model import LoopedLM, ModelConfig  # noqa: E402
 from looped_lm.objective import loss_and_stats  # noqa: E402
@@ -544,6 +545,97 @@ def test_dfs_token_kinds():
     for fmt in ("direct", "frontier"):
         assert "first_query_token_kinds" not in evaluate_set(NextTokenOracle(offset=1),
                                                              loaded(MULTI.replace(answer_format=fmt), 4), "cpu")
+
+
+class TermPredicts(Predicts):
+    """Predicts, over the vocabulary with the terminal tokens."""
+
+    def forward(self, tokens):
+        shifted = torch.roll(tokens, -1, dims=1)
+        for (r, t), tok in self.cells.items():
+            shifted[r, t - 1] = tok
+        return 30.0 * F.one_hot(shifted, TERM_VOCAB.size).float()
+
+
+def test_dfs_term_token_kinds_and_exact_match_by_branching():
+    """dfs_term answers: the kinds successor, separator, terminal (⊥, ★), backtrack, branch_start
+    and end (the token after the answer) per depth of the first queries, against kinds recomputed
+    from the tokens; an error at one token of each kind lowers that kind only; a wrong ⊥ or ★
+    (with the target right) fails the query's exact match, a wrong end token doesn't; separators
+    by position run to d (">" before the terminal token). Exact match by branching on a set mixing
+    branchings, adding up to the first queries."""
+    task = MULTI.replace(answer_format="dfs_term", branching=2, terminal_edges=True)
+    data = loaded(task, 12)
+    batch = data["batches"][0]
+    tok, role = batch["tokens"], batch["role"]
+    q0 = [qs[0] for qs in batch["queries"]]
+    kinds, sep_pos = {}, {}
+    for r, q in enumerate(q0):
+        nodes = 0
+        for t in range(q["answer_start"], q["answer_end"]):
+            x = int(tok[r, t])
+            if x == BACKTRACK:
+                kinds[(r, t)] = "backtrack"
+                nodes = 0
+            elif x == ARROW:
+                kinds[(r, t)] = "separator"
+                sep_pos[(r, t)] = nodes
+            elif x in (DEAD_END, TARGET_END):
+                kinds[(r, t)] = "terminal"
+                assert int(tok[r, t - 1]) == ARROW and int(tok[r, t + 1]) in ((BACKTRACK,) if x == DEAD_END else (1, 2, 10))
+            elif t == q["answer_start"] or int(tok[r, t - 1]) == BACKTRACK:
+                kinds[(r, t)] = "branch_start"
+            else:
+                kinds[(r, t)] = "successor"
+                assert int(tok[r, t - 1]) == ARROW
+            if VOCAB.is_node(x):
+                nodes += 1
+        kinds[(r, q["answer_end"])] = "end"
+    all_kinds = ("successor", "backtrack", "branch_start", "separator", "terminal", "end")
+    assert set(kinds.values()) == set(all_kinds)
+    pick, used = {}, set()
+    for kind in all_kinds:
+        cells = [rt for rt, k in kinds.items() if k == kind and rt[0] not in used and int(role[rt]) != 1
+                 and (kind != "branch_start" or int(tok[rt[0], rt[1] - 1]) == BACKTRACK)]
+        assert cells, kind
+        pick[kind] = cells[0]
+        used.add(cells[0][0])
+    wrong = {rt: int(tok[rt]) + 1 if int(tok[rt]) < TARGET_END else BACKTRACK for rt in pick.values()}
+    r = evaluate_set(TermPredicts(wrong), data, "cpu")
+    assert r["first_query_accuracy"] == 1.0  # no final answer (the target) among the errors
+    assert abs(r["first_query_exact_match"] - (12 - 5) / 12) < 1e-12  # every error but the end token's
+    got = r["first_query_token_kinds"]
+    for d in sorted({q["depth"] for q in q0}):
+        for kind in all_kinds:
+            cells = [rt for rt, k in kinds.items() if k == kind and q0[rt[0]]["depth"] == d]
+            if not cells:
+                assert kind not in got[f"d{d}"]
+                continue
+            bad = sum(rt in wrong for rt in cells)
+            assert got[f"d{d}"][kind]["n"] == len(cells)
+            assert abs(got[f"d{d}"][kind]["accuracy"] - (len(cells) - bad) / len(cells)) < 1e-12, (d, kind)
+        cells = [rt for rt in sep_pos if q0[rt[0]]["depth"] == d]
+        by_pos = r["first_query_separator_by_position"][f"d{d}"]
+        assert len(by_pos["n"]) == d and all(by_pos["n"][i - 1] == sum(sep_pos[rt] == i for rt in cells) > 0
+                                             for i in range(1, d + 1))
+    # Exact match by branching (b = 1 or 2 here), one wrong terminal token in each of two rows
+    mixed = loaded(MULTI.replace(answer_format="dfs_term", terminal_edges=True), 12)
+    b0 = mixed["batches"][0]
+    q0 = [qs[0] for qs in b0["queries"]]
+    rows = [0, 1]
+    cells = {}
+    for r in rows:
+        t = q0[r]["answer_end"] - 1  # ★
+        assert int(b0["tokens"][r, t]) == TARGET_END
+        cells[(r, t)] = DEAD_END
+    res = evaluate_set(TermPredicts(cells), mixed, "cpu")
+    by_b = res["first_query_exact_match_by_branching"]
+    assert sorted(by_b) == sorted(f"b{b}" for b in {q["branching"] for q in q0})
+    for bk, s in by_b.items():
+        n = sum(q["branching"] == int(bk[1:]) for q in q0)
+        bad = sum(q0[r]["branching"] == int(bk[1:]) for r in rows)
+        assert s["n"] == n and s["correct"] == n - bad, (bk, s)
+    assert sum(s["n"] for s in res["exact_match_by_branching"].values()) == 24  # 2 queries x 12
 
 
 def test_first_query_counts_by_depth_and_branching():

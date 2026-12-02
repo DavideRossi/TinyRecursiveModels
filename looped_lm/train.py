@@ -38,6 +38,7 @@ from torch.utils.data import DataLoader
 from .curriculum import Curriculum, after_check, initial_state, stream_of, write_log
 from .dataset_generation.config import TaskConfig
 from .dataset_generation.dataset import TrainStream
+from .dataset_generation.vocab import TERM_VOCAB
 from .diagnostics.induction import InductionConfig, InductionStream, is_induction
 from .diagnostics.mqar import MqarConfig, MqarStream, is_mqar
 from .evaluation import evaluate_set, load_set
@@ -203,16 +204,36 @@ def _check_resume(saved: dict, model_cfg: ModelConfig, cfg: TrainConfig, task: T
                          f"use another run_name or out_dir")
 
 
-def init_weights(model: LoopedLM, path: str, model_cfg: ModelConfig, device) -> None:
+def init_weights(model: LoopedLM, path: str, model_cfg: ModelConfig, device, seed: int = 0) -> None:
     """Load the model weights of a checkpoint (ckpt_latest.pt or model_step_N.pt) into model; the
-    model configs must agree."""
+    model configs must agree, except that the model may have a larger vocabulary (e.g. 2061 for
+    terminal edges, from a 2059 checkpoint): then the checkpoint's embedding rows are copied and
+    the new rows drawn from Normal(0, embed_init_std), as at initialization, with a generator
+    seeded by `seed` (the head is tied to the embedding, so this covers it too)."""
     saved = torch.load(path, map_location=device, weights_only=False)
     theirs, ours = saved["model_config"], model_cfg.to_dict()
     diff = sorted(k for k in set(theirs) | set(ours) if theirs.get(k) != ours.get(k))
-    if diff:
+    grow = diff == ["vocab_size"] and theirs["vocab_size"] < ours["vocab_size"]
+    if diff and not grow:
         raise ValueError(f"--init_from {path}: model config differs in " +
                          ", ".join(f"{k} ({theirs.get(k)} there, {ours.get(k)} here)" for k in diff))
-    model.load_state_dict(saved["model"])
+    state = dict(saved["model"])
+    if grow:
+        old = state["embed.weight"]
+        g = torch.Generator().manual_seed(seed)
+        new = torch.randn(ours["vocab_size"] - old.shape[0], old.shape[1], generator=g) * model_cfg.embed_init_std
+        state["embed.weight"] = torch.cat([old, new.to(old.dtype).to(old.device)])
+        print(f"--init_from {path}: vocabulary {theirs['vocab_size']} -> {ours['vocab_size']}, "
+              f"{new.shape[0]} new embedding rows (std {model_cfg.embed_init_std:.4f})", flush=True)
+    model.load_state_dict(state)
+
+
+def _check_vocab(model_cfg: ModelConfig, terminal_edges: bool, what: str) -> None:
+    """Data with terminal edges has the tokens ⊥ and ★ (ids 2059, 2060): the model needs
+    --vocab_size 2061 (TERM_VOCAB)."""
+    if terminal_edges and model_cfg.vocab_size < TERM_VOCAB.size:
+        raise ValueError(f"{what} has terminal edges (tokens up to {TERM_VOCAB.size - 1}), but the model's "
+                         f"vocab_size is {model_cfg.vocab_size}: pass --vocab_size {TERM_VOCAB.size}")
 
 
 def gate_metric(task) -> str:
@@ -312,6 +333,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             print(f"{cfg.run_dir}: failed its gate at step {gate['step']} ({metric} "
                   f"{gate[metric]:.3f}); not restarting it", flush=True)
             return {"step": gate["step"], "losses": [], "gate_failed": True}
+    _check_vocab(model_cfg, getattr(task, "terminal_edges", False), "the training data")
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
     amp = device.type == "cuda"
     bench = cfg.benchmark
@@ -343,7 +365,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             estate = dict(saved["end_state"], cap=cfg.steps)
         print(f"resumed {cfg.run_dir} at step {step}", flush=True)
     elif cfg.init_from:
-        init_weights(model, cfg.init_from, model_cfg, device)
+        init_weights(model, cfg.init_from, model_cfg, device, seed=cfg.seed)
         print(f"{cfg.run_dir}: model weights from {cfg.init_from}", flush=True)
     if step == 0 and not bench:
         with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
@@ -397,6 +419,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                 raise FileNotFoundError(f"evaluation set {path} not found: write the suite first "
                                         f"(python -m looped_lm.dataset_generation.cli write --suite ...)")
             eval_data[name] = load_set(path, cfg.eval_samples, cfg.eval_max_tokens)
+            _check_vocab(model_cfg, eval_data[name]["config"].terminal_edges, f"evaluation set {path}")
     check_data = {}
     if cur is not None and not bench:  # every stage's check sets, so a missing one fails at the start
         for name in dict.fromkeys(s for st in cur.stages for s in st.check_sets):
@@ -404,6 +427,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             if not os.path.exists(os.path.join(path, "meta.json")):
                 raise FileNotFoundError(f"curriculum check set {path} not found: write the suite first")
             check_data[name] = load_set(path, cur.check_samples, cfg.eval_max_tokens)
+            _check_vocab(model_cfg, check_data[name]["config"].terminal_edges, f"curriculum check set {path}")
 
     stop = _Stop()
     old_handlers = {s: signal.signal(s, stop) for s in (signal.SIGUSR1, signal.SIGTERM)}
@@ -424,8 +448,9 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                 out.update({f"eval/{name}/first_query_accuracy_{k}": s["accuracy"] for k, s in r.get(key, {}).items()})
             out.update({f"eval/{name}/exact_match": r["exact_match"],
                         f"eval/{name}/first_query_exact_match": r["first_query_exact_match"]})
-            for key in ("exact_match_by_depth", "first_query_exact_match_by_depth"):  # sets mixing depths only
-                metric = key[:-len("_by_depth")]
+            for key in ("exact_match_by_depth", "first_query_exact_match_by_depth",  # sets mixing depths
+                        "exact_match_by_branching", "first_query_exact_match_by_branching"):  # (branchings) only
+                metric = key.rsplit("_by_", 1)[0]
                 out.update({f"eval/{name}/{metric}_{k}": s["accuracy"] for k, s in r.get(key, {}).items()})
             out.update(level_metrics(r, f"eval/{name}/first_query_"))  # bracketed answers (frontier) only
             kinds = r.get("first_query_token_kinds", {})  # dfs, dfs_sep and path answers only

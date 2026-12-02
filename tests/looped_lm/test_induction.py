@@ -215,6 +215,48 @@ def test_training_and_init_from():
         assert int(torch.load(os.path.join(d, "p2", "ckpt_latest.pt"), weights_only=False)["step"]) == 3
 
 
+def test_init_from_larger_vocabulary():
+    """--init_from a 2059-token checkpoint into a 2061-token model (terminal edges): every old
+    embedding row unchanged (with lr 0, after a step), the two new rows Normal(0, embed_init_std)
+    from the run's seed, every other weight unchanged; a smaller vocabulary, or a larger one with
+    another difference, is refused; terminal-edge data needs the larger vocabulary."""
+    from looped_lm.dataset_generation.config import TaskConfig as Task
+    from looped_lm.dataset_generation.vocab import TERM_VOCAB, VOCAB
+    term_task = Task(targets_mode="fixed", depth={"range": [1, 2]}, branching={"range": [1, 2]}, num_queries=1,
+                     num_targets={"range": [2, 3]}, total_edges={"range": [12, 16]}, terminal_edges=True,
+                     answer_format="dfs_term")
+    big = ModelConfig(**dict(TINY, vocab_size=TERM_VOCAB.size))
+    assert ModelConfig(**TINY).vocab_size == VOCAB.size == 2059 and big.vocab_size == 2061
+    with tempfile.TemporaryDirectory() as d:
+        train(_cfg(d, "p1", CONFIG, steps=2), ModelConfig(**TINY))
+        ckpt = os.path.join(d, "p1", "ckpt_latest.pt")
+        old = torch.load(ckpt, weights_only=False)["model"]
+        cfg = _cfg(d, "t", CONFIG, init_from=ckpt, lr=0.0, steps=1, seed=7)
+        train(cfg, big, term_task)
+        new = torch.load(os.path.join(d, "t", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert new["embed.weight"].shape == (2061, TINY["width"])
+        assert torch.equal(new["embed.weight"][:2059], old["embed.weight"])
+        expected = torch.randn(2, TINY["width"], generator=torch.Generator().manual_seed(7)) * big.embed_init_std
+        assert torch.equal(new["embed.weight"][2059:], expected) and abs(big.embed_init_std - TINY["width"] ** -0.5) < 1e-12
+        assert all(torch.equal(new[k], old[k]) for k in old if k != "embed.weight")
+        # Refused: a smaller vocabulary; a larger one with another difference; terminal data at 2059
+        bad = [(ckpt, ModelConfig(**dict(TINY, vocab_size=2061, core_layers=2)), "core_layers"),
+               (os.path.join(d, "t", "ckpt_latest.pt"), ModelConfig(**TINY), "vocab_size")]
+        for i, (path, mc, msg) in enumerate(bad):
+            try:
+                train(_cfg(d, f"bad{i}", CONFIG, init_from=path), mc, term_task if mc.vocab_size > 2059 else None)
+            except ValueError as e:
+                assert msg in str(e), str(e)
+            else:
+                raise AssertionError(msg)
+        try:
+            train(_cfg(d, "small", CONFIG, steps=1), ModelConfig(**TINY), term_task)
+        except ValueError as e:
+            assert "--vocab_size 2061" in str(e), str(e)
+        else:
+            raise AssertionError("terminal-edge data with a 2059-token model must be refused")
+
+
 def test_gate():
     """--gate_step: a failing gate stops the run at that step without a checkpoint, writes
     gate.json, exits with status 3 and is not restarted; a passing gate lets the run finish. The

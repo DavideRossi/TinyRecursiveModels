@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from .dataset_generation.vocab import PAD
 
 ROLE_FINAL, ROLE_END = 1, 5
-ANSWER_ROLES = (1, 2, 3, 4)  # final, intermediate, bracket, backtrack: the answer, without its end token
+ANSWER_ROLES = (1, 2, 3, 4, 6)  # final, intermediate, bracket, backtrack, terminal (⊥ ★): the answer, without its end token
 MAX_DEPTH, MAX_BRANCHING = 32, 8  # bins of the first-query counts by d and b (larger values go in the last)
 DEVICE_KEYS = ("tokens", "loss_mask", "role", "pred_pos", "depth", "branching", "query_index", "after_special")
 
@@ -49,7 +49,7 @@ def loss_positions(loss_mask: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]
 
 
 def query_exact(batch: dict, b: torch.Tensor, t: torch.Tensor, correct: torch.Tensor) -> torch.Tensor:
-    """For each scored token (b, t): whether every answer token of its query (roles 1-4) is correct.
+    """For each scored token (b, t): whether every answer token of its query (ANSWER_ROLES) is correct.
     Meaningful at the tokens of a query (query_index >= 0); no host synchronization."""
     qi = batch["query_index"][b, t]
     answer = torch.zeros_like(correct)
@@ -82,7 +82,7 @@ def loss_and_stats(model, batch: dict) -> Tuple[torch.Tensor, Dict[str, torch.Te
     number correct (argmax). The first queries are also counted by the query's d and b
     (first_n_by_depth[d], first_correct_by_depth[d], and _by_branching; bin 0 holds the tasks
     without d and b: MQAR, induction). Exact match: a query is right when every token of its answer
-    (roles 1-4, not the end token) is right under teacher forcing, which is exactly when greedy
+    (ANSWER_ROLES, not the end token) is right under teacher forcing, which is exactly when greedy
     decoding reproduces the answer; in the direct format it is the final answer's accuracy.
     Counted over all queries (exact_n, exact_correct) and first queries (first_exact_correct;
     their number is first_n), and both by depth. Batches with an after_special field (the induction diagnostic) also

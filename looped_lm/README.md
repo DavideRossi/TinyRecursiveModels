@@ -143,6 +143,12 @@ starts from that checkpoint's model weights only; the optimizer, the schedule (w
 included) and the data stream start fresh. The model configs must agree, or the run refuses to
 start. A run directory that already has `ckpt_latest.pt` resumes from it and ignores
 `init_from`, so a requeued job continues its own run. `init_from` is saved in `config.json`.
+One difference is allowed: a larger `vocab_size` than the checkpoint's (2061 for terminal edges,
+from a 2059-token checkpoint, §6 "Terminal edges"). The checkpoint's embedding rows are copied
+and the new rows drawn from Normal(0, `embed_init_std`), 1/√width by default as at
+initialization, with a generator seeded by `--seed`; the head is tied to the embedding. A run
+on data with terminal edges (training data, evaluation or check sets) refuses a model with
+`vocab_size` < 2061; the default stays 2059.
 
 **`--gate_step N --gate_threshold 0.9`** (off by default): at step N (a multiple of
 `log_interval`), the run continues only if the gate metric over the last log interval is above
@@ -230,11 +236,12 @@ time, add workers).
 cross-entropy on final answers), `eval/<set>/chance`, `eval/<set>/n`, and
 `eval/<set>/first_query_accuracy` / `eval/<set>/first_query_chance` (first queries only), and
 for sets that mix depths (branchings) `eval/<set>/first_query_accuracy_d<d>` (`_b<b>`), and
-`eval/<set>/exact_match` / `first_query_exact_match` (with `_d<d>` for sets mixing depths), and
+`eval/<set>/exact_match` / `first_query_exact_match` (with `_d<d>` for sets mixing depths and
+`_b<b>` for sets mixing branchings), and
 for frontier answers `eval/<set>/first_query_level<k>`, `_level<k>_set` and `_final` (§3; with
-`d<d>_` before `level` for sets mixing depths), and for dfs, dfs_sep and path answers
-`eval/<set>/first_query_successor`, `_backtrack`, `_branch_start` and (dfs_sep) `_separator`
-(with `d<d>_` for sets mixing depths). **Watch the loss as well
+`d<d>_` before `level` for sets mixing depths), and for dfs, dfs_sep, dfs_term and path answers
+`eval/<set>/first_query_successor`, `_backtrack`, `_branch_start`, `_end`, (dfs_sep, dfs_term)
+`_separator` and (dfs_term) `_terminal` (with `d<d>_` for sets mixing depths). **Watch the loss as well
 as the accuracy:** on these tasks accuracy can sit at chance and then jump, and the loss usually
 moves first. The run fails at start if a set is missing (write the suite first, §4). At step 0
 and at every evaluation it also logs the mean and maximum L2 norm of the embedding rows, over
@@ -274,8 +281,9 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
   targets, against chance 0.05). For sets with several queries per sample (the mixed sets), the same by the
   query's (d, b).
 - **Exact match** (`exact_match`, `first_query_exact_match`, and by depth for sets mixing
-  depths): a query is right when every token of its answer (roles 1–4: final, intermediate,
-  bracket, backtrack; not the end token) is right under teacher forcing. That is exactly when
+  depths, by branching for sets mixing branchings: `_by_depth["d<d>"]`, `_by_branching["b<b>"]`):
+  a query is right when every token of its answer (roles 1–4 and 6: final, intermediate,
+  bracket, backtrack, terminal; not the end token) is right under teacher forcing. That is exactly when
   greedy decoding reproduces the answer. In the direct format it equals the final answer's
   accuracy. In the path, frontier and dfs formats it is the measure to use: the final answer
   alone is predicted with the path so far given, so its accuracy measures one step only.
@@ -291,21 +299,25 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
   Answers are d·(b + 2) + 1 tokens plus the end token: 7 at d1 b4, 25 at d4 b4, 49 at d8 b4.
   Samples of train.json are 5% longer than in the direct format (1,112 tokens on average at
   depths 1–8, at most about 1,700).
-- **Token kinds** (dfs, dfs_sep and path answers; `first_query_token_kinds` in the JSON, per depth
-  of the first queries). Accuracy of the answer tokens of each kind, under teacher forcing:
-  - `successor`: the successor of the node just written, the final answer included (in dfs_sep,
-    the token after a `>`);
-  - `separator` (dfs_sep): `>` after a node that has a successor;
-  - `backtrack`: `<bt>` after a dead end (it is a dead end, not a target);
+- **Token kinds** (dfs, dfs_sep, dfs_term and path answers; `first_query_token_kinds` in the
+  JSON, per depth of the first queries). Accuracy of the answer tokens of each kind, and of the
+  end token after the answer, under teacher forcing:
+  - `successor`: the successor of the node just written, the final answer included (in dfs_sep
+    and dfs_term, the node after a `>`);
+  - `separator` (dfs_sep, dfs_term): `>` after a node (in dfs_sep: a node that has a successor;
+    in dfs_term every node);
+  - `terminal` (dfs_term): `⊥` or `★` after a `>`, the destination of a branch end's terminal edge;
+  - `backtrack`: `<bt>` after a dead end (it is a dead end, not a target; in dfs_term it follows `⊥`);
   - `branch_start`: the answer's first token or the token after `<bt>`, the source's next child
-    in canonical order.
+    in canonical order;
+  - `end`: the `;` or `<eos>` after the answer (in dfs_term it follows `★`).
   dfs answers average 1,060 tokens per train.json sample (at most about 1,630), as the direct format;
   dfs_sep adds about 15 (at most about 1,660).
-- **Separator by position** (dfs_sep; `first_query_separator_by_position["d<d>"]`): `n` and
-  `accuracy` of the `>` after node i of a branch, i = 1 … d − 1 (lists indexed i − 1). Errors
-  only past the training depths point to counting; errors spread over all i, to the check of
-  whether the node has a successor.
-- **Branch starts and backtracks by offset** (dfs, dfs_sep;
+- **Separator by position** (dfs_sep, dfs_term; `first_query_separator_by_position["d<d>"]`):
+  `n` and `accuracy` of the `>` after node i of a branch, i = 1 … d − 1 in dfs_sep, … d in
+  dfs_term (lists indexed i − 1). Errors only past the training depths point to counting; errors
+  spread over all i, to the check of whether the node has a successor.
+- **Branch starts and backtracks by offset** (dfs, dfs_sep, dfs_term;
   `first_query_branch_start_by_offset["d<d>"]`, `first_query_backtrack_by_offset`): `offset`,
   `n` and `accuracy` at each offset within the answer (0 = its first token) where a token of that
   kind occurs. In dfs_sep, branch k starts at (k − 1)·2d and its `<bt>` is at k·2d − 1; the
@@ -793,10 +805,10 @@ audit, which finds no new shortcut) is in dataset_generation/README.md §6, §7 
 ## 7. Tests
 
 ```bash
-python tests/looped_lm/test_model.py       # 15 tests, CPU, under a minute
+python tests/looped_lm/test_model.py       # 16 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 8 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
-python tests/looped_lm/test_induction.py   # 9 tests
+python tests/looped_lm/test_induction.py   # 10 tests
 python tests/looped_lm/test_pipeline.py    # 4 tests
 ```
 
@@ -857,6 +869,11 @@ python tests/looped_lm/test_pipeline.py    # 4 tests
   checkpoint without the criterion is not resumed with it. The
   long config draws one length per batch (no padding) over 100–1,600 tokens, with the same
   supervised fraction and after-special share; the short config keeps one length per sample.
+  `--init_from` into a larger vocabulary (2059 → 2061, a run on terminal-edge data): every old
+  embedding row unchanged after a step at lr 0, the two new rows exactly Normal(0, 1/√width)
+  draws from the run's seed, every other weight unchanged; a smaller vocabulary, or a larger one
+  with another config difference, is refused, and terminal-edge data with a 2059-token model is
+  refused with the option to pass.
 
 - **MQAR:** the layout of every ladder config (pairs, target list, every key queried once with
   its value, filler elsewhere, disjoint halves in `mqar_base`); consecutive configs differ by one
@@ -888,6 +905,12 @@ python tests/looped_lm/test_pipeline.py    # 4 tests
   within the answer match offsets recomputed from the query records (in dfs_sep, branch starts
   at multiples of 2d, backtracks at 2d − 1 past them), the errors lowering their own offsets
   only; direct and frontier answers have no kinds.
+- **Token kinds (dfs_term) and exact match by branching:** the six kinds (successor, separator,
+  terminal, backtrack, branch start, end) by depth match kinds recomputed from the tokens (every
+  successor after a `>`, every `⊥` followed by `<bt>`, every `★` by the end token), one error
+  at each lowering its own kind only; a wrong `⊥` or `★` with the target right fails exact match,
+  a wrong end token doesn't; separators by position run to d. Exact match by branching on a set
+  mixing b = 1, 2 counts each value's first queries, with the wrong rows where they are.
 - **Evaluation:** with an oracle stub whose hidden state at position p encodes the token at
   p + 1, every answer is correct, chance and the Wilson interval are right, and the (d, b)
   breakdown adds up; the first-query results by depth and by branching count each value's first
