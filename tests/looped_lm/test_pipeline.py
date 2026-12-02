@@ -189,6 +189,49 @@ def test_phase1_criterion_failed_and_earlier_phase1_runs():
         assert pipeline.pipeline_status("gated", 0, out)["stages"][0]["state"] == "gate_failed"
 
 
+def test_term_recipe():
+    """The terminal-edge recipe: stage 1 (direct) from the given phase 2 checkpoint, then the
+    dfs_term depth curriculum from its ckpt_latest.pt, both on train_term.json with the
+    2061-token vocabulary and the terminal-edge suites; options parse with train.py's and name
+    existing files; init_from is required; status and resume as in the main recipe, with its own
+    record file."""
+    p2 = "checkpoints/looped_lm/x_p2_s1/model_step_10000.pt"
+    with tempfile.TemporaryDirectory() as out:
+        try:
+            pipeline.plan("x", 1, out, recipe="term")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("the term recipe needs init_from")
+        failed, todo = pipeline.plan("x", 1, out, recipe="term", init_from=p2)
+        assert failed is None and [t[:2] for t in todo] == [("st1term", "x_st1term_s1"), ("dfsterm", "x_dfsterm_s1")]
+        (_, _, o1), (_, _, o2) = todo
+        st1, m1 = parse_args(o1 + MODEL)
+        dfs, m2 = parse_args(o2 + MODEL)
+        assert m1.vocab_size == m2.vocab_size == 2061 and m1.n_loops == 4
+        assert st1.init_from == p2 and dfs.init_from == os.path.join(out, "x_st1term_s1", "ckpt_latest.pt")
+        for cfg in (st1, dfs):
+            assert cfg.data_config.endswith("train_term.json") and os.path.exists(cfg.data_config)
+            assert os.path.exists(cfg.curriculum) and cfg.lr == 3e-4 and cfg.min_lr_ratio == 1.0 and cfg.seed == 1
+        assert st1.curriculum.endswith("curriculum_depth_stage1.json") and st1.answer_format == ""
+        assert st1.eval_suite == "looped_lm/data/eval_suite_term" and st1.eval_interval == 0
+        assert dfs.curriculum.endswith("curriculum_depth.json") and dfs.answer_format == "dfs_term"
+        assert dfs.eval_suite == "looped_lm/data/eval_suite_term_dfs_term" and dfs.steps == 40000
+        assert dfs.eval_sets.split(",")[:8] == ["cfg/train_d%d" % d for d in range(1, 9)]
+        assert len(dfs.eval_sets.split(",")) == 20
+        # Resume and status: stage 1 done -> only dfsterm; its record has its own name
+        d = _start(out, "st1term")
+        _curriculum(d, "completed", [("d1", 0, 2500, "completed", 0.93)])
+        _write(os.path.join(d, "ckpt_latest.pt"))
+        failed, todo = pipeline.plan("x", 0, out, recipe="term", init_from=p2)
+        assert [t[0] for t in todo] == ["dfsterm"]
+        assert pipeline.main(["status", "x", "0", "--out_dir", out, "--recipe", "term"]) == 0
+        rec = json.load(open(os.path.join(out, "x_s0_term_pipeline.json")))
+        assert rec["recipe"] == "term" and rec["status"] == "in_progress" and rec["stages"][0]["state"] == "done"
+        assert not os.path.exists(os.path.join(out, "x_s0_pipeline.json"))
+        assert pipeline.plan("x", 0, out)[1][0][0] == "p1"  # the main recipe is unaffected
+
+
 def test_interrupted_run_exit_status():
     """A run stopped by SIGUSR1 before its end saves a checkpoint and exits with status 5 (so a
     Slurm job chained with afterok doesn't start); started again, it resumes and ends with 0."""

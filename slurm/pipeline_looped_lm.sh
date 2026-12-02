@@ -15,8 +15,14 @@
 # skipped, an interrupted one resumes from its checkpoint; after a failed stage (gate, phase 1's
 # end criterion, curriculum) it submits nothing: to run that stage again, move its run directory
 # away first. A failed job cancels the jobs after it (--kill-on-invalid-dep).
-# Time limits per stage: TIME_P1, TIME_P2, TIME_ST1, TIME_DFSSEP (Slurm format). PYTHON: the
-# interpreter for looped_lm.pipeline (standard library only; default python3).
+# Time limits per stage: TIME_P1, TIME_P2, TIME_ST1, TIME_DFSSEP, TIME_ST1TERM, TIME_DFSTERM (Slurm
+# format). PYTHON: the interpreter for looped_lm.pipeline (standard library only; default python3).
+#
+# The terminal-edge recipe (README section 6, "Terminal edges"): stage 1 and the dfs_term depth
+# curriculum from a given phase 2 checkpoint, with RECIPE=term and INIT_FROM set:
+#
+#   RECIPE=term INIT_FROM=checkpoints/looped_lm/fixed_L12_p2_s0/model_step_10000.pt \
+#       slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
 set -euo pipefail
 
 NAME="${1:?usage: $0 NAME SEED [model options...]}"
@@ -25,11 +31,21 @@ shift 2
 PYTHON="${PYTHON:-python3}"
 SCRATCH="/scratch.hpc/${USER}"
 SIF="${SIF:-${SCRATCH}/trm.sif}"
+RECIPE="${RECIPE:-main}"
+RECIPE_ARGS=(--recipe "${RECIPE}")
+if [[ "${RECIPE}" != "main" ]]; then
+    RECIPE_ARGS+=(--init_from "${INIT_FROM:?RECIPE=${RECIPE} needs INIT_FROM (a phase 2 checkpoint)}")
+    if [[ ! -f "${INIT_FROM}" ]]; then
+        echo "INIT_FROM ${INIT_FROM} not found"
+        exit 2
+    fi
+fi
 declare -A TIMES=([p1]="${TIME_P1:-03:00:00}" [p2]="${TIME_P2:-03:00:00}" [st1]="${TIME_ST1:-03:00:00}"
-                  [dfssep]="${TIME_DFSSEP:-08:00:00}")
+                  [dfssep]="${TIME_DFSSEP:-08:00:00}" [st1term]="${TIME_ST1TERM:-03:00:00}"
+                  [dfsterm]="${TIME_DFSTERM:-08:00:00}")
 
 set +e
-PLAN=$(${PYTHON} -m looped_lm.pipeline plan "${NAME}" "${SEED}")
+PLAN=$(${PYTHON} -m looped_lm.pipeline plan "${NAME}" "${SEED}" "${RECIPE_ARGS[@]}")
 status=$?
 set -e
 if [[ ${status} -ne 0 ]]; then
@@ -37,8 +53,8 @@ if [[ ${status} -ne 0 ]]; then
     exit ${status}
 fi
 if [[ -z "${PLAN}" ]]; then
-    echo "${NAME} seed ${SEED}: every stage is done"
-    ${PYTHON} -m looped_lm.pipeline status "${NAME}" "${SEED}"
+    echo "${NAME} seed ${SEED} (${RECIPE}): every stage is done"
+    ${PYTHON} -m looped_lm.pipeline status "${NAME}" "${SEED}" --recipe "${RECIPE}"
     exit 0
 fi
 
@@ -52,7 +68,9 @@ while read -r stage run opts; do
     dep="${job}"
 done <<< "${PLAN}"
 
-job=$(sbatch --parsable --job-name="looped_lm_${NAME}_s${SEED}_status" --partition=amdepyc9754 --cpus-per-task=1 --mem=2G \
+SUFFIX=""
+[[ "${RECIPE}" != "main" ]] && SUFFIX="_${RECIPE}"
+job=$(sbatch --parsable --job-name="looped_lm_${NAME}_s${SEED}${SUFFIX}_status" --partition=amdepyc9754 --cpus-per-task=1 --mem=2G \
       --time=00:10:00 --dependency=afterany:${dep} --output="slurm/logs/%x_%j.out" \
-      --wrap="apptainer exec --bind ${SCRATCH} ${SIF} python -m looped_lm.pipeline status ${NAME} ${SEED}")
-echo "record: job ${job} (writes checkpoints/looped_lm/${NAME}_s${SEED}_pipeline.json)"
+      --wrap="apptainer exec --bind ${SCRATCH} ${SIF} python -m looped_lm.pipeline status ${NAME} ${SEED} --recipe ${RECIPE}")
+echo "record: job ${job} (writes checkpoints/looped_lm/${NAME}_s${SEED}${SUFFIX}_pipeline.json)"

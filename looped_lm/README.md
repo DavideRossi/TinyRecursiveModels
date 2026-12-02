@@ -779,6 +779,8 @@ slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
   (`not_started`, `in_progress`, `completed`, `failed`), the failed stage, every stage's state
   and the model config. `plan` prints the stages still to run.
 - **Time limits:** `TIME_P1`, `TIME_P2`, `TIME_ST1`, `TIME_DFSSEP` (default 3, 3, 3 and 8 hours).
+- **Other recipes:** `RECIPE=term INIT_FROM=<phase 2 checkpoint>` submits the terminal-edge
+  stages instead ("Terminal edges" below).
 - `looped_lm/pipeline.py` uses only the standard library, so the script runs it with the login
   node's `python3` (`PYTHON` overrides it).
 
@@ -802,6 +804,27 @@ edge (a node, `⊥` or `★`), and `<bt>` after `⊥` and the end token after `�
 copied before. The data side (the budget, the vocabulary, the checker, lengths, trimming and the
 audit, which finds no new shortcut) is in dataset_generation/README.md §6, §7 and §15.
 
+**The runs** (`pipeline.py`, recipe `term`): from an existing phase 2 checkpoint, two stages.
+
+| stage | run | data | settings | starts from |
+|---|---|---|---|---|
+| `st1term` | curriculum stage 1, direct format | `train_term.json`, depth 1; checks on `eval_suite_term` | as `st1` | the given phase 2 checkpoint |
+| `dfsterm` | depth curriculum, dfs_term | `train_term.json`, d1 → d1-8; checks and evaluation on `eval_suite_term_dfs_term` | as `dfssep`: every-depth check, 10,000 steps per stage; evaluation every 1,000 steps on `cfg/train_d1` … `_d8` and the grid d1/2/4/8 × b1/2/4 | `st1term`'s `ckpt_latest.pt` |
+
+Both stages pass `--vocab_size 2061`: the phase 2 checkpoint (2,059 tokens) is loaded with the
+two new embedding rows (§2, `--init_from`). Run names are `NAME_st1term_s<SEED>` and
+`NAME_dfsterm_s<SEED>`; the record is `NAME_s<SEED>_term_pipeline.json`. Write the two suites
+first (CPU, `cfg/` and `grid/` only), then submit each chain:
+
+```bash
+python -m looped_lm.dataset_generation.cli write --suite looped_lm/dataset_generation/configs/eval_suite_term.json --only cfg/ grid/
+python -m looped_lm.dataset_generation.cli write --suite looped_lm/dataset_generation/configs/eval_suite_term.json --only cfg/ grid/ --answer_format dfs_term
+RECIPE=term INIT_FROM=checkpoints/looped_lm/fixed_L12_p2_s0/model_step_10000.pt \
+    slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
+```
+
+Time limits `TIME_ST1TERM` and `TIME_DFSTERM` (3 and 8 hours).
+
 ## 7. Tests
 
 ```bash
@@ -809,7 +832,7 @@ python tests/looped_lm/test_model.py       # 16 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 8 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 10 tests
-python tests/looped_lm/test_pipeline.py    # 4 tests
+python tests/looped_lm/test_pipeline.py    # 5 tests
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
@@ -822,7 +845,11 @@ python tests/looped_lm/test_pipeline.py    # 4 tests
   stage, the gate values, phase 1's end steps and the curriculum steps. A phase 1 run of the
   earlier recipe is done at `model_step_10000.pt` (the next stage starts from its
   `ckpt_latest.pt`), and fails the pipeline if it failed its gate. A run stopped by SIGUSR1
-  before its end exits with status 5 and resumes from its checkpoint when started again.
+  before its end exits with status 5 and resumes from its checkpoint when started again. The
+  `term` recipe: stage 1 from the given phase 2 checkpoint (required), then dfs_term from its
+  `ckpt_latest.pt`, both on train_term.json with `vocab_size` 2061, the terminal-edge suites and
+  the 20 evaluation sets; resume and status as in the main recipe, with its own record file,
+  and the main recipe unaffected.
 
 - **Curriculum:** the depth curriculum's stages are train.json with only the depth changed,
   with half the probability on the depths new in each stage and half on the earlier ones,

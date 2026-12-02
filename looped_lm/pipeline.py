@@ -2,8 +2,10 @@
 
     python -m looped_lm.pipeline plan NAME SEED [--out_dir DIR]     # the stages still to run
     python -m looped_lm.pipeline status NAME SEED [--out_dir DIR]   # each stage's state; writes the record
+    python -m looped_lm.pipeline plan NAME SEED --recipe term --init_from PHASE2_CHECKPOINT
 
-For one model config and seed, four runs of looped_lm.train, each from the previous one's weights:
+Recipe "main" (the default): for one model config and seed, four runs of looped_lm.train, each
+from the previous one's weights:
 
     p1      phase 1, induction_long.json, constant lr; ends 2,000 steps after supervised-token
             accuracy has been above 0.95 for 3 consecutive logs, fails if that hasn't happened by
@@ -16,6 +18,15 @@ For one model config and seed, four runs of looped_lm.train, each from the previ
     st1     curriculum stage 1 (depth 1) in the direct format; next from ckpt_latest.pt, the
             weights that passed the stage (a one-stage curriculum completes when it advances)
     dfssep  the dfs_sep depth curriculum (d1, d1-2, d1-4, d1-8)
+
+Recipe "term" (README section 6, "Terminal edges"): two runs from a given phase 2 checkpoint
+(--init_from), on data with terminal edges and a 2061-token vocabulary (--vocab_size 2061):
+
+    st1term  curriculum stage 1 in the direct format, train_term.json, the suite eval_suite_term
+    dfsterm  the depth curriculum in dfs_term, from st1term's ckpt_latest.pt, the suite
+             eval_suite_term_dfs_term, evaluated on cfg/train_d1 ... d8 and the grid
+
+Its record is NAME_s<SEED>_term_pipeline.json.
 
 The settings are those of the L8 baseline runs; phase 2 evaluates every 500 steps. Run names are
 NAME_<stage>_s<SEED> in out_dir. The model options are not part of the pipeline: the caller
@@ -66,19 +77,43 @@ STAGES = [
 ]
 STAGE_NAMES = [s[0] for s in STAGES]
 
+TERM_DATA = "looped_lm/dataset_generation/configs/train_term.json"
+TERM_EVAL_SETS = ",".join(["cfg/train_d%d" % d for d in range(1, 9)]
+                          + ["grid/d%d_b%d" % (d, b) for b in (1, 2, 4) for d in (1, 2, 4, 8)])
+TERM_STAGES = [
+    ("st1term", ["--curriculum", "looped_lm/configs/curriculum_depth_stage1.json", "--data_config", TERM_DATA,
+                 "--eval_suite", "looped_lm/data/eval_suite_term", "--vocab_size", "2061", "--steps", "10000",
+                 "--lr", "3e-4", "--min_lr_ratio", "1.0", "--compile", "true", "--eval_interval", "0"],
+     10000, True, "ckpt_latest.pt"),
+    ("dfsterm", ["--curriculum", "looped_lm/configs/curriculum_depth.json", "--data_config", TERM_DATA,
+                 "--answer_format", "dfs_term", "--eval_suite", "looped_lm/data/eval_suite_term_dfs_term",
+                 "--vocab_size", "2061", "--steps", "40000", "--lr", "3e-4", "--min_lr_ratio", "1.0",
+                 "--compile", "true", "--eval_interval", "1000", "--eval_samples", "1000",
+                 "--eval_sets", TERM_EVAL_SETS],
+     40000, True, "ckpt_latest.pt"),
+]
+RECIPES = {"main": STAGES, "term": TERM_STAGES}
+
 
 def run_name(name, stage, seed):
     return "%s_%s_s%d" % (name, stage, seed)
 
 
-def stage_options(name, seed, out_dir, k):
-    """The train options of stage k (0-based): its own, the run name, out_dir, seed, and the
-    previous stage's checkpoint as init_from."""
-    stage, opts = STAGES[k][0], list(STAGES[k][1])
+def record_path(name, seed, out_dir, recipe="main"):
+    return os.path.join(out_dir, "%s_s%d%s_pipeline.json" % (name, seed, "" if recipe == "main" else "_" + recipe))
+
+
+def stage_options(name, seed, out_dir, k, recipe="main", init_from=None):
+    """The train options of stage k (0-based) of the recipe: its own, the run name, out_dir, seed,
+    and as init_from the previous stage's checkpoint (the first stage: init_from, if given)."""
+    stages = RECIPES[recipe]
+    stage, opts = stages[k][0], list(stages[k][1])
     opts += ["--run_name", run_name(name, stage, seed), "--out_dir", out_dir, "--seed", str(seed)]
     if k:
-        prev = STAGES[k - 1]
+        prev = stages[k - 1]
         opts += ["--init_from", os.path.join(out_dir, run_name(name, prev[0], seed), prev[4])]
+    elif init_from:
+        opts += ["--init_from", init_from]
     return opts
 
 
@@ -101,13 +136,13 @@ def _last_step(run_dir):
     return json.loads(last).get("step") if last else None
 
 
-def stage_status(run_dir, k):
-    """State of stage k's run: not_started, incomplete (started, not ended: running or
+def stage_status(run_dir, k, recipe="main"):
+    """State of stage k's run (of the recipe): not_started, incomplete (started, not ended: running or
     interrupted), done, gate_failed, criterion_failed (the end criterion not met by the step
     cap), curriculum_failed (a stage reached its step limit) or steps_cap (the curriculum still
     running at the run's last step); with the gate's, the end criterion's and the curriculum's
     details when present."""
-    stage, _, steps, is_curriculum, _ = STAGES[k]
+    stage, _, steps, is_curriculum, _ = RECIPES[recipe][k]
     out = {"stage": stage, "run": os.path.basename(run_dir)}
     if not os.path.exists(os.path.join(run_dir, "config.json")):
         out["state"] = "not_started"
@@ -155,9 +190,10 @@ def stage_status(run_dir, k):
     return out
 
 
-def pipeline_status(name, seed, out_dir):
+def pipeline_status(name, seed, out_dir, recipe="main"):
     """The record: overall status, failed stage, each stage's state, the first run's model config."""
-    stages = [stage_status(os.path.join(out_dir, run_name(name, s, seed)), k) for k, s in enumerate(STAGE_NAMES)]
+    names = [s[0] for s in RECIPES[recipe]]
+    stages = [stage_status(os.path.join(out_dir, run_name(name, s, seed)), k, recipe) for k, s in enumerate(names)]
     failed = [s for s in stages if s["state"] in ("gate_failed", "criterion_failed", "curriculum_failed", "steps_cap")]
     if failed:
         status = "failed"
@@ -167,21 +203,26 @@ def pipeline_status(name, seed, out_dir):
         status = "not_started"
     else:
         status = "in_progress"
-    first = _read_json(os.path.join(out_dir, run_name(name, STAGE_NAMES[0], seed), "config.json"))
-    return {"name": name, "seed": seed, "status": status, "failed_stage": failed[0]["stage"] if failed else None,
-            "stages": stages, "model": first["model"] if first else None}
+    first = _read_json(os.path.join(out_dir, run_name(name, names[0], seed), "config.json"))
+    return {"name": name, "seed": seed, "recipe": recipe, "status": status,
+            "failed_stage": failed[0]["stage"] if failed else None, "stages": stages,
+            "model": first["model"] if first else None}
 
 
-def plan(name, seed, out_dir):
-    """(failed stage or None, [(stage, run name, options)] for the stages still to run)."""
-    rec = pipeline_status(name, seed, out_dir)
+def plan(name, seed, out_dir, recipe="main", init_from=None):
+    """(failed stage or None, [(stage, run name, options)] for the stages still to run). The term
+    recipe needs init_from (the phase 2 checkpoint its first stage starts from)."""
+    if recipe != "main" and not init_from:
+        raise ValueError("recipe %r starts from a given checkpoint: pass init_from" % recipe)
+    stages = RECIPES[recipe]
+    rec = pipeline_status(name, seed, out_dir, recipe)
     if rec["failed_stage"] is not None:
         return rec["failed_stage"], []
     todo = [k for k, s in enumerate(rec["stages"]) if s["state"] != "done"]
     if not todo:
         return None, []
-    return None, [(STAGE_NAMES[k], run_name(name, STAGE_NAMES[k], seed), stage_options(name, seed, out_dir, k))
-                  for k in range(todo[0], len(STAGES))]
+    return None, [(stages[k][0], run_name(name, stages[k][0], seed),
+                   stage_options(name, seed, out_dir, k, recipe, init_from)) for k in range(todo[0], len(stages))]
 
 
 def main(argv=None):
@@ -191,22 +232,26 @@ def main(argv=None):
     p.add_argument("name")
     p.add_argument("seed", type=int)
     p.add_argument("--out_dir", default="checkpoints/looped_lm")
+    p.add_argument("--recipe", choices=sorted(RECIPES), default="main")
+    p.add_argument("--init_from", default=None, help="term recipe: the phase 2 checkpoint to start from")
     a = p.parse_args(argv)
     if a.command == "plan":
-        failed, todo = plan(a.name, a.seed, a.out_dir)
+        if a.recipe != "main" and not a.init_from:
+            p.error("--recipe %s needs --init_from" % a.recipe)
+        failed, todo = plan(a.name, a.seed, a.out_dir, a.recipe, a.init_from)
         if failed is not None:
             sys.stderr.write("%s seed %d: stage %s failed; nothing to run (see `status`)\n" % (a.name, a.seed, failed))
             return FAILED
         for stage, run, opts in todo:
             print(" ".join([stage, run] + opts))
         return 0
-    rec = pipeline_status(a.name, a.seed, a.out_dir)
+    rec = pipeline_status(a.name, a.seed, a.out_dir, a.recipe)
     os.makedirs(a.out_dir, exist_ok=True)
-    path = os.path.join(a.out_dir, "%s_s%d_pipeline.json" % (a.name, a.seed))
+    path = record_path(a.name, a.seed, a.out_dir, a.recipe)
     with open(path, "w") as f:
         json.dump(rec, f, indent=1)
-    print("%s seed %d: %s%s" % (a.name, a.seed, rec["status"],
-                                " at stage %s" % rec["failed_stage"] if rec["failed_stage"] else ""))
+    print("%s seed %d%s: %s%s" % (a.name, a.seed, "" if a.recipe == "main" else " (%s)" % a.recipe, rec["status"],
+                                  " at stage %s" % rec["failed_stage"] if rec["failed_stage"] else ""))
     for s in rec["stages"]:
         extra = []
         if "gate" in s:
