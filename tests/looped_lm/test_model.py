@@ -561,9 +561,10 @@ def test_dfs_term_token_kinds_and_exact_match_by_branching():
     """dfs_term answers: the kinds successor, separator, terminal (⊥, ★), backtrack, branch_start
     and end (the token after the answer) per depth of the first queries, against kinds recomputed
     from the tokens; an error at one token of each kind lowers that kind only; a wrong ⊥ or ★
-    (with the target right) fails the query's exact match, a wrong end token doesn't; separators
-    by position run to d (">" before the terminal token). Exact match by branching on a set mixing
-    branchings, adding up to the first queries."""
+    (with the target right) fails the query's exact match, a wrong end token doesn't; the end
+    kind counts either end token (; or EOS) as right; separators by position run to d (">"
+    before the terminal token). Exact match by branching on a set mixing branchings, adding up
+    to the first queries."""
     task = MULTI.replace(answer_format="dfs_term", branching=2, terminal_edges=True)
     data = loaded(task, 12)
     batch = data["batches"][0]
@@ -618,6 +619,11 @@ def test_dfs_term_token_kinds_and_exact_match_by_branching():
         by_pos = r["first_query_separator_by_position"][f"d{d}"]
         assert len(by_pos["n"]) == d and all(by_pos["n"][i - 1] == sum(sep_pos[rt] == i for rt in cells) > 0
                                              for i in range(1, d + 1))
+    # The end kind is right for either end token: ; for EOS and EOS for ; at every first query
+    swapped = {rt: (2 if int(tok[rt]) == 10 else 10) for rt, k in kinds.items() if k == "end"}
+    r2 = evaluate_set(TermPredicts(swapped), data, "cpu")
+    assert all(v["end"]["accuracy"] == 1.0 for v in r2["first_query_token_kinds"].values())
+    assert r2["first_query_exact_match"] == 1.0
     # Exact match by branching (b = 1 or 2 here), one wrong terminal token in each of two rows
     mixed = loaded(MULTI.replace(answer_format="dfs_term", terminal_edges=True), 12)
     b0 = mixed["batches"][0]

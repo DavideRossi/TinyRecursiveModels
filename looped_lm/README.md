@@ -310,7 +310,11 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
   - `backtrack`: `<bt>` after a dead end (it is a dead end, not a target; in dfs_term it follows `⊥`);
   - `branch_start`: the answer's first token or the token after `<bt>`, the source's next child
     in canonical order;
-  - `end`: the `;` or `<eos>` after the answer (in dfs_term it follows `★`).
+  - `end`: an end token after the answer (in dfs_term after `★`): right when the prediction is
+    `;` or `<eos>`, either one. Which of the two comes depends on whether more queries follow,
+    which nothing before it tells: scoring the exact token, always predicting `;` reaches 0.766
+    on the first queries of train_term.json (23% of samples have one query), and the dfs_term
+    runs sat at that ceiling (0.73–0.76).
   dfs answers average 1,060 tokens per train.json sample (at most about 1,630), as the direct format;
   dfs_sep adds about 15 (at most about 1,660).
 - **Separator by position** (dfs_sep, dfs_term; `first_query_separator_by_position["d<d>"]`):
@@ -825,6 +829,48 @@ RECIPE=term INIT_FROM=checkpoints/looped_lm/fixed_L12_p2_s0/model_step_10000.pt 
 
 Time limits `TIME_ST1TERM` and `TIME_DFSTERM` (3 and 8 hours).
 
+**Result: terminal edges remove the stall.** The five types (L8, P2C4K2 ×2, L12, P2C4K2 ×4,
+L20), seeds 0–2, from their phase 2 checkpoints: **13 of the 14 dfs_term curricula completed**,
+against 5 of the same 14 in dfs_sep with the same every-depth check (×4 s2 had no stage-1
+checkpoint for either). Steps per stage:
+
+| run | st1term | d1 | d1-2 | d1-4 | d1-8 | dfs_term total |
+|---|---:|---:|---:|---:|---:|---:|
+| L8 s0 / s1 / s2 | 2,000 / 3,000 / 4,250 | 2,000 / 2,250 / 3,500 | 2,000 / 1,500 / 1,500 | 1,250 / 500 / 2,000 | 250 / 1,000 / 500 | 5,500 / 5,250 / 7,500 |
+| ×2 s0 / s1 / s2 | 3,250 / 2,750 / 4,000 | 5,500 / 6,000 / 5,500 | 1,750 / 1,250 / 3,000 | 1,750 / 500 / 750 | 1,250 / 250 / 1,750 | 10,250 / 8,000 / 11,000 |
+| L12 s0 / s1 / s2 | 1,500 / 5,250 / 5,250 | 3,000 / 2,250 / 3,500 | 2,000 / 500 / 5,250 | 1,000 / 500 / 3,250 | 750 / 750 / 1,250 | 6,750 / 4,000 / 13,250 |
+| ×4 s0 / s1 | 3,500 / 2,750 | 3,000 / 3,000 | 2,750 / 2,250 | 1,000 / 500 | 250 / 1,500 | 7,000 / 7,250 |
+| L20 s0 / s1 | 2,250 / 1,750 | 5,250 / 3,000 | 2,750 / 1,500 | 1,250 / 750 | 500 / 500 | 9,750 / 5,750 |
+
+The two failures are not the backtrack decision:
+- **×4 s2** failed stage 1 (direct format, depth 1) again: 0.51 for about 4,000 steps, then up
+  to 0.885 and 0.853 at the limit (0.78 without terminal edges). Both stage-1 failures of this
+  seed came from **the one phase 1 checkpoint trained with the end criterion and constant
+  learning rate** (§6, "Pipeline": crossing at 6,400, end at 8,500); every other stage-1 run
+  started from a 10,000-step cosine phase 1.
+- **L20 s2** timed out in stage d1-2 while still learning depth 2: for about 7,000 steps it
+  closed every branch after one node (d2 successors at 0.00–0.04, as if counting to depth 1),
+  then learned d2, reaching 0.899 at a check (threshold 0.9) and 0.82 at the limit. Its
+  backtracks were at 1.00 throughout.
+
+**Every lookup decision is solved.** At the end of the 13 completed runs, on `cfg/train_d1` …
+`_d8` (first queries): successor, separator, terminal and backtrack at 1.00 at every depth
+(0.99–1.00 for one run's terminals), against depth-1 backtracks at 0.38–0.61 in the failed
+dfs_sep runs. Exact match is 0.90–0.96 at every depth (by construction: the curriculum stops
+when every depth passes 0.9).
+
+**What remains is the branch start**, the choice of the source's next child in canonical
+order: 0.94–0.98 per token, no better than in the completed dfs_sep runs (0.95–0.99). It is a
+judgement about edge positions (the source's next edge after the one tried), not a presence
+lookup. Each branch tried is another branch start, so exact match falls with b:
+
+| | b1 | b2 | b3 | b4 |
+|---|---|---|---|---|
+| first-query exact match, mean of d1–d8, 13 runs | 0.97–1.00 | 0.97–0.99 | 0.92–0.95 | 0.76–0.82 |
+
+On the grid at b4 (d1, d2, d4, d8), exact match is 0.69–0.82 in dfs_term and 0.67–0.87 in the
+completed dfs_sep runs.
+
 ## 7. Tests
 
 ```bash
@@ -936,7 +982,8 @@ python tests/looped_lm/test_pipeline.py    # 5 tests
   terminal, backtrack, branch start, end) by depth match kinds recomputed from the tokens (every
   successor after a `>`, every `⊥` followed by `<bt>`, every `★` by the end token), one error
   at each lowering its own kind only; a wrong `⊥` or `★` with the target right fails exact match,
-  a wrong end token doesn't; separators by position run to d. Exact match by branching on a set
+  a wrong end token doesn't; the end kind counts either end token as right (`;` predicted for
+  `<eos>` and the reverse); separators by position run to d. Exact match by branching on a set
   mixing b = 1, 2 counts each value's first queries, with the wrong rows where they are.
 - **Evaluation:** with an oracle stub whose hidden state at position p encodes the token at
   p + 1, every answer is correct, chance and the Wilson interval are right, and the (d, b)

@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from .dataset_generation.dataset import collate, to_item
 from .dataset_generation.storage import StoredSet
-from .dataset_generation.vocab import ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, TARGET_END
+from .dataset_generation.vocab import ARROW, BACKTRACK, CLOSE, DEAD_END, EOS, OPEN, SEP, TARGET_END
 from .objective import ANSWER_ROLES, MAX_DEPTH, ROLE_END, ROLE_FINAL, query_exact, to_device
 
 ROLE_INTERMEDIATE, ROLE_BACKTRACK = 2, 4
@@ -44,7 +44,8 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
     depth, and its kind (index into TOKEN_KINDS): backtrack (<bt>), separator (">" inside an
     answer: dfs_sep, dfs_term), branch_start (the answer's first token or the token after <bt>: the
     next child of the source to try), terminal (⊥ or ★: dfs_term), end (the ; or EOS after the
-    answer) or successor (every other token, the final answer included: the successor of the node
+    answer: right when an end token is predicted, either one, since which one depends on whether
+    more queries follow) or successor (every other token, the final answer included: the successor of the node
     before, which in dfs_sep and dfs_term is the token before the ">")."""
     tokens, role = batch["tokens"], batch["role"]
     answer = role == ROLE_FINAL
@@ -72,9 +73,12 @@ def score_batch(model, batch: dict) -> Dict[str, np.ndarray]:
            "tok_depth": batch["depth"][b, t].cpu().numpy(), "tok_query_index": batch["query_index"][b, t].cpu().numpy()}
     tok["tok_branch_pos"] = branch_positions(b.cpu().numpy(), tok["tok_query_index"], target.cpu().numpy())
     tok["tok_offset"] = answer_offsets(b.cpu().numpy(), tok["tok_query_index"])
-    # The end tokens (; or EOS after an answer), appended to the tok_* arrays with kind "end"
+    # The end tokens after the answers, appended to the tok_* arrays with kind "end": right when the
+    # prediction is an end token, ; or EOS, whichever it is (which one depends on whether more
+    # queries follow, which nothing before it tells)
     be, te = ((role == ROLE_END) & (batch["query_index"] >= 0)).nonzero(as_tuple=True)
-    end_ok = (model.head(hidden[be, te - 1]).float().argmax(-1) == tokens[be, te]).cpu().numpy()
+    end_pred = model.head(hidden[be, te - 1]).float().argmax(-1)
+    end_ok = ((end_pred == SEP) | (end_pred == EOS)).cpu().numpy()
     tok = {"tok_kind": np.concatenate([tok["tok_kind"], np.full(len(be), TOKEN_KINDS.index("end"))]),
            "tok_correct": np.concatenate([tok["tok_correct"], end_ok]),
            "tok_depth": np.concatenate([tok["tok_depth"], batch["depth"][be, te].cpu().numpy()]),
