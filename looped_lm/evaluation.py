@@ -200,7 +200,10 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
     accuracy of the answer tokens of each kind (score_batch: successor, backtrack, branch_start,
     separator, terminal, end), and for dfs_sep and dfs_term first_query_separator_by_position["d<d>"]:
     n[i - 1] and accuracy[i - 1] of the separators after node i of a branch (i = 1 ... d - 1 in
-    dfs_sep, ... d in dfs_term, where ">" also follows the branch's end). For dfs, dfs_sep and
+    dfs_sep, ... d in dfs_term, where ">" also follows the branch's end); likewise
+    first_query_successor_by_position (the node at level i of its branch, i = 2 ... d; n is 0 at
+    i = 1, a branch start) and, in dfs_term, first_query_terminal_by_position (⊥ or ★ after the
+    node at level i: i = d). For dfs, dfs_sep and
     dfs_term, also first_query_branch_start_by_offset["d<d>"] and first_query_backtrack_by_offset:
     the offsets within the answer at which tokens of that kind occur (answer_offsets), with n and
     accuracy at each."""
@@ -261,13 +264,18 @@ def evaluate_set(model, loaded: dict, device, amp: bool = True, by_db: Optional[
                 if m.any():
                     entry[kind] = {"n": int(m.sum()), "accuracy": float(c["tok_correct"][m].mean())}
             out["first_query_token_kinds"][f"d{int(d)}"] = entry
-        if (c["tok_kind"] == TOKEN_KINDS.index("separator")).any():
-            out["first_query_separator_by_position"] = {}
+        for kind in ("separator", "successor", "terminal"):  # by position within the branch
+            if kind == "successor" and loaded["config"].answer_format not in ("dfs_sep", "dfs_term"):
+                continue
+            if not (c["tok_kind"] == TOKEN_KINDS.index(kind)).any():
+                continue
+            key = f"first_query_{kind}_by_position"
+            out[key] = {}
             for d in sorted(set(c["tok_depth"][tf].tolist())):
-                m = tf & (c["tok_depth"] == d) & (c["tok_kind"] == TOKEN_KINDS.index("separator"))
+                m = tf & (c["tok_depth"] == d) & (c["tok_kind"] == TOKEN_KINDS.index(kind))
                 pos = range(1, int(c["tok_branch_pos"][m].max()) + 1) if m.any() else []
                 ms = [m & (c["tok_branch_pos"] == i) for i in pos]
-                out["first_query_separator_by_position"][f"d{int(d)}"] = {
+                out[key][f"d{int(d)}"] = {
                     "n": [int(x.sum()) for x in ms],
                     "accuracy": [float(c["tok_correct"][x].mean()) if x.any() else float("nan") for x in ms]}
         if (c["tok_kind"] == TOKEN_KINDS.index("backtrack")).any():  # dfs and dfs_sep

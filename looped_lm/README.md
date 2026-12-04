@@ -19,7 +19,7 @@ looped_lm/
   evaluate.py           evaluation of a checkpoint: python -m looped_lm.evaluate
   diagnostics/          MQAR and induction pretraining, checks of the training stack (§6)
   data/                 written evaluation suites (ignored by git)
-slurm/train_looped_lm.sbatch, slurm/bench_looped_lm.sbatch, slurm/pipeline_looped_lm.sh
+slurm/train_looped_lm.sbatch, slurm/bench_looped_lm.sbatch, slurm/pipeline_looped_lm.sh, slurm/eval_looped_lm.sbatch
 tests/looped_lm/: test_model.py, test_curriculum.py, test_mqar.py, test_induction.py, test_pipeline.py
 ```
 
@@ -320,7 +320,10 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
 - **Separator by position** (dfs_sep, dfs_term; `first_query_separator_by_position["d<d>"]`):
   `n` and `accuracy` of the `>` after node i of a branch, i = 1 … d − 1 in dfs_sep, … d in
   dfs_term (lists indexed i − 1). Errors only past the training depths point to counting; errors
-  spread over all i, to the check of whether the node has a successor.
+  spread over all i, to the check of whether the node has a successor. Likewise
+  `first_query_successor_by_position` (dfs_sep, dfs_term: the node at level i, i = 2 … d; n = 0
+  at i = 1, where the node is a branch start) and `first_query_terminal_by_position` (dfs_term:
+  `⊥` or `★`, always after level d).
 - **Branch starts and backtracks by offset** (dfs, dfs_sep, dfs_term;
   `first_query_branch_start_by_offset["d<d>"]`, `first_query_backtrack_by_offset`): `offset`,
   `n` and `accuracy` at each offset within the answer (0 = its first token) where a token of that
@@ -393,6 +396,10 @@ checkpoint and stops, and **submitting the same command again resumes it**. A ru
 way before its end exits with status 5, so the job fails and a job chained after it with
 `--dependency=afterok` doesn't start from an unfinished run. The full recipe for one model and
 seed is a chain of such jobs: `slurm/pipeline_looped_lm.sh` (§6, "Pipeline").
+`slurm/eval_looped_lm.sbatch` runs `evaluate.py` (§3) on a list of checkpoints in one GPU job
+(`CHECKPOINTS`, `SUITE`, `OUT_NAME`; further arguments go to evaluate.py), writing to
+`<run>/eval/<OUT_NAME>/`; checkpoints already evaluated there are skipped, so resubmitting
+finishes the rest.
 
 ## 5. Throughput (measured)
 
@@ -852,11 +859,20 @@ The two failures are not the backtrack decision:
   to 0.885 and 0.853 at the limit (0.78 without terminal edges). Both stage-1 failures of this
   seed came from **the one phase 1 checkpoint trained with the end criterion and constant
   learning rate** (§6, "Pipeline": crossing at 6,400, end at 8,500); every other stage-1 run
-  started from a 10,000-step cosine phase 1.
+  then had started from a 10,000-step cosine phase 1. **Counterexample:** a new seed, ×4 s3,
+  run through the whole pipeline (recipe `fullterm`) with the same phase 1 rule (crossing at
+  6,000, end at 8,100) passed stage 1 in 1,750 steps and the dfs_term curriculum in 3,750, the
+  fastest of all runs. The rule doesn't break stage 1; s2 is one bad seed, not investigated.
 - **L20 s2** timed out in stage d1-2 while still learning depth 2: for about 7,000 steps it
   closed every branch after one node (d2 successors at 0.00–0.04, as if counting to depth 1),
   then learned d2, reaching 0.899 at a check (threshold 0.9) and 0.82 at the limit. Its
-  backtracks were at 1.00 throughout.
+  backtracks were at 1.00 throughout. **Rerun** from the same stage-1 checkpoint with the same
+  seed and a 20,000-step stage limit (`curriculum_depth_20k.json`, run `fixed_L20_dfsterm20k_s2`),
+  it completed in 21,750 steps: d1 6,250 (4,500 before), d1-2 9,750, within the old limit. Same
+  checkpoint, same seed, same data, a different trajectory from the first stage on: the runs are
+  not deterministic on the GPU, and a stage that sits near its threshold at the step limit can
+  pass or fail by chance. **So results are reported per type over seeds**, never from a single
+  run.
 
 **Every lookup decision is solved.** At the end of the 13 completed runs, on `cfg/train_d1` …
 `_d8` (first queries): successor, separator, terminal and backtrack at 1.00 at every depth
@@ -875,6 +891,33 @@ lookup. Each branch tried is another branch start, so exact match falls with b:
 
 On the grid at b4 (d1, d2, d4, d8), exact match is 0.69–0.82 in dfs_term and 0.67–0.87 in the
 completed dfs_sep runs.
+
+**Consolidation fixes the branch starts.** The `termconsol` stage (10,000 steps on the full
+d1–8 mixture, no check) from each completed dfs_term curriculum, 14 runs (L8, ×2, L12 s0–s2;
+×4 s0, s1, s3; L20 s0, s1), on `cfg/train_d1` … `_d8` and the grid (first queries), before →
+after:
+
+| per type (3 seeds; L20: 2) | exact match d1–d8 | b1 | b2 | b3 | b4 | branch start (mean d1–8) | grid b4 (d1, d2, d4, d8) |
+|---|---|---|---|---|---|---|---|
+| L8 | 0.90–0.94 → 0.99–1.00 | 0.98–1.00 → 1.00 | 0.97–0.99 → 1.00 | 0.93–0.94 → 1.00 | 0.76–0.81 → 0.99–1.00 | 0.949–0.961 → 0.998–1.000 | 0.69–0.77 → 0.98–1.00 |
+| ×2 | 0.90–0.94 → 1.00 | 0.99 → 1.00 | 0.98 → 1.00 | 0.94 → 1.00 | 0.79–0.80 → 0.99–1.00 | 0.957–0.961 → 0.999–1.000 | 0.68–0.82 → 0.98–1.00 |
+| L12 | 0.90–0.93 → 1.00 | 0.98–1.00 → 1.00 | 0.97–0.99 → 1.00 | 0.92–0.94 → 1.00 | 0.76–0.78 → 0.99–1.00 | 0.952–0.956 → 0.999–1.000 | 0.69–0.79 → 0.98–1.00 |
+| ×4 | 0.90–0.96 → 1.00 | 0.97–0.99 → 1.00 | 0.97–0.98 → 1.00 | 0.94–0.95 → 1.00 | 0.77–0.82 → 1.00 | 0.954–0.964 → 1.000 | 0.70–0.82 → 0.99–1.00 |
+| L20 | 0.91–0.95 → 1.00 | 0.99 → 1.00 | 0.98 → 1.00 | 0.94–0.95 → 1.00 | 0.78–0.81 → 1.00 | 0.957–0.960 → 1.000 | 0.73–0.79 → 0.99–1.00 |
+
+After consolidation every token kind is at 1.000 at every depth in every run (successor,
+separator, terminal, backtrack, end), branch starts at 0.997–1.000. The gain is gradual over the
+10,000 steps (mean over the 14 runs):
+
+| step | 1,000 | 3,000 | 5,000 | 7,000 | 9,000 | 10,000 |
+|---|---|---|---|---|---|---|
+| exact match b4 (mean of d1–8) | 0.81 | 0.85 | 0.92 | 0.97 | 0.99 | 0.997 |
+| branch start | 0.962 | 0.970 | 0.985 | 0.995 | 0.999 | 0.999 |
+
+**Caveat: the learning rate decays on a cosine through the stage** (to 0.1 × lr at step 10,000),
+so these runs don't tell more training on the full mixture from a lower learning rate; a
+constant-lr consolidation would. Everything above is within the training distribution (d ≤ 8,
+b ≤ 4).
 
 ## 7. Tests
 
@@ -994,7 +1037,8 @@ python tests/looped_lm/test_pipeline.py    # 6 tests
   successor after a `>`, every `⊥` followed by `<bt>`, every `★` by the end token), one error
   at each lowering its own kind only; a wrong `⊥` or `★` with the target right fails exact match,
   a wrong end token doesn't; the end kind counts either end token as right (`;` predicted for
-  `<eos>` and the reverse); separators by position run to d. Exact match by branching on a set
+  `<eos>` and the reverse); separators by position run to d; successors by position match their
+  levels (2 … d) and terminals sit at level d, each error counted at its own level. Exact match by branching on a set
   mixing b = 1, 2 counts each value's first queries, with the wrong rows where they are.
 - **Evaluation:** with an oracle stub whose hidden state at position p encodes the token at
   p + 1, every answer is correct, chance and the Wilson interval are right, and the (d, b)

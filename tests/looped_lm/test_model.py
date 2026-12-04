@@ -570,7 +570,7 @@ def test_dfs_term_token_kinds_and_exact_match_by_branching():
     batch = data["batches"][0]
     tok, role = batch["tokens"], batch["role"]
     q0 = [qs[0] for qs in batch["queries"]]
-    kinds, sep_pos = {}, {}
+    kinds, sep_pos, level = {}, {}, {}  # level: the position within its branch, by kind
     for r, q in enumerate(q0):
         nodes = 0
         for t in range(q["answer_start"], q["answer_end"]):
@@ -583,12 +583,14 @@ def test_dfs_term_token_kinds_and_exact_match_by_branching():
                 sep_pos[(r, t)] = nodes
             elif x in (DEAD_END, TARGET_END):
                 kinds[(r, t)] = "terminal"
+                level[(r, t)] = nodes
                 assert int(tok[r, t - 1]) == ARROW and int(tok[r, t + 1]) in ((BACKTRACK,) if x == DEAD_END else (1, 2, 10))
             elif t == q["answer_start"] or int(tok[r, t - 1]) == BACKTRACK:
                 kinds[(r, t)] = "branch_start"
             else:
                 kinds[(r, t)] = "successor"
                 assert int(tok[r, t - 1]) == ARROW
+                level[(r, t)] = nodes + 1
             if VOCAB.is_node(x):
                 nodes += 1
         kinds[(r, q["answer_end"])] = "end"
@@ -619,6 +621,20 @@ def test_dfs_term_token_kinds_and_exact_match_by_branching():
         by_pos = r["first_query_separator_by_position"][f"d{d}"]
         assert len(by_pos["n"]) == d and all(by_pos["n"][i - 1] == sum(sep_pos[rt] == i for rt in cells) > 0
                                              for i in range(1, d + 1))
+        # successors at levels 2 ... d, terminals at level d; each error counted at its own level
+        for kind in ("successor", "terminal"):
+            got_pos = r[f"first_query_{kind}_by_position"][f"d{d}"]
+            at_d = [rt for rt, k in kinds.items() if k == kind and q0[rt[0]]["depth"] == d]
+            assert len(got_pos["n"]) == (d if at_d else 0), (kind, d)
+            for i in range(1, len(got_pos["n"]) + 1):
+                at = [rt for rt in at_d if level[rt] == i]
+                assert got_pos["n"][i - 1] == len(at), (kind, d, i)
+                assert at or kind == "terminal" or i == 1
+                if at:
+                    bad = sum(rt in wrong for rt in at)
+                    assert abs(got_pos["accuracy"][i - 1] - (len(at) - bad) / len(at)) < 1e-12, (kind, d, i)
+            if kind == "terminal" and at_d:
+                assert all(level[rt] == d for rt in at_d) and got_pos["n"][d - 1] == len(at_d)
     # The end kind is right for either end token: ; for EOS and EOS for ; at every first query
     swapped = {rt: (2 if int(tok[rt]) == 10 else 10) for rt, k in kinds.items() if k == "end"}
     r2 = evaluate_set(TermPredicts(swapped), data, "cpu")
