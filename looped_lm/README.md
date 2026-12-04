@@ -808,12 +808,14 @@ edge (a node, `⊥` or `★`), and `<bt>` after `⊥` and the end token after `�
 copied before. The data side (the budget, the vocabulary, the checker, lengths, trimming and the
 audit, which finds no new shortcut) is in dataset_generation/README.md §6, §7 and §15.
 
-**The runs** (`pipeline.py`, recipe `term`): from an existing phase 2 checkpoint, two stages.
+**The runs** (`pipeline.py`, recipe `term`): from an existing phase 2 checkpoint, three stages
+(the third, `termconsol`, added after the first results below).
 
 | stage | run | data | settings | starts from |
 |---|---|---|---|---|
 | `st1term` | curriculum stage 1, direct format | `train_term.json`, depth 1; checks on `eval_suite_term` | as `st1` | the given phase 2 checkpoint |
 | `dfsterm` | depth curriculum, dfs_term | `train_term.json`, d1 → d1-8; checks and evaluation on `eval_suite_term_dfs_term` | as `dfssep`: every-depth check, 10,000 steps per stage; evaluation every 1,000 steps on `cfg/train_d1` … `_d8` and the grid d1/2/4/8 × b1/2/4 | `st1term`'s `ckpt_latest.pt` |
+| `termconsol` | consolidation, dfs_term | `train_term.json` (the full d1-8 mixture) | a fixed 10,000 steps, no advancement check; warm-up, then cosine to 0.1 × lr (as phase 2); evaluated as `dfsterm` | `dfsterm`'s `ckpt_latest.pt` |
 
 Both stages pass `--vocab_size 2061`: the phase 2 checkpoint (2,059 tokens) is loaded with the
 two new embedding rows (§2, `--init_from`). Run names are `NAME_st1term_s<SEED>` and
@@ -827,7 +829,10 @@ RECIPE=term INIT_FROM=checkpoints/looped_lm/fixed_L12_p2_s0/model_step_10000.pt 
     slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
 ```
 
-Time limits `TIME_ST1TERM` and `TIME_DFSTERM` (3 and 8 hours).
+Time limits `TIME_ST1TERM`, `TIME_DFSTERM` and `TIME_TERMCONSOL` (3, 8 and 3 hours). Recipe
+`fullterm` (`RECIPE=fullterm`, no `INIT_FROM`) runs phases 1 and 2 of the main recipe first, for
+a new seed, then the three term stages, `st1term` from phase 2's `model_step_10000.pt`.
+`configs/curriculum_depth_20k.json` is `curriculum_depth.json` with a 20,000-step stage limit.
 
 **Result: terminal edges remove the stall.** The five types (L8, P2C4K2 ×2, L12, P2C4K2 ×4,
 L20), seeds 0–2, from their phase 2 checkpoints: **13 of the 14 dfs_term curricula completed**,
@@ -875,10 +880,10 @@ completed dfs_sep runs.
 
 ```bash
 python tests/looped_lm/test_model.py       # 16 tests, CPU, under a minute
-python tests/looped_lm/test_curriculum.py  # 8 tests
+python tests/looped_lm/test_curriculum.py  # 9 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 10 tests
-python tests/looped_lm/test_pipeline.py    # 5 tests
+python tests/looped_lm/test_pipeline.py    # 6 tests
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
@@ -895,7 +900,13 @@ python tests/looped_lm/test_pipeline.py    # 5 tests
   `term` recipe: stage 1 from the given phase 2 checkpoint (required), then dfs_term from its
   `ckpt_latest.pt`, both on train_term.json with `vocab_size` 2061, the terminal-edge suites and
   the 20 evaluation sets; resume and status as in the main recipe, with its own record file,
-  and the main recipe unaffected.
+  and the main recipe unaffected. Its third stage, the consolidation, starts from dfsterm's
+  `ckpt_latest.pt`: train_term.json in dfs_term for a fixed 10,000 steps, no curriculum, cosine
+  to 0.1; it is all that's left once dfsterm is done, resumes when interrupted, is done at
+  `model_step_10000.pt`, and never runs after a failed dfsterm. `fullterm`: phases 1 and 2 are
+  the main recipe's (the same runs), then the term stages, stage 1 from phase 2's
+  `model_step_10000.pt`, without `init_from`; its own record file. `curriculum_depth_20k.json`
+  is `curriculum_depth.json` with a 20,000-step stage limit.
 
 - **Curriculum:** the depth curriculum's stages are train.json with only the depth changed,
   with half the probability on the depths new in each stage and half on the earlier ones,

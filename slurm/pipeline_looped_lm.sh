@@ -18,11 +18,13 @@
 # Time limits per stage: TIME_P1, TIME_P2, TIME_ST1, TIME_DFSSEP, TIME_ST1TERM, TIME_DFSTERM (Slurm
 # format). PYTHON: the interpreter for looped_lm.pipeline (standard library only; default python3).
 #
-# The terminal-edge recipe (README section 6, "Terminal edges"): stage 1 and the dfs_term depth
-# curriculum from a given phase 2 checkpoint, with RECIPE=term and INIT_FROM set:
+# The terminal-edge recipe (README section 6, "Terminal edges"): stage 1, the dfs_term depth
+# curriculum and the consolidation from a given phase 2 checkpoint, with RECIPE=term and
+# INIT_FROM set; RECIPE=fullterm runs phases 1 and 2 first (a new seed, no INIT_FROM):
 #
 #   RECIPE=term INIT_FROM=checkpoints/looped_lm/fixed_L12_p2_s0/model_step_10000.pt \
 #       slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
+#   RECIPE=fullterm slurm/pipeline_looped_lm.sh fixed_L12 3 --core_layers 12
 set -euo pipefail
 
 NAME="${1:?usage: $0 NAME SEED [model options...]}"
@@ -33,7 +35,7 @@ SCRATCH="/scratch.hpc/${USER}"
 SIF="${SIF:-${SCRATCH}/trm.sif}"
 RECIPE="${RECIPE:-main}"
 RECIPE_ARGS=(--recipe "${RECIPE}")
-if [[ "${RECIPE}" != "main" ]]; then
+if [[ "${RECIPE}" == "term" ]]; then
     RECIPE_ARGS+=(--init_from "${INIT_FROM:?RECIPE=${RECIPE} needs INIT_FROM (a phase 2 checkpoint)}")
     if [[ ! -f "${INIT_FROM}" ]]; then
         echo "INIT_FROM ${INIT_FROM} not found"
@@ -42,7 +44,7 @@ if [[ "${RECIPE}" != "main" ]]; then
 fi
 declare -A TIMES=([p1]="${TIME_P1:-03:00:00}" [p2]="${TIME_P2:-03:00:00}" [st1]="${TIME_ST1:-03:00:00}"
                   [dfssep]="${TIME_DFSSEP:-08:00:00}" [st1term]="${TIME_ST1TERM:-03:00:00}"
-                  [dfsterm]="${TIME_DFSTERM:-08:00:00}")
+                  [dfsterm]="${TIME_DFSTERM:-08:00:00}" [termconsol]="${TIME_TERMCONSOL:-03:00:00}")
 
 set +e
 PLAN=$(${PYTHON} -m looped_lm.pipeline plan "${NAME}" "${SEED}" "${RECIPE_ARGS[@]}")

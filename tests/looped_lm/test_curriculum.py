@@ -66,6 +66,12 @@ def test_depth_curriculum_file():
             {k: v for k, v in base.to_dict().items() if k not in ("depth", "name")}
 
 
+def test_depth_curriculum_20k_file():
+    """configs/curriculum_depth_20k.json: curriculum_depth.json with a 20,000-step stage limit."""
+    a, b = Curriculum.load(DEPTH_FILE).to_dict(), Curriculum.load(DEPTH_FILE.replace(".json", "_20k.json")).to_dict()
+    assert b["max_stage_steps"] == 20000 and dict(b, max_stage_steps=a["max_stage_steps"]) == a
+
+
 def test_stage_streams():
     """Stage k's data: stream k + 1 of the training split, batch j a pure function of (seed, stage, j);
     stages draw different data; the depth mix follows the stage."""

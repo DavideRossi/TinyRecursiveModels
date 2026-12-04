@@ -204,11 +204,18 @@ def test_term_recipe():
         else:
             raise AssertionError("the term recipe needs init_from")
         failed, todo = pipeline.plan("x", 1, out, recipe="term", init_from=p2)
-        assert failed is None and [t[:2] for t in todo] == [("st1term", "x_st1term_s1"), ("dfsterm", "x_dfsterm_s1")]
-        (_, _, o1), (_, _, o2) = todo
+        assert failed is None and [t[:2] for t in todo] == [("st1term", "x_st1term_s1"), ("dfsterm", "x_dfsterm_s1"),
+                                                            ("termconsol", "x_termconsol_s1")]
+        (_, _, o1), (_, _, o2), (_, _, o3) = todo
         st1, m1 = parse_args(o1 + MODEL)
         dfs, m2 = parse_args(o2 + MODEL)
-        assert m1.vocab_size == m2.vocab_size == 2061 and m1.n_loops == 4
+        con, m3 = parse_args(o3 + MODEL)
+        assert m1.vocab_size == m2.vocab_size == m3.vocab_size == 2061 and m1.n_loops == 4
+        # Consolidation: the full mixture in dfs_term for a fixed 10,000 steps, no curriculum, cosine
+        assert con.init_from == os.path.join(out, "x_dfsterm_s1", "ckpt_latest.pt") and con.curriculum == ""
+        assert con.data_config.endswith("train_term.json") and con.answer_format == "dfs_term"
+        assert con.steps == 10000 and con.min_lr_ratio == 0.1 and con.lr == 3e-4 and con.gate_step == 0
+        assert con.end_logs == 0 and con.eval_sets == dfs.eval_sets and con.eval_suite == dfs.eval_suite
         assert st1.init_from == p2 and dfs.init_from == os.path.join(out, "x_st1term_s1", "ckpt_latest.pt")
         for cfg in (st1, dfs):
             assert cfg.data_config.endswith("train_term.json") and os.path.exists(cfg.data_config)
@@ -224,12 +231,40 @@ def test_term_recipe():
         _curriculum(d, "completed", [("d1", 0, 2500, "completed", 0.93)])
         _write(os.path.join(d, "ckpt_latest.pt"))
         failed, todo = pipeline.plan("x", 0, out, recipe="term", init_from=p2)
-        assert [t[0] for t in todo] == ["dfsterm"]
+        assert [t[0] for t in todo] == ["dfsterm", "termconsol"]
         assert pipeline.main(["status", "x", "0", "--out_dir", out, "--recipe", "term"]) == 0
         rec = json.load(open(os.path.join(out, "x_s0_term_pipeline.json")))
         assert rec["recipe"] == "term" and rec["status"] == "in_progress" and rec["stages"][0]["state"] == "done"
         assert not os.path.exists(os.path.join(out, "x_s0_pipeline.json"))
         assert pipeline.plan("x", 0, out)[1][0][0] == "p1"  # the main recipe is unaffected
+        # dfsterm done: only the consolidation; done at its model_step_10000.pt
+        d = _start(out, "dfsterm")
+        _curriculum(d, "completed", [("d1", 0, 2000, "advanced", 0.92), ("d1-8", 2000, 2500, "completed", 0.91)])
+        _write(os.path.join(d, "ckpt_latest.pt"))
+        assert [t[0] for t in pipeline.plan("x", 0, out, recipe="term", init_from=p2)[1]] == ["termconsol"]
+        c = _start(out, "termconsol")
+        _write(os.path.join(c, "ckpt_latest.pt"))
+        assert pipeline.plan("x", 0, out, recipe="term", init_from=p2)[1][0][0] == "termconsol"  # interrupted
+        _write(os.path.join(c, "model_step_10000.pt"))
+        assert pipeline.plan("x", 0, out, recipe="term", init_from=p2) == (None, [])
+        assert pipeline.pipeline_status("x", 0, out, "term")["status"] == "completed"
+        # A failed dfsterm curriculum: nothing to run, no consolidation
+        _curriculum(d, "failed", [("d1", 0, 2000, "advanced", 0.92), ("d1-2", 2000, 12000, "max_steps", 0.82)])
+        assert pipeline.plan("x", 0, out, recipe="term", init_from=p2) == ("dfsterm", [])
+
+
+def test_fullterm_recipe():
+    """fullterm: phases 1 and 2 of the main recipe (the same runs), then the term stages, st1term
+    from phase 2's model_step_10000.pt; no init_from needed."""
+    with tempfile.TemporaryDirectory() as out:
+        failed, todo = pipeline.plan("x", 3, out, recipe="fullterm")
+        assert failed is None and [t[0] for t in todo] == ["p1", "p2", "st1term", "dfsterm", "termconsol"]
+        main = pipeline.plan("x", 3, out)[1]
+        assert todo[0] == main[0] and todo[1] == main[1]  # the same phases 1 and 2
+        st1, model_cfg = parse_args(todo[2][2] + MODEL)
+        assert st1.init_from == os.path.join(out, "x_p2_s3", "model_step_10000.pt") and model_cfg.vocab_size == 2061
+        assert pipeline.main(["status", "x", "3", "--out_dir", out, "--recipe", "fullterm"]) == 0
+        assert os.path.exists(os.path.join(out, "x_s3_fullterm_pipeline.json"))
 
 
 def test_interrupted_run_exit_status():

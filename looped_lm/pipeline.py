@@ -19,14 +19,18 @@ from the previous one's weights:
             weights that passed the stage (a one-stage curriculum completes when it advances)
     dfssep  the dfs_sep depth curriculum (d1, d1-2, d1-4, d1-8)
 
-Recipe "term" (README section 6, "Terminal edges"): two runs from a given phase 2 checkpoint
+Recipe "term" (README section 6, "Terminal edges"): three runs from a given phase 2 checkpoint
 (--init_from), on data with terminal edges and a 2061-token vocabulary (--vocab_size 2061):
 
-    st1term  curriculum stage 1 in the direct format, train_term.json, the suite eval_suite_term
-    dfsterm  the depth curriculum in dfs_term, from st1term's ckpt_latest.pt, the suite
-             eval_suite_term_dfs_term, evaluated on cfg/train_d1 ... d8 and the grid
+    st1term     curriculum stage 1 in the direct format, train_term.json, the suite eval_suite_term
+    dfsterm     the depth curriculum in dfs_term, from st1term's ckpt_latest.pt, the suite
+                eval_suite_term_dfs_term, evaluated on cfg/train_d1 ... d8 and the grid
+    termconsol  consolidation: the full d1-8 mixture (train_term.json, dfs_term) for a fixed
+                10,000 steps, no advancement check (warm-up, then cosine to 0.1 x lr, as phase 2),
+                from dfsterm's ckpt_latest.pt; evaluated as dfsterm
 
-Its record is NAME_s<SEED>_term_pipeline.json.
+Recipe "fullterm": phases 1 and 2 of the main recipe, then the term stages (st1term from phase
+2's model_step_10000.pt), for a new seed. Records: NAME_s<SEED>_<recipe>_pipeline.json.
 
 The settings are those of the L8 baseline runs; phase 2 evaluates every 500 steps. Run names are
 NAME_<stage>_s<SEED> in out_dir. The model options are not part of the pipeline: the caller
@@ -91,8 +95,15 @@ TERM_STAGES = [
                  "--compile", "true", "--eval_interval", "1000", "--eval_samples", "1000",
                  "--eval_sets", TERM_EVAL_SETS],
      40000, True, "ckpt_latest.pt"),
+    ("termconsol", ["--data_config", TERM_DATA, "--answer_format", "dfs_term",
+                    "--eval_suite", "looped_lm/data/eval_suite_term_dfs_term", "--vocab_size", "2061",
+                    "--steps", "10000", "--lr", "3e-4", "--compile", "true", "--eval_interval", "1000",
+                    "--eval_samples", "1000", "--eval_sets", TERM_EVAL_SETS],
+     10000, False, "model_step_10000.pt"),
 ]
-RECIPES = {"main": STAGES, "term": TERM_STAGES}
+RECIPES = {"main": STAGES, "term": TERM_STAGES,
+           "fullterm": STAGES[:2] + TERM_STAGES}  # phases 1 and 2, then the term stages from phase 2
+NEEDS_INIT_FROM = {"term"}  # recipes whose first stage starts from a given checkpoint
 
 
 def run_name(name, stage, seed):
@@ -212,7 +223,7 @@ def pipeline_status(name, seed, out_dir, recipe="main"):
 def plan(name, seed, out_dir, recipe="main", init_from=None):
     """(failed stage or None, [(stage, run name, options)] for the stages still to run). The term
     recipe needs init_from (the phase 2 checkpoint its first stage starts from)."""
-    if recipe != "main" and not init_from:
+    if recipe in NEEDS_INIT_FROM and not init_from:
         raise ValueError("recipe %r starts from a given checkpoint: pass init_from" % recipe)
     stages = RECIPES[recipe]
     rec = pipeline_status(name, seed, out_dir, recipe)
@@ -236,7 +247,7 @@ def main(argv=None):
     p.add_argument("--init_from", default=None, help="term recipe: the phase 2 checkpoint to start from")
     a = p.parse_args(argv)
     if a.command == "plan":
-        if a.recipe != "main" and not a.init_from:
+        if a.recipe in NEEDS_INIT_FROM and not a.init_from:
             p.error("--recipe %s needs --init_from" % a.recipe)
         failed, todo = plan(a.name, a.seed, a.out_dir, a.recipe, a.init_from)
         if failed is not None:
