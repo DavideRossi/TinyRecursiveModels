@@ -63,14 +63,15 @@ A run with `result.json` is done. Input injection in loops is a model option
   start at RMS ≈ 0.02, so lr 1e-3 became steps of about 2e-5, and the first validation (below) sat
   at chance for 200,000 steps. With `adafactor_scale false` the floor is 1 and every step is lr
   (for parameters with RMS ≤ 1, all of ours); `true` restores torch's default.
-- **Abort rule (`--abort_step 20000 --abort_tolerance 0.01`):** a long run whose training loss (mean
-  of the last 1,000 steps) is within 1% of chance, ln 4 = 1.386, at step 20,000 ends there, with the
-  reason logged and in `result.json`. Not applied when the cap is at or before `abort_step` (the
-  grid). Note: the failed first validation plateaued at 1.365, 1.5% below ln 4, which a 1% band would
-  not catch; `--abort_tolerance 0.02` would.
+- **Abort rule (`--abort_step 20000 --abort_tolerance 0.02`):** a long run whose training loss (mean
+  of the last 1,000 steps) is within 2% of chance, ln 4 = 1.386, at step 20,000 ends there, with the
+  reason logged and in `result.json` (`status`: "aborted: inconclusive, investigate"). An abort is
+  not a failed run: it says the optimization never started, which needs a look before any
+  conclusion. 2%, because the failed first validation plateaued at 1.365, 1.5% below ln 4. Not
+  applied when the cap is at or before `abort_step` (the grid).
 - **Smoke test (`--stop_after N`):** the run's real schedule, stopped at step N with a checkpoint
-  and `smoke.json` (training loss over the last 200 steps against ln 4, `left_chance` if more than
-  `abort_tolerance` below it, and an evaluation); no `result.json`.
+  and `smoke.json`: the run's metric and `passed` (≥ 0.9), the training loss over the last 200
+  steps against ln 4 (`left_chance`), and the evaluation; no `result.json`.
 
 ## Saunshi et al.'s setup (Section 2.1, Appendix A.1, Table 1)
 
@@ -126,10 +127,11 @@ V="--p 16 --target last --sampler saunshi --train_size 4000000 --steps 200000 --
    --num_heads 8 --head_dim 16 --mlp_hidden 512 --eval_interval 5000 --eval_samples 16384 --stop_logs 0"
 declare -A M=([val_6x1]="--core_layers 6" [val_1x6]="--core_layers 1 --n_loops 6 --input_injection false"
               [val_2x1]="--core_layers 2" [val_1x6inj]="--core_layers 1 --n_loops 6")
-# smoke tests: 2,000 steps of the real schedule each (smoke.json: left_chance)
+# positive controls: each architecture at p = 1, the same optimizer and schedule, 5,000 steps;
+# pass: last-position accuracy >= 0.9 (smoke.json: passed)
 for r in "${!M[@]}"; do
-  sbatch -J phop_smoke_${r#val_} -t 00:30:00 slurm/phop.sbatch train_phop $V --out_dir checkpoints/phop_smoke \
-      --stop_after 2000 --eval_interval 1000 --run_name $r ${M[$r]}
+  sbatch -J phop_smoke_${r#val_} -t 00:30:00 slurm/phop.sbatch train_phop $V --p 1 --out_dir checkpoints/phop_smoke \
+      --stop_after 5000 --eval_interval 1000 --run_name ${r}_p1 ${M[$r]}
 done
 # then the long runs
 for r in "${!M[@]}"; do
@@ -144,8 +146,10 @@ accuracy 0.316–0.318 (chance 0.25) for all 200,000 steps, training loss about 
 on, identical to three decimals across the four models: the optimizer barely moved the weights
 (steps of lr × RMS ≈ 2e-5). On a small CPU problem (p = 1, 1,500 steps) torch's Adafactor reached
 0.48, AdamW and Adafactor with steps of lr 0.995 by step 500. The rerun uses `--adafactor_scale
-false` (the default now), in `checkpoints/phop_val2`, after a 2,000-step smoke test of each
-configuration (`--stop_after 2000`, in `checkpoints/phop_smoke`) whose loss must leave chance.
+false` (the default now), in `checkpoints/phop_val2`, after a positive control of each
+architecture: p = 1, last position, the same optimizer and schedule, 5,000 steps (`--stop_after
+5000`, in `checkpoints/phop_smoke`), passing at last-position accuracy ≥ 0.9. (A 2,000-step smoke
+test at p = 16 could only be inconclusive: the warm-up ends at step 2,000.)
 
 ## Step 2: the grid (`grid.py`, `slurm/phop_grid.sh`)
 

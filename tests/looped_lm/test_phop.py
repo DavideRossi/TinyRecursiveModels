@@ -213,11 +213,14 @@ def test_adafactor_step_abort_and_smoke():
                                      "--abort_step", "20", "--abort_tolerance", "1.0"])
         res = train_phop(cfg, mc)
         assert res["end_step"] == 20 and "within 100% of chance" in res["abort_reason"]
+        assert res["status"].startswith("aborted: inconclusive") and not res["success"]
+        assert parse_args([])[0].abort_tolerance == 0.02
         rows = [json.loads(l) for l in open(os.path.join(d, "ab", "metrics.jsonl"))]
         assert any("abort" in r for r in rows) and any("eval/acc_all" in r and r["step"] == 20 for r in rows)
         cfg, mc = parse_args(TINY + ["--run_name", "no", "--out_dir", d, "--p", "2", "--steps", "30",
                                      "--abort_step", "20", "--abort_tolerance", "0"])
-        assert train_phop(cfg, mc)["abort_reason"] is None
+        res = train_phop(cfg, mc)
+        assert res["abort_reason"] is None and res["status"] == "completed"
         cfg, mc = parse_args(TINY + ["--run_name", "cap", "--out_dir", d, "--p", "2", "--steps", "20",
                                      "--abort_step", "20", "--abort_tolerance", "1.0"])
         assert train_phop(cfg, mc)["abort_reason"] is None  # at the cap: no abort
@@ -227,6 +230,7 @@ def test_adafactor_step_abort_and_smoke():
         smoke = json.load(open(os.path.join(d, "sm", "smoke.json")))
         assert out["interrupted_at"] == smoke["step"] == 15 and abs(smoke["chance"] - math.log(4)) < 1e-12
         assert set(smoke) >= {"train_loss_last_200", "left_chance", "eval"}
+        assert smoke["metric"] == "eval/acc_all" and smoke["passed"] == (smoke["eval"]["eval/acc_all"] >= 0.9)
         assert not os.path.exists(os.path.join(d, "sm", "result.json"))
 
 

@@ -64,8 +64,9 @@ class PhopTrainConfig:
     stop_extra: int = 2000
     success_threshold: float = 0.9
     abort_step: int = 20000              # long runs: abort here if the training loss is still at chance
-    abort_tolerance: float = 0.01        # ... within this fraction of ln(alphabet) (mean over the last 1,000 steps)
+    abort_tolerance: float = 0.02        # ... within this fraction of ln(alphabet) (mean over the last 1,000 steps)
     stop_after: int = 0                  # > 0: a smoke test; stop here (the real schedule), write smoke.json
+    #                                      (passed: the run's metric >= success_threshold)
     compile: bool = True
     num_workers: int = 4
     device: str = "cuda"
@@ -274,14 +275,15 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
         if stop_after is not None and step >= stop_after:  # a smoke test (or an interruption, in tests)
             save()
             m = statistics.mean(list(recent)[-200:])
+            ev = evaluate(model, eval_x, eval_y, device, amp)
             smoke = {"step": step, "train_loss_last_200": m, "chance": chance,
-                     "left_chance": (chance - m) / chance > cfg.abort_tolerance,
-                     "eval": evaluate(model, eval_x, eval_y, device, amp)}
+                     "left_chance": (chance - m) / chance > cfg.abort_tolerance, "eval": ev,
+                     "metric": metric, "passed": ev[metric] >= cfg.success_threshold}
             with open(os.path.join(cfg.run_dir, "smoke.json"), "w") as f:
                 json.dump(smoke, f, indent=1)
-            print(f"smoke test at step {step}: training loss {m:.4f} (chance {chance:.4f}), left chance: "
-                  f"{smoke['left_chance']}; acc_all {smoke['eval']['eval/acc_all']:.4f}, "
-                  f"acc_last {smoke['eval']['eval/acc_last']:.4f}", flush=True)
+            print(f"smoke test at step {step}: {metric} {ev[metric]:.4f} -> {'PASS' if smoke['passed'] else 'FAIL'} "
+                  f"(>= {cfg.success_threshold}); training loss {m:.4f} (chance {chance:.4f}), left chance: "
+                  f"{smoke['left_chance']}", flush=True)
             return {"interrupted_at": step, **smoke}
     if bench:
         half = times[len(times) // 2:]
@@ -294,6 +296,8 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
         rows = [json.loads(line) for line in f]
     res = summarize(rows, cfg, step, stopped)
     res["abort_reason"] = abort
+    res["status"] = ("aborted: inconclusive, investigate (the loss never left chance; not a failed run)" if abort
+                     else "completed")
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)
     print(f"{cfg.run_name}: final {res['final']:.4f}, success {res['success']}, end step {step}"

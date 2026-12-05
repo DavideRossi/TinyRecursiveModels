@@ -1050,15 +1050,20 @@ is prepared in the prompt (a pointer composed at the later edge of each pair, in
 rather than computed at the query; the edge-order split of the hop metrics cannot tell the two
 apart.
 
-**Edge isolation** (`diagnostics/edge_isolation.py`, CPU, no training): every position of the edge
-list attends only to BOS and the earlier tokens of its own edge (src, >, dst); the target list,
-queries and answers keep full causal attention (`LoopedLM.forward(tokens, attn_mask)`). Nothing can
-then be composed across edges before the queries, while a single lookup at the query (a node and its
-successor share an edge) still works. Reported with and without the restriction: node accuracy
-after `>2` and after `>` (stride suite, d3–d8), and first-query exact match on the plain dfs_term
-`cfg/train_d1` … `_d8`. If L12 s1 precomputes, `>2` collapses and `>` holds; an L8 consolidated
-checkpoint (no stride training) on the plain sets checks that the restriction itself leaves
-ordinary lookups intact. Output: `<run>/eval/edge_isolation/<checkpoint>.json`.
+**Prompt isolation** (`diagnostics/edge_isolation.py`, CPU, no training): in mode `isolated`, every
+position of the edge list attends only to BOS and the earlier tokens of its own edge (src, >, dst),
+and every position of the target list (`T:` and the targets) only to BOS and the earlier positions
+of the target list; queries and answers keep full causal attention (`LoopedLM.forward(tokens,
+attn_mask)`; mode `edges` isolates the edges only, `full` is the model). Nothing can then be
+composed across edges, or along a chain in the target list, before the queries, while a single
+lookup at the query (a node and its successor share an edge) still works. Reported with and without
+isolation: node accuracy after `>2` (also split by whether the 2-hop node is in the target list;
+in the b1 stride sets that is exactly when it is the branch's last node, so the split also separates
+landing on the branch end from landing inside it) and after `>` (stride suite, d3–d8), and
+first-query exact match on the plain dfs_term `cfg/train_d1` … `_d8`. If L12 s1 precomputes, `>2`
+collapses and `>` holds; an L8 consolidated checkpoint (no stride training) on the plain sets checks
+that the isolation itself leaves ordinary lookups intact. Output:
+`<run>/eval/edge_isolation/<checkpoint>.json`.
 
 ```bash
 python -m looped_lm.diagnostics.edge_isolation checkpoints/looped_lm/fixed_L12_stride2_s1/model_step_10000.pt
@@ -1192,10 +1197,12 @@ python tests/looped_lm/test_phop.py        # 8 tests (p-hop induction, phop/READ
   `<eos>` and the reverse); separators by position run to d; successors by position match their
   levels (2 … d) and terminals sit at level d, each error counted at its own level. Exact match by branching on a set
   mixing b = 1, 2 counts each value's first queries, with the wrong rows where they are.
-- **Edge isolation:** the mask is causal, and within the edge list each position sees only BOS and
-  the earlier tokens of its own edge (against an explicit construction); an explicit causal mask
-  gives the default output; under the restriction, changing one edge's tokens leaves the hidden
-  states of the other edges unchanged and changes those after the edge list.
+- **Prompt isolation:** the mask is causal; within the edge list each position sees only BOS and
+  the earlier tokens of its own edge, and in mode isolated each target-list position only BOS and
+  the earlier target-list positions (against an explicit construction); an explicit causal mask
+  gives the default output; changing one edge's tokens leaves the other edges' hidden states
+  unchanged, reaches the target list in mode edges but not in mode isolated, and reaches the
+  queries in both.
 - **Logit lens:** one reading after the embedding and after every block applied (P + n_loops × C
   + K, labelled in order), for a plain and a looped model; the last reading is the model's own top
   prediction; the positions probed after `>2` are those of the hop metrics, and the last layer's
