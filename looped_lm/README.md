@@ -148,7 +148,9 @@ from a 2059-token checkpoint, §6 "Terminal edges"). The checkpoint's embedding 
 and the new rows drawn from Normal(0, `embed_init_std`), 1/√width by default as at
 initialization, with a generator seeded by `--seed`; the head is tied to the embedding. A run
 on data with terminal edges (training data, evaluation or check sets) refuses a model with
-`vocab_size` < 2061; the default stays 2059.
+`vocab_size` < 2061; the default stays 2059. Likewise 2069 for absorbing terminal edges and
+strides (the stride tokens `>1` … `>8`, ids 2061 … 2068), from a 2061-token checkpoint (§6,
+"Strides"); data with them refuses a model below 2069.
 
 **`--gate_step N --gate_threshold 0.9`** (off by default): at step N (a multiple of
 `log_interval`), the run continues only if the gate metric over the last log interval is above
@@ -329,6 +331,19 @@ python -m looped_lm.evaluate --checkpoint checkpoints/looped_lm/RUN/model_step_2
   `n` and `accuracy` at each offset within the answer (0 = its first token) where a token of that
   kind occurs. In dfs_sep, branch k starts at (k − 1)·2d and its `<bt>` is at k·2d − 1; the
   latest branch start in training is at 48 (d8 b4, branch 4).
+- **Hops** (strided dfs_term sets, `stride_mix`; `first_query_hops[step]["d<d>"]`, step `>`,
+  `>1`, `>2`, …). The stride tokens `>k` are given: no loss, not scored, outside exact match; the
+  token after one counts as a successor or a terminal in the token kinds. For the token after each
+  step token, from the sample's own edge list (`storage.hop_metadata`), `n` and `accuracy` by the
+  kind of landing: `node` (the node k hops ahead), `terminal_exact` (the branch's terminal reached
+  at hop k), `terminal_absorbed` (reached earlier, the last hops on `⊥ > ⊥` or `★ > ★`); for
+  nodes also `node_wrong` and `node_wrong_is_hop1` (the share of wrong nodes that are the 1-hop
+  successor of the node the step starts from), and for steps of 2 or more hops `node_edge_after`
+  and `node_edge_before`: nodes whose second hop's edge comes after the first hop's in the edge
+  list (the composition can be prepared while reading the edges) or before. Logged during
+  training as `eval/<set>/first_query_<step>_<kind>`, with `<step>` `step` for `>` and
+  `stride<k>` for `>k`. In strided answers the by-position metrics count written nodes, not
+  levels.
 - **Lengths:** `tokens_mean` and `tokens_max` per set (also printed), to compare with the
   longest training samples (position extrapolation versus depth).
 - **Output:** `<run>/eval/<checkpoint>_step<N>.json` (all results, configs and paths) and `.csv`
@@ -791,7 +806,8 @@ slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
   and the model config. `plan` prints the stages still to run.
 - **Time limits:** `TIME_P1`, `TIME_P2`, `TIME_ST1`, `TIME_DFSSEP` (default 3, 3, 3 and 8 hours).
 - **Other recipes:** `RECIPE=term INIT_FROM=<phase 2 checkpoint>` submits the terminal-edge
-  stages instead ("Terminal edges" below).
+  stages instead ("Terminal edges" below); `RECIPE=stride INIT_FROM=<termconsol checkpoint>` the
+  stride run ("Strides" below, `TIME_STRIDE`).
 - `looped_lm/pipeline.py` uses only the standard library, so the script runs it with the login
   node's `python3` (`PYTHON` overrides it).
 
@@ -919,14 +935,65 @@ so these runs don't tell more training on the full mixture from a lower learning
 constant-lr consolidation would. Everything above is within the training distribution (d ≤ 8,
 b ≤ 4).
 
+### Strides
+
+**Question.** Can a trace-trained model compose two lookups in one forward pass, and do looped
+and fixed architectures differ? In dfs_term every written node is one lookup away from the node
+before it. A stride token makes the step skip nodes: `x >2 y` asks for y, two hops ahead of x,
+with the node in between never written, so the two lookups have to happen inside the model.
+
+**Data** (dataset_generation/README.md §6, §7, §12):
+- **Absorbing terminal edges:** one `⊥ > ⊥` and one `★ > ★` per sample, shuffled and counted in
+  the edge count, so a stride past a branch's end lands on its terminal (`c1 >2 h3 >2 ★` at d = 3
+  and at d = 4).
+- **Steps:** after a branch's first node, each step is `>` (predicted, with its loss, as in
+  dfs_term), `>1` or `>2` (given: no loss, outside exact match), drawn independently.
+  - `>1` means one hop, like `>`, but is a new token. Lookups match the pair (node, `>`), and
+    the special-swap probe (§6, "Two-phase diagnostic") showed checkpoints that depend on the
+    separator token itself, so a new token at the lookup position could break even the first hop.
+    `>1` is the control for that, separating it from composition.
+  - Branch starts, `<bt>` and the end token are unchanged; the final answer moves to `★` when a
+    stride skips the target.
+- **Training data:** `train_stride2_b1.json`, train_term.json with branching 1 (queries and
+  distractors), absorbing edges, and steps `>` 0.25, `>1` 0.25, `>2` 0.5. With b1 every query
+  branch ends in `★`; `⊥` appears only in other components.
+- **Evaluation:** `eval_suite_stride.json` (`looped_lm/data/eval_suite_stride`), 1,000 samples per
+  set at d1 … d8, three families on the same graphs (one seed stream per depth): `stride1/dD`
+  (all `>`), `stride1tok/dD` (all `>1`), `stride2/dD` (all `>2`). In stride 2, nodes after `>2`
+  exist from d3 on: at d2 the step lands exactly on `★`, at d1 through `★ > ★`.
+- **Vocabulary:** `STRIDE_VOCAB`, 2069 tokens (`>1` … `>8` after `⊥`, `★`; later strides need no
+  change); the 2061-token checkpoints grow by 8 rows (§2).
+
+**Runs** (recipe `stride`, one stage `stride2`): from each of the 15 consolidated checkpoints
+(`NAME_termconsol_s<SEED>/model_step_10000.pt`: L8, ×2, L12, L20 s0–s2; ×4 s0, s1, s3), 10,000
+steps, lr 3e-4 constant after the warm-up, `--vocab_size 2069`, evaluated every 500 steps on
+`stride2/d2`, `d3`, `d4`, `d8`, `stride1tok/d4` and `stride1/d4`. Run names
+`NAME_stride2_s<SEED>`, records `NAME_s<SEED>_stride_pipeline.json`, time limit `TIME_STRIDE`
+(2 hours).
+
+```bash
+python -m looped_lm.dataset_generation.cli write --suite looped_lm/dataset_generation/configs/eval_suite_stride.json --check
+RECIPE=stride INIT_FROM=checkpoints/looped_lm/fixed_L12_termconsol_s0/model_step_10000.pt \
+    slurm/pipeline_looped_lm.sh fixed_L12 0 --core_layers 12
+```
+
+**Success** (per run): 2-hop node accuracy (the token after `>2` when it is a node) ≥ 0.9 at every
+depth d3 … d8 of `stride2`, on the final checkpoint. The steps to 0.5 and to 0.9 are the first
+evaluation at which d3, d4 and d8 are all at the threshold (500-step resolution). Reported per type
+over seeds, with the final hop metrics on every stride set (the terminal kinds, exactly at hop 2
+and through the absorbing edge, separately; they are not part of the criterion), `>1` against `>`,
+the share of wrong 2-hop nodes equal to the 1-hop successor, 2-hop nodes by edge order, stride-1
+exact match at the end, and exact match on the dfs_term `cfg/train_d1` … `_d8` (b1–b4) to check
+what training on b1 cost.
+
 ## 7. Tests
 
 ```bash
-python tests/looped_lm/test_model.py       # 16 tests, CPU, under a minute
+python tests/looped_lm/test_model.py       # 17 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 9 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
-python tests/looped_lm/test_induction.py   # 10 tests
-python tests/looped_lm/test_pipeline.py    # 6 tests
+python tests/looped_lm/test_induction.py   # 11 tests
+python tests/looped_lm/test_pipeline.py    # 7 tests
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
@@ -949,7 +1016,10 @@ python tests/looped_lm/test_pipeline.py    # 6 tests
   `model_step_10000.pt`, and never runs after a failed dfsterm. `fullterm`: phases 1 and 2 are
   the main recipe's (the same runs), then the term stages, stage 1 from phase 2's
   `model_step_10000.pt`, without `init_from`; its own record file. `curriculum_depth_20k.json`
-  is `curriculum_depth.json` with a 20,000-step stage limit.
+  is `curriculum_depth.json` with a 20,000-step stage limit. `stride`: one stage from the given
+  checkpoint (required), train_stride2_b1.json in dfs_term with `vocab_size` 2069, 10,000 steps
+  at a constant lr after the warm-up, evaluated every 500 steps on the six stride sets; done at
+  `model_step_10000.pt`, resumed when interrupted; its own record file.
 
 - **Curriculum:** the depth curriculum's stages are train.json with only the depth changed,
   with half the probability on the depths new in each stage and half on the earlier ones,
@@ -1000,6 +1070,8 @@ python tests/looped_lm/test_pipeline.py    # 6 tests
   embedding row unchanged after a step at lr 0, the two new rows exactly Normal(0, 1/√width)
   draws from the run's seed, every other weight unchanged; a smaller vocabulary, or a larger one
   with another config difference, is refused, and terminal-edge data with a 2059-token model is
+  refused with the option to pass. Likewise 2061 → 2069 (a run on strided data): the 8 new rows
+  from the run's seed, everything else unchanged, and strided data with a 2061-token model
   refused with the option to pass.
 
 - **MQAR:** the layout of every ladder config (pairs, target list, every key queried once with
@@ -1040,6 +1112,15 @@ python tests/looped_lm/test_pipeline.py    # 6 tests
   `<eos>` and the reverse); separators by position run to d; successors by position match their
   levels (2 … d) and terminals sit at level d, each error counted at its own level. Exact match by branching on a set
   mixing b = 1, 2 counts each value's first queries, with the wrong rows where they are.
+- **Hops (strided dfs_term, a set written and read with `load_set`):** stride tokens have role 7
+  and no loss; branch starts are only the answers' first tokens and the tokens after `<bt>`, never
+  a token after a stride token; per step token and depth, the counts of each kind of landing
+  match `hop_metadata`; the oracle gets every hop and every query right; one wrong 2-hop node
+  equal to the 1-hop successor and one equal to the source lower the node accuracy of their
+  depths, give `node_wrong` and `node_wrong_is_hop1` (1/2 when both are at one depth) and fail
+  their queries' exact match, a wrong prediction at a stride token changes nothing, and nodes
+  after + before in edge order add up to the nodes of `>2`; the flat metrics of the periodic
+  evaluation carry the depth when the set mixes depths.
 - **Evaluation:** with an oracle stub whose hidden state at position p encodes the token at
   p + 1, every answer is correct, chance and the Wilson interval are right, and the (d, b)
   breakdown adds up; the first-query results by depth and by branching count each value's first
