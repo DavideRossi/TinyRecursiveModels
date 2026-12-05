@@ -1,19 +1,22 @@
 """Answer formats. A component's branches are given in canonical order (by the position of each
 branch's first edge in the edge list) as lists of node token ids: branch[k] is the node at level
 k + 1, and branch[-1] is its end (the target or a dead end)."""
-from typing import List, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
-from .vocab import ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, TARGET_END
+from .vocab import ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, TARGET_END, hops
 
-# Token roles (per-token metadata). terminal: "⊥" / "★" in dfs_term answers.
-ROLE_OTHER, ROLE_FINAL, ROLE_INTERMEDIATE, ROLE_BRACKET, ROLE_BACKTRACK, ROLE_END, ROLE_TERMINAL = range(7)
-ROLE_NAMES = ["other", "final", "intermediate", "bracket", "backtrack", "end", "terminal"]
+# Token roles (per-token metadata). terminal: "⊥" / "★" in dfs_term answers. stride: a stride token
+# ">k" in a dfs_term answer, given (not predicted: no loss, not part of exact match).
+(ROLE_OTHER, ROLE_FINAL, ROLE_INTERMEDIATE, ROLE_BRACKET, ROLE_BACKTRACK, ROLE_END, ROLE_TERMINAL,
+ ROLE_STRIDE) = range(8)
+ROLE_NAMES = ["other", "final", "intermediate", "bracket", "backtrack", "end", "terminal", "stride"]
 
 
 def answer_tokens(fmt: str, branches: Sequence[Sequence[int]], target_branch: int,
-                  source: int = -1) -> Tuple[List[int], List[int]]:
+                  source: int = -1, step: Optional[Callable[[], int]] = None) -> Tuple[List[int], List[int]]:
     """(token ids, roles) of the answer to a query, without the end token (; or EOS). source: the
-    queried node (needed by "copy" only)."""
+    queried node (needed by "copy" only). step: (dfs_term) draws each step token of a branch after
+    its first node, ">" (role bracket) or a stride token ">k" (role stride); None: always ">"."""
     path = list(branches[target_branch])
     target = path[-1]
     if fmt == "copy":  # pipeline check: the answer is the queried name itself
@@ -58,17 +61,32 @@ def answer_tokens(fmt: str, branches: Sequence[Sequence[int]], target_branch: in
             ids.append(BACKTRACK)
             roles.append(ROLE_BACKTRACK)
     elif fmt == "dfs_term":  # dfs_sep with each branch's terminal edge: "c > x > ⊥ <bt> c' > t > ★"
+        # With strides, each step ">k x" writes the node k hops ahead of the last node written, or
+        # the branch's terminal once the walk reaches it ("c1 >2 x3 >2 ★"). The final role is on the
+        # target when it is written, on ★ when a stride skips it.
         ids, roles = [], []
         for k, b in enumerate(branches):
-            for i, node in enumerate(b):
-                if i:
-                    ids.append(ARROW)
-                    roles.append(ROLE_BRACKET)
-                ids.append(node)
-                roles.append(ROLE_FINAL if k == target_branch and i == len(b) - 1 else ROLE_INTERMEDIATE)
-            ids += [ARROW, TARGET_END if k == target_branch else DEAD_END]
-            roles += [ROLE_BRACKET, ROLE_TERMINAL]
+            ids.append(b[0])
+            roles.append(ROLE_INTERMEDIATE)
+            i, last = 0, len(ids) - 1  # level index of the last node written, its position
+            while True:
+                s = step() if step is not None else ARROW
+                ids.append(s)
+                roles.append(ROLE_BRACKET if s == ARROW else ROLE_STRIDE)
+                i += hops(s)
+                if i < len(b):
+                    ids.append(b[i])
+                    roles.append(ROLE_INTERMEDIATE)
+                    last = len(ids) - 1
+                else:
+                    ids.append(TARGET_END if k == target_branch else DEAD_END)
+                    roles.append(ROLE_TERMINAL)
+                    break
             if k == target_branch:
+                if ids[last] == b[-1]:
+                    roles[last] = ROLE_FINAL
+                else:
+                    roles[-1] = ROLE_FINAL
                 break
             ids.append(BACKTRACK)
             roles.append(ROLE_BACKTRACK)

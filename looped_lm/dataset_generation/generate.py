@@ -14,6 +14,10 @@ terminal_edges: every branch end gets one more edge, "x > ⊥" (dead end) or "t 
 branch costs depth + 1 edges. No component has fewer than 2 edges then, so padding never leaves
 exactly 1 edge to fill, and a remainder of 1 that the required components leave is filled with an
 isolated node and its terminal edge (a filler of depth 0).
+
+absorbing_terminals: the edges "⊥ > ⊥" and "★ > ★", one each, shuffled with the others; the
+components get the edge count minus these two. stride_mix: the step tokens of dfs_term answers,
+drawn with a generator of their own (stride_rng), so the graphs and queries don't depend on it.
 See README.md.
 """
 import dataclasses
@@ -22,8 +26,8 @@ from typing import List, Optional
 import numpy as np
 
 from .config import TaskConfig
-from .formats import ROLE_END, ROLE_FINAL, ROLE_OTHER, answer_tokens
-from .vocab import ARROW, ASK, BOS, DEAD_END, EOS, QUERY, SEP, TARGET_END, TARGETS, TERM_VOCAB, VOCAB, Vocab
+from .formats import ROLE_END, ROLE_FINAL, ROLE_OTHER, ROLE_STRIDE, answer_tokens
+from .vocab import ARROW, ASK, BOS, DEAD_END, EOS, QUERY, SEP, STRIDE_VOCAB, TARGET_END, TARGETS, VOCAB, Vocab
 
 # Seed namespaces: the same seed number gives unrelated samples in different splits
 SPLITS = {"train": 0, "eval": 1, "debug": 2}
@@ -53,7 +57,7 @@ class Component:
 @dataclasses.dataclass
 class Sample:
     tokens: np.ndarray        # int32 [L]
-    loss_mask: np.ndarray     # bool [L]: answer tokens and the end token after each answer
+    loss_mask: np.ndarray     # bool [L]: answer tokens (but stride tokens) and the end token after each answer
     query_index: np.ndarray   # int16 [L]: query of the token (Q: x ? answer end), -1 elsewhere
     depth: np.ndarray         # int16 [L]: d of the token's query, 0 elsewhere
     branching: np.ndarray     # int16 [L]: b of the token's query, 0 elsewhere
@@ -72,7 +76,7 @@ class Sample:
     def __len__(self):
         return len(self.tokens)
 
-    def text(self, vocab: Vocab = TERM_VOCAB, pretty: bool = True) -> str:
+    def text(self, vocab: Vocab = STRIDE_VOCAB, pretty: bool = True) -> str:
         return vocab.to_text(self.tokens, pretty=pretty)
 
 
@@ -82,6 +86,15 @@ def sample_rng(split: str, seed: int, stream: int, index: int) -> np.random.Gene
     if min(seed, stream, index) < 0:
         raise ValueError("seed, stream and index must be non-negative")
     return np.random.default_rng(np.random.SeedSequence([SPLITS[split], int(seed), int(stream), int(index)]))
+
+
+STRIDE_CHILD = 6  # spawn key of the stride generator (fixed mode's six step generators use 0-5)
+
+
+def stride_rng(split: str, seed: int, stream: int, index: int) -> np.random.Generator:
+    """The generator of a sample's stride draws: independent of everything else the sample draws."""
+    return np.random.default_rng(np.random.SeedSequence([SPLITS[split], int(seed), int(stream), int(index)],
+                                                        spawn_key=(STRIDE_CHILD,)))
 
 
 # Namespace of the per-batch generators (first word of their seed; the samples' is the split's 0-2)
@@ -150,9 +163,11 @@ def _components(config: TaskConfig, rng: np.random.Generator, total_edges: Optio
     if config.total_edges is not None:
         target = config.total_edges.sample(rng)  # drawn even when overridden: the later draws stay the same
         if total_edges is not None:
-            assert edges <= total_edges, (f"{edges} edges needed, more than the batch's {total_edges}; "
-                                          f"TaskConfig.check_batch_edges should have refused this config")
+            assert edges + config.extra_edges <= total_edges, (
+                f"{edges + config.extra_edges} edges needed, more than the batch's {total_edges}; "
+                f"TaskConfig.check_batch_edges should have refused this config")
             target = total_edges
+        target -= config.extra_edges  # the absorbing edges' share of the count
         remaining = max(target, edges) - edges
         failures = 0
         while remaining > 0:
@@ -210,12 +225,16 @@ def _components_fixed(config: TaskConfig, rngs: dict, total_edges: Optional[int]
         target = total_edges
     query_edges = sum(c.num_edges for c in comps)
     if target is not None:
+        reserve = config.extra_edges  # the absorbing edges' share of the count
+        target -= reserve
         floor = query_edges + sum(c.depth + t for c in distractors)  # distractors as single chains
         if total_edges is not None:
-            assert floor <= total_edges, (f"{floor} edges needed, more than the batch's {total_edges}; "
-                                          f"TaskConfig.check_batch_edges should have refused this config")
+            assert floor <= total_edges - reserve, (
+                f"{floor + reserve} edges needed, more than the batch's {total_edges}; "
+                f"TaskConfig.check_batch_edges should have refused this config")
         target = max(target, floor)
-        budget = max(min(config.trim_edges, target), floor) if config.trim_edges is not None else target
+        budget = (max(min(config.trim_edges - reserve, target), floor) if config.trim_edges is not None
+                  else target)
         trim = rngs["trim"]
         size = query_edges + sum(c.num_edges for c in distractors)
         while size > budget:  # remove one dead-end branch of a random distractor with b > 1
@@ -266,6 +285,8 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
             if config.terminal_edges:
                 seq.append(((br or [c.source])[-1], TARGET_END if k == c.target_branch else DEAD_END))
             branch_edges.append(seq[::-1] if config.edge_order == "reverse" else seq)
+    if config.absorbing_terminals:  # one sequence each, ordered among the others like a branch
+        branch_edges += [[(DEAD_END, DEAD_END)], [(TARGET_END, TARGET_END)]]
     if config.edge_order == "random":
         flat = [e for seq in branch_edges for e in seq]
         edges = [flat[i] for i in rng.permutation(len(flat))]
@@ -306,7 +327,13 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
             qidx.append(q)
             qd.append(d)
             qb.append(b)
-            mask.append(m)
+            mask.append(m and r != ROLE_STRIDE)  # stride tokens are given, never predicted
+
+    step = None
+    if config.stride_mix is not None and config.answer_format == "dfs_term":
+        steps, probs = config.step_tokens()
+        srng = stride_rng(split, seed, stream, index)
+        step = lambda: int(steps[srng.choice(len(steps), p=probs)])  # noqa: E731
 
     emit([BOS])
     target_block = [TARGETS] + targets
@@ -321,7 +348,7 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
     for qi, c in enumerate(queried):
         prompt_pos = len(toks)
         emit([QUERY, c.source] if pair else [QUERY, c.source, ASK], q=qi, d=c.depth, b=c.branching)
-        ids, rls = answer_tokens(config.answer_format, c.branches, c.target_branch, c.source)
+        ids, rls = answer_tokens(config.answer_format, c.branches, c.target_branch, c.source, step)
         answer_start = len(toks)
         emit(ids, q=qi, d=c.depth, b=c.branching, m=True, role_list=rls)
         answer_end = len(toks)

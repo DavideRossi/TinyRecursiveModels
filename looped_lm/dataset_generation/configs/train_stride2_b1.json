@@ -1,0 +1,16 @@
+{
+ "name": "train_stride2_b1",
+ "targets_mode": "fixed",
+ "depth": {"range": [1, 8]},
+ "branching": 1,
+ "num_queries": {"range": [1, 4]},
+ "num_targets": {"range": [5, 12]},
+ "total_edges": {"range": [216, 512]},
+ "edge_order": "random",
+ "targets_position": "after",
+ "answer_format": "dfs_term",
+ "pool_size": 2048,
+ "terminal_edges": true,
+ "absorbing_terminals": true,
+ "stride_mix": {">": 0.25, ">1": 0.25, ">2": 0.5}
+}

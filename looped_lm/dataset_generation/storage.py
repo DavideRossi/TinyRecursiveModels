@@ -17,9 +17,11 @@ from typing import Dict, Iterable, List, Optional
 import numpy as np
 
 from .config import TaskConfig
-from .formats import ROLE_BACKTRACK, ROLE_BRACKET, ROLE_END, ROLE_FINAL, ROLE_INTERMEDIATE, ROLE_TERMINAL
+from .formats import (ROLE_BACKTRACK, ROLE_BRACKET, ROLE_END, ROLE_FINAL, ROLE_INTERMEDIATE, ROLE_STRIDE,
+                      ROLE_TERMINAL)
 from .generate import Sample, make_sample
-from .vocab import ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, TARGET_END, TERM_VOCAB, VOCAB, Vocab, vocab_for
+from .vocab import (ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, STRIDE_TOKENS, STRIDE_VOCAB, TARGET_END, TERM_VOCAB,
+                    VOCAB, Vocab, hops, vocab_for)
 
 FORMAT_VERSION = 3
 READABLE_VERSIONS = (2, 3)
@@ -37,9 +39,9 @@ def stream_id(name: str) -> int:
 
 def write_set(out_dir: str, config: TaskConfig, num_samples: int, seed: int, stream: int,
               split: str = "eval", readable: int = 5, vocab: Optional[Vocab] = None) -> dict:
-    """vocab: the set's vocabulary, by default VOCAB, or TERM_VOCAB with terminal edges (so sets
-    without them keep VOCAB's fingerprint)."""
-    vocab = vocab if vocab is not None else vocab_for(config.terminal_edges)
+    """vocab: the set's vocabulary, by default VOCAB, TERM_VOCAB with terminal edges, STRIDE_VOCAB
+    with absorbing terminal edges (so sets without them keep VOCAB's or TERM_VOCAB's fingerprint)."""
+    vocab = vocab if vocab is not None else vocab_for(config.terminal_edges, config.absorbing_terminals)
     assert vocab.size <= np.iinfo(np.uint16).max + 1
     os.makedirs(out_dir, exist_ok=True)
     tok = []
@@ -109,14 +111,14 @@ class StoredSet:
     generate.Sample (arrays, and the list of query records)."""
 
     def __init__(self, path: str, vocab: Optional[Vocab] = None):
-        """vocab: the vocabulary the set must have been written with; None: VOCAB or TERM_VOCAB
-        (self.vocab is the one it was written with)."""
+        """vocab: the vocabulary the set must have been written with; None: VOCAB, TERM_VOCAB or
+        STRIDE_VOCAB (self.vocab is the one it was written with)."""
         self.path = path
         with open(os.path.join(path, "meta.json")) as f:
             self.meta = json.load(f)
         if self.meta["format_version"] not in READABLE_VERSIONS:
             raise ValueError(f"{path}: format version {self.meta['format_version']}, readable: {READABLE_VERSIONS}")
-        known = {v.fingerprint(): v for v in ([vocab] if vocab is not None else [VOCAB, TERM_VOCAB])}
+        known = {v.fingerprint(): v for v in ([vocab] if vocab is not None else [VOCAB, TERM_VOCAB, STRIDE_VOCAB])}
         if self.meta["vocab_fingerprint"] not in known:
             raise ValueError(f"{path} was written with a different vocabulary")
         self.vocab = known[self.meta["vocab_fingerprint"]]
@@ -174,9 +176,66 @@ def token_metadata(tokens: np.ndarray, queries: List[dict]) -> Dict[str, np.ndar
         role[ans == BACKTRACK] = ROLE_BACKTRACK
         terminal = (ans == DEAD_END) | (ans == TARGET_END)
         role[terminal] = ROLE_TERMINAL
-        final = len(ans) - (3 if terminal[-1] else 1)  # dfs_term: the target, before "> ★"
+        stride = np.isin(ans, STRIDE_TOKENS)
+        role[stride] = ROLE_STRIDE
+        out["loss_mask"][a0:a1][stride] = False  # given, never predicted
+        # The last token; in dfs_term the target, before "> ★" (or ">k ★"), but ★ itself when a stride
+        # skipped the target
+        final = len(ans) - 1
+        if terminal[-1] and int(ans[-3]) == q["target"]:
+            final = len(ans) - 3
         role[final] = ROLE_FINAL
         out["role"][a0:a1] = role
         out["role"][a1] = ROLE_END
         out["pred_pos"][a0 + final] = a0 + final - 1
+    return out
+
+
+HOP_NODE, HOP_TERMINAL_EXACT, HOP_TERMINAL_ABSORBED = 1, 2, 3
+HOP_KINDS = {HOP_NODE: "node", HOP_TERMINAL_EXACT: "terminal_exact", HOP_TERMINAL_ABSORBED: "terminal_absorbed"}
+
+
+def hop_metadata(tokens: np.ndarray, queries: List[dict]) -> Dict[str, np.ndarray]:
+    """Per token of a dfs_term answer that follows a step token (">" or ">k"), what the step asks
+    for, from the sample's own edge list (arrow syntax): hop_k (the hops: 1 for ">", k for ">k";
+    0 elsewhere), hop_given (1 after a stride token ">k", 0 after ">"), hop_kind (HOP_NODE: a node
+    k hops ahead; HOP_TERMINAL_EXACT: the walk reaches the branch's terminal at hop k;
+    HOP_TERMINAL_ABSORBED: earlier, the last hops on the absorbing edge), hop1 (the successor of the
+    node the step starts from; -1 elsewhere) and hop_order (k >= 2, with the first two hops on edges
+    between nodes and terminals, not the absorbing edge: 1 if the second hop's edge comes after the
+    first hop's in the edge list, 0 if before; -1 elsewhere)."""
+    L = len(tokens)
+    out = {"hop_k": np.zeros(L, np.int8), "hop_given": np.zeros(L, np.int8), "hop_kind": np.zeros(L, np.int8),
+           "hop1": np.full(L, -1, np.int32), "hop_order": np.full(L, -1, np.int8)}
+    if not queries:
+        return out
+    q0 = min(q["prompt_pos"] for q in queries)
+    arrows = np.flatnonzero(tokens[:q0] == ARROW)
+    succ, pos = {}, {}
+    for n, i in enumerate(arrows):
+        u, v = int(tokens[i - 1]), int(tokens[i + 1])
+        succ[u] = v
+        pos[(u, v)] = n
+    terminals = (DEAD_END, TARGET_END)
+    for q in queries:
+        prev = None  # the last node written
+        for t in range(q["answer_start"], q["answer_end"]):
+            tok = int(tokens[t])
+            if tok == BACKTRACK:
+                prev = None
+            elif tok == ARROW or tok in STRIDE_TOKENS:
+                k = hops(tok)
+                walk = [prev]
+                for _ in range(k):
+                    walk.append(succ[walk[-1]])
+                reached = next((h for h in range(1, k + 1) if walk[h] in terminals), None)
+                out["hop_k"][t + 1] = k
+                out["hop_given"][t + 1] = int(tok != ARROW)
+                out["hop_kind"][t + 1] = (HOP_NODE if reached is None else
+                                          HOP_TERMINAL_EXACT if reached == k else HOP_TERMINAL_ABSORBED)
+                out["hop1"][t + 1] = walk[1]
+                if k >= 2 and walk[1] not in terminals:
+                    out["hop_order"][t + 1] = int(pos[(walk[1], walk[2])] > pos[(walk[0], walk[1])])
+            elif tok not in terminals:
+                prev = tok
     return out

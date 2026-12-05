@@ -23,7 +23,7 @@ from .checker import CheckError, check_sample
 from .config import ANSWER_FORMATS, TaskConfig
 from .generate import make_sample
 from .storage import StoredSet, write_set
-from .vocab import VOCAB, vocab_for
+from .vocab import ARROW, VOCAB, vocab_for
 
 
 # Default output of `write`: looped_lm/data/<suite name> (ignored by git, as every data/ directory)
@@ -173,7 +173,8 @@ def cmd_write(args):
     print(f"writing to {args.out}" + (f" (only {', '.join(args.only)})" if args.only else "")
           + (f" (skipping {', '.join(args.skip)})" if args.skip else ""))
     os.makedirs(args.out, exist_ok=True)
-    vocab_for(any(s.config.terminal_edges for s in specs)).save(os.path.join(args.out, "vocab.json"))
+    vocab_for(any(s.config.terminal_edges for s in specs),
+              any(s.config.absorbing_terminals for s in specs)).save(os.path.join(args.out, "vocab.json"))
     shutil.copy(args.suite, os.path.join(args.out, "suite.json"))
     readable = int(suite.get("readable_samples", 5))
     for s in specs:
@@ -202,7 +203,8 @@ def _check_dir(root: str, limit=None) -> int:
             try:
                 check_sample(rec, cfg.answer_format, cfg.edge_order, cfg.targets_position,
                              num_edges=rec["num_edges"], num_targets=rec["num_targets"], syntax=cfg.syntax,
-                             terminal_edges=cfg.terminal_edges)
+                             terminal_edges=cfg.terminal_edges, absorbing_terminals=cfg.absorbing_terminals,
+                             steps=cfg.step_tokens()[0] if cfg.answer_format == "dfs_term" else (ARROW,))
                 if cfg.fixed and rec["num_targets"] not in cfg.num_targets.support:
                     raise CheckError(f"{rec['num_targets']} targets, outside num_targets {cfg.num_targets.spec}")
             except CheckError as e:

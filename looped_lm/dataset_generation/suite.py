@@ -13,6 +13,9 @@
   "mixed": [{"name": "...", "num_samples": 1000, "overrides": {...}}, ...],
   "configs": [{"name": "...", "config": "train.json", "num_samples": 1000,   # optional
                "overrides": {...}}, ...],
+  "variants": {"config": "train_stride2_b1.json", "depths": [1, ..., 8],   # optional
+               "num_samples": 1000, "overrides": {...},
+               "variants": {"stride1": {"stride_mix": {">": 1}}, "stride2": {...}}},
   "readable_samples": 5
 }
 
@@ -37,7 +40,12 @@ suite file), with optional overrides; `base` does not apply. The "eval" split ne
 samples with the training stream ("train" split), so the set measures the training distribution
 on fixed samples.
 
-Each set has its own seed stream (from its name), in the "eval" split.
+<variant>/dD: a training config (as in "configs") at depth D, with each variant's overrides
+(after the common ones). The variants of a depth share their seed stream, so with overrides that
+change only what is drawn with a generator of its own (stride_mix), sample i has the same graph and
+queries in every variant: the variants are paired.
+
+Each set has its own seed stream (from its name), in the "eval" split, but the variants of a depth.
 """
 import json
 import os
@@ -132,6 +140,22 @@ def expand(suite: dict) -> List[SetSpec]:
                 d = json.load(f)
         cfg = TaskConfig.from_dict(dict(d, **c.get("overrides", {}), name=name))
         out.append(SetSpec(name, cfg, int(c["num_samples"]), seed, stream_id(name)))
+    var = suite.get("variants")
+    if var:
+        d = var["config"]
+        if isinstance(d, str):
+            with open(d) as f:
+                d = json.load(f)
+        for depth in var["depths"]:
+            stream = stream_id(f"variants/d{depth}")  # shared by the variants of this depth
+            for vname, vover in var["variants"].items():
+                name = f"{vname}/d{depth}"
+                cd = dict(d)
+                cd.update(var.get("overrides", {}))
+                cd.update(vover)
+                cd.update(depth=depth, name=name)
+                cfg = TaskConfig.from_dict(cd)
+                out.append(SetSpec(name, cfg, int(var["num_samples"]), seed, stream))
     names = [s.name for s in out]
     if len(set(names)) != len(names):
         raise ValueError("duplicate set names in the suite")
@@ -139,11 +163,11 @@ def expand(suite: dict) -> List[SetSpec]:
 
 
 def load(path: str) -> dict:
-    """The suite JSON, with the config files of the "configs" section read (paths relative to the
-    suite file)."""
+    """The suite JSON, with the config files of the "configs" and "variants" sections read (paths
+    relative to the suite file)."""
     with open(path) as f:
         suite = json.load(f)
-    for c in suite.get("configs", []):
+    for c in suite.get("configs", []) + ([suite["variants"]] if suite.get("variants") else []):
         if isinstance(c.get("config"), str):
             with open(os.path.join(os.path.dirname(os.path.abspath(path)), c["config"])) as f:
                 c["config"] = json.load(f)

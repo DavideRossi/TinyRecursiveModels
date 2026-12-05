@@ -12,7 +12,8 @@ from looped_lm.dataset_generation import formats  # noqa: E402
 from looped_lm.dataset_generation.checker import CheckError, analyze, check_sample  # noqa: E402
 from looped_lm.dataset_generation import checker  # noqa: E402
 from looped_lm.dataset_generation.vocab import (ARROW, ASK, BACKTRACK, BOS, CLOSE, DEAD_END, EOS, OPEN, QUERY,  # noqa: E402
-                                                SEP, TARGET_END, TARGETS, VOCAB)
+                                                SEP, TARGET_END, TARGETS, VOCAB, stride_token)
+from looped_lm.dataset_generation.storage import token_metadata  # noqa: E402
 
 # Named nodes: s (queried source), its branches s>a1>a2 (target) and s>b1>b2 (dead end);
 # distractor u>c1>c2 (target) and u>e1>e2 (dead end).
@@ -23,7 +24,8 @@ N = {name: VOCAB.node(i) for i, name in enumerate(
 def seq(text):
     """Token ids from a readable string: names of N, or specials."""
     specials = {">": ARROW, "T:": TARGETS, "Q:": QUERY, "?": ASK, "[": OPEN, "]": CLOSE, "<bt>": BACKTRACK,
-                ";": SEP, "<eos>": EOS, "<bos>": BOS, "⊥": DEAD_END, "★": TARGET_END}
+                ";": SEP, "<eos>": EOS, "<bos>": BOS, "⊥": DEAD_END, "★": TARGET_END,
+                **{f">{k}": stride_token(k) for k in range(1, 9)}}
     return [specials[w] if w in specials else N[w] for w in text.split()]
 
 
@@ -205,9 +207,9 @@ def test_edge_order_checks():
 
 def test_roles_agree_with_formats():
     assert (checker.OTHER, checker.FINAL, checker.INTERMEDIATE, checker.BRACKET, checker.BACKTRACK_ROLE,
-            checker.END, checker.TERMINAL) == (formats.ROLE_OTHER, formats.ROLE_FINAL, formats.ROLE_INTERMEDIATE,
-                                               formats.ROLE_BRACKET, formats.ROLE_BACKTRACK, formats.ROLE_END,
-                                               formats.ROLE_TERMINAL)
+            checker.END, checker.TERMINAL, checker.STRIDE) == (
+        formats.ROLE_OTHER, formats.ROLE_FINAL, formats.ROLE_INTERMEDIATE, formats.ROLE_BRACKET,
+        formats.ROLE_BACKTRACK, formats.ROLE_END, formats.ROLE_TERMINAL, formats.ROLE_STRIDE)
 
 
 # Terminal edges: every leaf (b2, a2, e2, c2) gets one, ★ for the targets a2 and c2
@@ -236,7 +238,7 @@ def test_terminal_edges_accepted():
 
 def test_terminal_edges_rejected():
     """Exactly one terminal edge per leaf, ★ iff the leaf is a target, none from a node with a
-    successor; terminal tokens never sources, targets or queried; present iff required; dfs_term
+    successor; terminal tokens never sources (but in the absorbing edges), targets or queried; present iff required; dfs_term
     needs them and its answer is checked; edge order counts the terminal edge as the branch's last."""
     def bad(edges, contains, fmt="direct", answer=None, targets=TARGETS_LIST, query="s", required=None):
         fails(analyze, sample_tokens(fmt, edges, targets, answer, query), fmt, contains=contains,
@@ -246,7 +248,7 @@ def test_terminal_edges_rejected():
     bad(TERM_EDGES.replace("b2 > ⊥", "b2 > ★"), "not a target")
     bad(TERM_EDGES.replace("a2 > ★", "a2 > ⊥"), "is a target")
     bad(TERM_EDGES + " a1 > ⊥", "has a successor")
-    bad(TERM_EDGES + " ⊥ > w", "unexpected token")                       # a terminal as a source
+    bad(TERM_EDGES + " ⊥ > w", "edge from a terminal token")             # a terminal as a source
     bad(TERM_EDGES, "unexpected token", targets="T: c2 a2 ★")            # in the target list
     bad(TERM_EDGES, "malformed query prompt", query="⊥", answer="a2")    # queried
     bad(TERM_EDGES, "without them", required=False)
@@ -260,6 +262,55 @@ def test_terminal_edges_rejected():
     early = fwd.replace(" a2 > ★", "").replace("u > c1", "a2 > ★ u > c1")  # a terminal edge before its branch
     fails(check_sample, full_metadata(sample_tokens("direct", early), "direct"), "direct", edge_order="forward",
           contains="forward")
+
+
+ABSORBING = TERM_EDGES + " ⊥ > ⊥ ★ > ★"
+STEPS = (ARROW, stride_token(1), stride_token(2))
+
+
+def test_absorbing_edges_and_strides():
+    """Absorbing edges: only "⊥ > ⊥" and "★ > ★", each once, both or none, present iff required, and
+    left out of the graph and of the edge order. Strided dfs_term answers: each ">k" lands k hops
+    ahead, on a node or on the branch's terminal (exactly, or past it only through an absorbing
+    edge); the steps must be allowed; the final role is on the target if written, else on ★; the
+    stride tokens have the stride role and no loss, and the metadata rebuilt by storage agrees."""
+    def bad(edges, contains, answer=None, fmt="direct", **kw):
+        fails(analyze, sample_tokens(fmt, edges, answer=answer), fmt, contains=contains, **kw)
+    a = analyze(sample_tokens("dfs_term", ABSORBING, answer=TERM_ANSWER), "dfs_term", absorbing_terminals=True)
+    assert len(a["parsed"].edges) == 14 and N["s"] in a["components"]
+    bad(TERM_EDGES + " ⊥ > ★ ★ > ★", "edge from a terminal token")
+    bad(TERM_EDGES + " ⊥ > ⊥", "only one of the two")
+    bad(ABSORBING + " ★ > ★", "appears twice")
+    bad(TERM_EDGES, "expected them", absorbing_terminals=True)
+    bad(ABSORBING, "without them", absorbing_terminals=False)
+    bad(EDGES + " ⊥ > ⊥ ★ > ★", "without terminal edges")
+    fwd = "⊥ > ⊥ u > c1 c1 > c2 c2 > ★ s > b1 b1 > b2 b2 > ⊥ u > e1 e1 > e2 e2 > ⊥ ★ > ★ s > a1 a1 > a2 a2 > ★"
+    check_sample(full_metadata(sample_tokens("direct", fwd), "direct"), "direct", edge_order="forward",
+                 absorbing_terminals=True)
+    for answer, roles in (
+            ("b1 >2 ⊥ <bt> a1 >2 ★", [2, 7, 6, 4, 2, 7, 1]),                       # exact at hop 2; target skipped
+            ("b1 >1 b2 > ⊥ <bt> a1 >1 a2 >2 ★", [2, 7, 2, 3, 6, 4, 2, 7, 1, 7, 6]),  # past ★: through ★ > ★
+            ("b1 >2 ⊥ <bt> a1 > a2 > ★", [2, 7, 6, 4, 2, 3, 1, 3, 6])):              # mixed with ">"
+        toks = sample_tokens("dfs_term", ABSORBING, answer=answer)
+        a = analyze(toks, "dfs_term", absorbing_terminals=True, steps=STEPS)
+        assert a["queries"][0]["roles"] == roles, (answer, a["queries"][0]["roles"])
+        toks = np.asarray(toks)
+        lo = int(np.nonzero(toks == ASK)[0][0]) + 1
+        query = {"source": N["s"], "target": N["a2"], "path": [N["a1"], N["a2"]], "depth": 2, "branching": 2,
+                 "branch_order": [N["b1"], N["a1"]], "prompt_pos": lo - 3, "answer_start": lo,
+                 "answer_end": len(toks) - 1}
+        s = dict(token_metadata(toks, [query]), tokens=toks, queries=[query])
+        assert (s["role"][lo:lo + len(roles)] == roles).all()
+        assert not s["loss_mask"][lo:lo + len(roles)][np.asarray(roles) == 7].any()
+        check_sample(s, "dfs_term", absorbing_terminals=True, steps=STEPS)
+        wrong = dict(s, loss_mask=s["loss_mask"].copy())
+        wrong["loss_mask"][lo + 1] = True  # a stride token with a loss
+        fails(check_sample, wrong, "dfs_term", steps=STEPS, contains="loss_mask")
+    bad(TERM_EDGES, "without the absorbing edge", "b1 >1 b2 > ⊥ <bt> a1 >1 a2 >2 ★", "dfs_term", steps=STEPS)
+    bad(ABSORBING, "!= expected", "b1 >2 b2 > ⊥ <bt> a1 >2 ★", "dfs_term", steps=STEPS)   # lands on b2
+    bad(ABSORBING, "!= expected", "b1 >2 ⊥ <bt> a1 >2 a2 > ★", "dfs_term", steps=STEPS)   # a1 >2 is ★
+    bad(ABSORBING, "!= expected", "b1 >2 ⊥ <bt> a1 >2 ★", "dfs_term")                    # strides not allowed
+    bad(ABSORBING, "!= expected", "b1 >3 ⊥ <bt> a1 >2 ★", "dfs_term", steps=STEPS)       # >3 not allowed
 
 
 # Fixed-mode structure: the query s (2 branches of depth 2, target a2), a distractor trimmed to a

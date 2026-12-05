@@ -7,7 +7,9 @@ from typing import Any, List, Optional
 
 import numpy as np
 
-from .vocab import NODE_POOL
+from .vocab import ARROW, NODE_POOL, STRIDES, stride_token
+
+STEP_NAMES = [">"] + STRIDES  # the keys of stride_mix
 
 EDGE_ORDERS = ("random", "reverse", "forward")
 TARGET_POSITIONS = ("after", "before")
@@ -116,6 +118,18 @@ class TaskConfig:
     terminal_edges: every branch end gets one more edge, to "⊥" (a dead end) or "★" (a target), in
                     every component; these edges count toward the edge count. Off by default, and
                     then left out of the saved config, so existing configs are unchanged.
+    absorbing_terminals: (needs terminal_edges) one edge "⊥ > ⊥" and one "★ > ★" per sample,
+                    shuffled with the others and counted in the edge count, so that a walk past a
+                    branch's end stays on its terminal. The data use STRIDE_VOCAB. Off by default
+                    (and then left out of the saved config).
+    stride_mix: (needs absorbing_terminals; used by dfs_term answers, ignored by the other formats)
+                the distribution of each step of a branch after its first node, as
+                {step token: probability} over ">" (one hop, the plain dfs_term separator) and
+                ">1" ... ">8" (k hops; ">1" is one hop with its own token): ">k x" writes the node
+                k hops ahead of the node written before, or the branch's terminal when the walk
+                reaches it (through the absorbing edge past it). Each step is drawn independently,
+                with a generator of its own, so configs that differ only here have the same graphs
+                and queries. None (default, left out of the saved config): every step is ">".
     syntax: how edges and query prompts are written. arrow (default): edges "x > t", prompts
             "Q: x ?", the answer after "?". pair: edges "x t ;", prompts "Q: x", the answer right
             after x, so that one lookup is the classic two-part induction circuit (the answer's
@@ -140,6 +154,8 @@ class TaskConfig:
     syntax: str = "arrow"
     pool_size: int = NODE_POOL
     terminal_edges: bool = False
+    absorbing_terminals: bool = False
+    stride_mix: Optional[dict] = None
 
     def __post_init__(self):
         self.depth = Dist.from_spec(self.depth)
@@ -176,6 +192,19 @@ class TaskConfig:
         """Edges of a component of this shape (terminal edges included)."""
         return (depth + self.term) * branching
 
+    @property
+    def extra_edges(self) -> int:
+        """Edges outside every component: the two absorbing edges, or none."""
+        return 2 * int(self.absorbing_terminals)
+
+    def step_tokens(self):
+        """(token ids, probabilities) of the steps of a dfs_term branch (stride_mix; ">" alone if None)."""
+        if self.stride_mix is None:
+            return [ARROW], [1.0]
+        names = [k for k in STEP_NAMES if k in self.stride_mix]
+        p = np.asarray([float(self.stride_mix[k]) for k in names])
+        return [ARROW if k == ">" else stride_token(int(k[1:])) for k in names], list(p / p.sum())
+
     def _query_distractor_counts(self):
         """(queries, distractors) pairs the sample can draw."""
         if self.fixed:
@@ -189,7 +218,7 @@ class TaskConfig:
         depth (trimming takes care of everything above that). Terminal edges included."""
         q_size = self.component_edges(self.depth.max, self.branching.max)
         d_size = self._distractor_floor()
-        return max(q * q_size + k * d_size for q, k in self._query_distractor_counts())
+        return max(q * q_size + k * d_size for q, k in self._query_distractor_counts()) + self.extra_edges
 
     def _distractor_floor(self) -> int:
         return (self.component_edges(self.d_depth.max, 1) if self.fixed
@@ -199,12 +228,14 @@ class TaskConfig:
         """The most edges of the queried and distractor components at their drawn shapes."""
         return max(q * self.component_edges(self.depth.max, self.branching.max)
                    + k * self.component_edges(self.d_depth.max, self.d_branching.max)
-                   for q, k in self._query_distractor_counts())
+                   for q, k in self._query_distractor_counts()) + self.extra_edges
 
     def worst_case_text(self) -> str:
         q_size = self.component_edges(self.depth.max, self.branching.max)
         q, k = max(self._query_distractor_counts(), key=lambda qk: qk[0] * q_size + qk[1] * self._distractor_floor())
         term = ", terminal edges included" if self.terminal_edges else ""
+        if self.absorbing_terminals:
+            term += ", + 2 absorbing edges"
         if self.fixed:
             return (f"{q} queries x {q_size} edges at maximum depth and branching "
                     f"+ {k} distractors as single chains of depth {self.d_depth.max}{term}")
@@ -254,6 +285,22 @@ class TaskConfig:
             raise ValueError(f"terminal_edges must be true or false, got {self.terminal_edges!r}")
         if self.answer_format == "dfs_term" and not self.terminal_edges:
             raise ValueError("answer_format 'dfs_term' needs terminal_edges: its branches end with the terminal edge")
+        if not isinstance(self.absorbing_terminals, bool):
+            raise ValueError(f"absorbing_terminals must be true or false, got {self.absorbing_terminals!r}")
+        if self.absorbing_terminals and not self.terminal_edges:
+            raise ValueError("absorbing_terminals needs terminal_edges: they continue the terminal edges")
+        if self.stride_mix is not None:
+            if not self.absorbing_terminals:
+                raise ValueError("stride_mix needs absorbing_terminals: a stride may walk past a branch's end")
+            if not isinstance(self.stride_mix, dict) or not self.stride_mix:
+                raise ValueError(f"stride_mix must be a non-empty object {{step: probability}}, got {self.stride_mix!r}")
+            bad = sorted(set(self.stride_mix) - set(STEP_NAMES))
+            if bad:
+                raise ValueError(f"stride_mix: unknown steps {bad}; steps are {STEP_NAMES}")
+            p = [self.stride_mix[k] for k in self.stride_mix]
+            if any(not isinstance(x, (int, float)) or isinstance(x, bool) or x < 0 for x in p) or sum(p) <= 0:
+                raise ValueError(f"stride_mix: probabilities must be non-negative numbers with a positive sum, "
+                                 f"got {self.stride_mix!r}")
         if self.syntax == "pair" and self.targets_position != "after":
             raise ValueError("syntax 'pair' needs targets_position 'after': a target list followed by "
                              "pairs 'x t ;' has no boundary")
@@ -304,7 +351,7 @@ class TaskConfig:
         out = {}
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
-            if f.name == "terminal_edges" and not v:
+            if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix") and not v:
                 continue  # left out when off: the configs (and fingerprints) of existing data are unchanged
             out[f.name] = v.spec if isinstance(v, Dist) else v
         return out

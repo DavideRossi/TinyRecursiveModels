@@ -20,9 +20,11 @@ from looped_lm.dataset_generation.checker import CheckError, check_sample, parse
 from looped_lm.dataset_generation.config import ANSWER_FORMATS, EDGE_ORDERS, TARGET_POSITIONS, TaskConfig  # noqa: E402
 from looped_lm.dataset_generation.dataset import GeneratedDataset, StoredDataset, TrainStream, collate  # noqa: E402
 from looped_lm.dataset_generation.generate import batch_edges, make_batch, make_sample  # noqa: E402
-from looped_lm.dataset_generation.storage import StoredSet, write_set  # noqa: E402
+from looped_lm.dataset_generation.storage import (HOP_NODE, HOP_TERMINAL_ABSORBED, HOP_TERMINAL_EXACT,  # noqa: E402
+                                                  StoredSet, hop_metadata, write_set)
 from looped_lm.dataset_generation.vocab import (ARROW, ASK, BACKTRACK, CLOSE, DEAD_END, EOS, OPEN, QUERY, SEP,  # noqa: E402
-                                                TARGET_END, TERM_VOCAB, VOCAB, Vocab)
+                                                STRIDE_TOKENS, STRIDE_VOCAB, TARGET_END, TERM_VOCAB, VOCAB, Vocab,
+                                                hops, stride_token)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_checker import N, seq  # noqa: E402
 
@@ -869,6 +871,187 @@ def test_terminal_edges_remainder_of_one():
         regular = {x for u, v in p.edges if VOCAB.is_node(v) for x in (u, v)}
         n_iso += sum(1 for u, v in p.edges if not VOCAB.is_node(v) and u not in regular)
     assert n_iso < 30, n_iso
+
+
+STRIDE_CFG = os.path.join(CONFIGS, "train_stride2_b1.json")
+STRIDE_SUITE = os.path.join(CONFIGS, "eval_suite_stride.json")
+
+
+def _sample_hash(cfg) -> str:
+    """Hash of 200 samples, computed with the code before the stride options and after (equal)."""
+    import hashlib
+    h = hashlib.sha256()
+    for i in range(200):
+        s = make_sample(cfg, 3, i, split="eval", stream=7)
+        for k in ("tokens", "loss_mask", "role", "pred_pos", "depth", "branching", "query_index"):
+            h.update(np.asarray(getattr(s, k)).astype(np.int64).tobytes())
+        h.update(json.dumps(s.queries).encode())
+    return h.hexdigest()[:16]
+
+
+def test_stride_vocabulary_config_and_defaults():
+    """STRIDE_VOCAB appends >1 ... >8 (2061 ... 2068) to TERM_VOCAB, whose tokens and fingerprint
+    (and VOCAB's) are unchanged; absorbing_terminals and stride_mix are off by default and then absent
+    from the saved config, and every sample of a config without them is what it was before (hashes
+    from the code before the stride options); invalid settings are refused."""
+    assert STRIDE_VOCAB.size == 2069 and STRIDE_VOCAB.tokens[:TERM_VOCAB.size] == TERM_VOCAB.tokens
+    assert TERM_VOCAB.fingerprint() == "31caaf701399cac5" and VOCAB.fingerprint() == "b3cf5d159aec9718"
+    assert STRIDE_TOKENS == tuple(range(2061, 2069)) and STRIDE_VOCAB.decode([stride_token(1), stride_token(8)]) == [">1", ">8"]
+    assert [hops(ARROW)] + [hops(stride_token(k)) for k in range(1, 9)] == [1] + list(range(1, 9))
+    assert not any(STRIDE_VOCAB.is_node(t) or STRIDE_VOCAB.is_terminal(t) for t in STRIDE_TOKENS)
+    assert STRIDE_VOCAB.is_stride(stride_token(2)) and not TERM_VOCAB.is_stride(stride_token(2))
+    with tempfile.TemporaryDirectory() as d:
+        STRIDE_VOCAB.save(os.path.join(d, "v.json"))
+        assert Vocab.load(os.path.join(d, "v.json")).tokens == STRIDE_VOCAB.tokens
+    cfg = TaskConfig(**FIXED, terminal_edges=True)
+    assert not cfg.absorbing_terminals and cfg.stride_mix is None and cfg.extra_edges == 0
+    assert "absorbing_terminals" not in cfg.to_dict() and "stride_mix" not in cfg.to_dict()
+    mix = {">": 0.25, ">1": 0.25, ">2": 0.5}
+    full = cfg.replace(absorbing_terminals=True, stride_mix=mix)
+    assert TaskConfig.from_dict(full.to_dict()).stride_mix == mix and full.extra_edges == 2
+    assert full.step_tokens() == ([ARROW, stride_token(1), stride_token(2)], [0.25, 0.25, 0.5])
+    assert full.max_required_edges() == cfg.max_required_edges() + 2
+    for bad in (dict(absorbing_terminals=True), dict(terminal_edges=True, stride_mix={">2": 1}),
+                dict(terminal_edges=True, absorbing_terminals=True, stride_mix={">9": 1}),
+                dict(terminal_edges=True, absorbing_terminals=True, stride_mix={">2": -1}),
+                dict(terminal_edges=True, absorbing_terminals=True, stride_mix={}),
+                dict(terminal_edges=True, absorbing_terminals="yes")):
+        try:
+            TaskConfig(**FIXED, **bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(bad)
+    golden = {"train.json": ("30b841848e8ac74a", {}), "train_term.json": ("50d0fbface726c31", {"answer_format": "dfs_term"})}
+    for name, (h, over) in golden.items():
+        assert _sample_hash(TaskConfig.load(os.path.join(CONFIGS, name)).replace(**over)) == h, name
+    mixed = TaskConfig(depth={"range": [1, 6]}, branching={"range": [1, 4]}, num_queries={"range": [1, 3]},
+                       num_distractors={"range": [1, 3]}, total_edges={"range": [8, 150]}, terminal_edges=True,
+                       answer_format="dfs_term")
+    assert _sample_hash(mixed) == "2cfe3b21b49340e6"
+
+
+def test_absorbing_edges_and_strides_generated():
+    """Every sample has exactly one "⊥ > ⊥" and one "★ > ★", in shuffled positions, within its edge
+    count (the batch's); its answers pass the checker with the config's steps (each ">k x" k hops
+    ahead, past the end only through an absorbing edge); the steps follow stride_mix; stride tokens
+    have the stride role and no loss; the final role is on the target or, when skipped, on ★. The
+    variants of stride_mix have the same graphs and queries, and pure ">" is plain dfs_term. In
+    every edge order and in per-component mode too."""
+    cfg = TaskConfig.load(STRIDE_CFG)
+    assert cfg.answer_format == "dfs_term" and cfg.branching.support == [1] and cfg.max_required_edges() == 110
+    counts, positions = {}, set()
+    for j in range(25):
+        for s in make_batch(cfg, 0, j, 8):
+            check_sample(s, "dfs_term", "random", num_edges=s.num_edges, num_targets=s.num_targets,
+                         terminal_edges=True, absorbing_terminals=True, steps=cfg.step_tokens()[0])
+            assert s.num_edges == batch_edges(cfg, 0, j)
+            p = parse(s.tokens)
+            absorbing = [k for k, (u, v) in enumerate(p.edges) if u in (DEAD_END, TARGET_END)]
+            assert sorted(p.edges[k] for k in absorbing) == [(DEAD_END, DEAD_END), (TARGET_END, TARGET_END)]
+            positions.add(tuple(absorbing))
+            for q in s.queries:
+                lo, hi = q["answer_start"], q["answer_end"]
+                ans = s.tokens[lo:hi]
+                for t in ans:
+                    if t == ARROW or t in STRIDE_TOKENS:
+                        counts[int(t)] = counts.get(int(t), 0) + 1
+                stride = np.isin(ans, STRIDE_TOKENS)
+                assert (s.role[lo:hi][stride] == formats.ROLE_STRIDE).all() and not s.loss_mask[lo:hi][stride].any()
+                final = lo + int(np.flatnonzero(s.role[lo:hi] == formats.ROLE_FINAL)[0])
+                assert s.tokens[final] == (q["target"] if q["target"] in ans else TARGET_END)
+                assert s.pred_pos[final] == final - 1
+    n = sum(counts.values())
+    assert n > 1000 and len(positions) > 50
+    for t, p in zip(*cfg.step_tokens()):
+        assert abs(counts[t] / n - p) < 0.04, (t, counts[t] / n, p)
+    variants = {name: cfg.replace(stride_mix=m) for name, m in
+                (("plain", {">": 1}), ("tok", {">1": 1}), ("two", {">2": 1}), ("mix", cfg.stride_mix))}
+    for i in range(30):
+        ss = {name: make_sample(c, 4, i, "eval", 9) for name, c in variants.items()}
+        prompt = {name: s.tokens[:s.queries[0]["prompt_pos"]].tolist() for name, s in ss.items()}
+        assert all(prompt[n] == prompt["plain"] for n in prompt)
+        keys = ("source", "target", "path", "depth", "branching", "branch_order")
+        assert all([{k: q[k] for k in keys} for q in s.queries] == [{k: q[k] for k in keys} for q in ss["plain"].queries]
+                   for s in ss.values())
+        for q in ss["plain"].queries:
+            ans = _answer(ss["plain"], q)
+            assert not set(ans) & set(STRIDE_TOKENS) and ans == formats.answer_tokens(
+                "dfs_term", [q["path"]], 0)[0]
+        for q in ss["tok"].queries:
+            assert _answer(ss["tok"], q) == [stride_token(1) if t == ARROW else t for t in
+                                             formats.answer_tokens("dfs_term", [q["path"]], 0)[0]]
+        for q in ss["two"].queries:  # c1 >2 h3 >2 h5 ... then ★: exactly at hop 2 for even d, past it for odd d
+            ans = _answer(ss["two"], q)
+            assert ans == [x for h in q["path"][::2] for x in (h, stride_token(2))] + [TARGET_END]
+    for base, order in itertools.product((FIXED, MIXED), EDGE_ORDERS):
+        c = TaskConfig(**base, edge_order=order, terminal_edges=True, absorbing_terminals=True,
+                       stride_mix={">": 0.3, ">2": 0.4, ">3": 0.3}, answer_format="dfs_term")
+        for i in range(30):
+            s = make_sample(c, 2, i)
+            check_sample(s, "dfs_term", order, num_edges=s.num_edges, terminal_edges=True, absorbing_terminals=True,
+                         steps=c.step_tokens()[0], num_targets=s.num_targets if c.fixed else None)
+
+
+def test_stride_sets_suite_and_hops():
+    """A strided set is written with STRIDE_VOCAB and reads back with the generator's metadata; the
+    suite's variants are named <variant>/d<d> and share a stream per depth (the same graphs), with
+    distinct streams across depths; hop_metadata matches an independent walk along each query's
+    path (b1): the hops, the kind of landing (a node, the terminal exactly, or past it), the 1-hop
+    successor, and the order of the first two hops' edges in the edge list."""
+    cfg = TaskConfig.load(STRIDE_CFG)
+    with tempfile.TemporaryDirectory() as d:
+        meta = write_set(os.path.join(d, "s"), cfg, 20, seed=1, stream=3, readable=2)
+        assert (meta["vocab_fingerprint"], meta["vocab_size"]) == (STRIDE_VOCAB.fingerprint(), 2069)
+        st = StoredSet(os.path.join(d, "s"))
+        assert st.vocab is STRIDE_VOCAB
+        for i in range(20):
+            rec = st.get(i)
+            assert same_sample(rec, make_sample(cfg, 1, i, "eval", 3))
+            check_sample(rec, "dfs_term", num_edges=rec["num_edges"], absorbing_terminals=True,
+                         steps=cfg.step_tokens()[0])
+    specs = suite.expand(suite.load(STRIDE_SUITE))
+    assert [s.name for s in specs] == [f"{v}/d{d}" for d in range(1, 9) for v in ("stride1", "stride1tok", "stride2")]
+    streams = {}
+    for s in specs:
+        streams.setdefault(s.name.split("/")[1], set()).add(s.stream)
+        assert s.config.depth.support == [int(s.name.split("/d")[1])] and s.config.absorbing_terminals
+    assert all(len(v) == 1 for v in streams.values()) and len({min(v) for v in streams.values()}) == 8
+    by = {s.name: s for s in specs}
+    for d in (3, 5):
+        a, b = (make_sample(by[f"{v}/d{d}"].config, 1, 0, "eval", by[f"{v}/d{d}"].stream) for v in ("stride1", "stride2"))
+        assert a.tokens[:a.queries[0]["prompt_pos"]].tolist() == b.tokens[:b.queries[0]["prompt_pos"]].tolist()
+    kinds = {}
+    for k_mix in ({">2": 1}, {">1": 1}, {">": 1}, cfg.stride_mix):
+        c = cfg.replace(stride_mix=k_mix)
+        for i in range(40):
+            s = make_sample(c, 5, i, "eval", 2)
+            hm = hop_metadata(s.tokens, s.queries)
+            p = parse(s.tokens)
+            epos = {e: k for k, e in enumerate(p.edges)}
+            seen = np.zeros(len(s.tokens), bool)
+            for q in s.queries:
+                chain = [q["source"]] + q["path"] + [TARGET_END]
+                level = 1  # of the last node written (chain index)
+                for t in range(q["answer_start"] + 1, q["answer_end"], 2):  # the step tokens
+                    k = hops(int(s.tokens[t]))
+                    x = t + 1
+                    seen[x] = True
+                    assert hm["hop_k"][x] == k and hm["hop_given"][x] == int(s.tokens[t] != ARROW)
+                    reach = level + k
+                    end = len(chain) - 1
+                    kind = HOP_NODE if reach < end else HOP_TERMINAL_EXACT if reach == end else HOP_TERMINAL_ABSORBED
+                    assert hm["hop_kind"][x] == kind and hm["hop1"][x] == chain[level + 1]
+                    kinds[kind] = kinds.get(kind, 0) + 1
+                    if k >= 2 and level + 1 < end:
+                        e1 = epos[(chain[level], chain[level + 1])]
+                        e2 = epos[(chain[level + 1], chain[level + 2])]
+                        assert hm["hop_order"][x] == int(e2 > e1)
+                    else:
+                        assert hm["hop_order"][x] == -1
+                    level = min(reach, end)
+            assert not hm["hop_k"][~seen].any() and (hm["hop1"][~seen] == -1).all()
+    assert all(kinds.get(k, 0) > 20 for k in (HOP_NODE, HOP_TERMINAL_EXACT, HOP_TERMINAL_ABSORBED)), kinds
 
 
 if __name__ == "__main__":

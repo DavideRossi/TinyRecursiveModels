@@ -56,7 +56,8 @@ def heuristic_guesses(tokens, depths: List[int], rng: np.random.Generator) -> Di
     """For each heuristic except elimination, its guess for every query of the sample (in query order).
     With terminal edges, the graph they walk leaves the terminal edges out (as the checker's), edge
     positions are those of the full edge list, and a target's terminal edge "t > ★" is a mention of
-    it (recent); without terminal edges all of this is as before."""
+    it (recent); without terminal edges all of this is as before. The absorbing edges ("⊥ > ⊥",
+    "★ > ★") end at a terminal too, so the graph leaves them out as well."""
     p = parse(tokens)
     g = Graph([(u, v) for u, v in p.edges if not _terminal(v)])
     pos = {e: k for k, e in enumerate(p.edges)}

@@ -10,16 +10,21 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .vocab import (ARROW, ASK, BACKTRACK, BOS, CLOSE, DEAD_END, EOS, OPEN, PAD, QUERY, SEP, TARGET_END, TARGETS,
-                    TERM_VOCAB, Vocab)
+from .vocab import (ARROW, ASK, BACKTRACK, BOS, CLOSE, DEAD_END, EOS, OPEN, PAD, QUERY, SEP, STRIDE_BASE,
+                    STRIDE_TOKENS, STRIDE_VOCAB, TARGET_END, TARGETS, Vocab)
 
 # Roles, redefined here on purpose (must agree with formats.ROLE_*; a test compares them)
-OTHER, FINAL, INTERMEDIATE, BRACKET, BACKTRACK_ROLE, END, TERMINAL = range(7)
+OTHER, FINAL, INTERMEDIATE, BRACKET, BACKTRACK_ROLE, END, TERMINAL, STRIDE = range(8)
 TERMINAL_TOKENS = (DEAD_END, TARGET_END)
 
 
 def _terminal(t: int) -> bool:
     return t in TERMINAL_TOKENS
+
+
+def _hops(step: int) -> int:
+    """Hops of a step token, computed here on purpose: 1 for ">", k for ">k"."""
+    return 1 if step == ARROW else step - STRIDE_BASE + 1
 
 
 class CheckError(Exception):
@@ -39,7 +44,7 @@ class Parsed:
         self.length = 0  # tokens up to EOS included (trailing PAD excluded)
 
 
-def parse(tokens: Sequence[int], vocab: Vocab = TERM_VOCAB) -> Parsed:
+def parse(tokens: Sequence[int], vocab: Vocab = STRIDE_VOCAB) -> Parsed:
     toks = [int(t) for t in tokens]
     p = Parsed()
     n = len(toks)
@@ -56,12 +61,13 @@ def parse(tokens: Sequence[int], vocab: Vocab = TERM_VOCAB) -> Parsed:
             while i < n and vocab.is_node(toks[i]) and not (i + 1 < n and toks[i + 1] == ARROW):
                 p.targets.append(toks[i])
                 i += 1
-        elif vocab.is_node(toks[i]):
+        elif vocab.is_node(toks[i]) or (_terminal(toks[i]) and i + 1 < n and toks[i + 1] == ARROW):
             if p.targets_position == "after":
                 raise CheckError(f"edge at position {i} after the target list")
             if i + 2 >= n:
                 raise CheckError(f"malformed edge at position {i}")
-            # the destination: a node, or a terminal token (terminal edges); a source is always a node
+            # the destination: a node, or a terminal token (terminal edges); a source is a node, or a
+            # terminal token in an absorbing edge (checked in analyze)
             if toks[i + 1] == ARROW and (vocab.is_node(toks[i + 2]) or _terminal(toks[i + 2])):
                 syntax, dest = "arrow", i + 2
             elif (vocab.is_node(toks[i + 1]) or _terminal(toks[i + 1])) and toks[i + 2] == SEP:
@@ -81,7 +87,7 @@ def parse(tokens: Sequence[int], vocab: Vocab = TERM_VOCAB) -> Parsed:
         raise CheckError("no target list")
     if not p.edges:
         raise CheckError("no edges")
-    answer_tokens = {OPEN, CLOSE, BACKTRACK, ARROW, DEAD_END, TARGET_END}
+    answer_tokens = {OPEN, CLOSE, BACKTRACK, ARROW, DEAD_END, TARGET_END, *STRIDE_TOKENS}
     while i < n:
         if toks[i] != QUERY:
             raise CheckError(f"expected Q: at position {i}")
@@ -186,9 +192,14 @@ class Graph:
         return out
 
 
-def expected_answer(fmt: str, branches: List[List[int]], target_branch: int,
-                    source: int = -1) -> Tuple[List[int], List[int]]:
-    """Answer tokens and roles, rebuilt independently of formats.py."""
+def expected_answer(fmt: str, branches: List[List[int]], target_branch: int, source: int = -1,
+                    given: Sequence[int] = (), steps: Sequence[int] = (ARROW,),
+                    absorbing: Sequence[int] = ()) -> Tuple[List[int], List[int]]:
+    """Answer tokens and roles, rebuilt independently of formats.py. dfs_term: the step tokens are
+    drawn at random, so they are read from the answer given (`given`), where a step is due; a token
+    there that is not in `steps` (the allowed step tokens) is replaced by ">", which then fails the
+    comparison. absorbing: the terminals with an absorbing edge, which a stride may walk past a
+    branch's end on."""
     path = branches[target_branch]
     t = path[-1]
     if fmt == "copy":
@@ -227,15 +238,34 @@ def expected_answer(fmt: str, branches: List[List[int]], target_branch: int,
             ids.append(BACKTRACK)
             roles.append(BACKTRACK_ROLE)
     if fmt == "dfs_term":  # every branch: its nodes joined by ">", then "> ⊥" (then <bt>) or "> ★"
+        # With strides, a step ">k" lands k hops ahead: on a node of the branch, or on its terminal
+        # (past it only through an absorbing edge). The final role: the target if written, else ★.
         ids, roles = [], []
         for k, br in enumerate(branches):
-            for i, node in enumerate(br):
-                ids += [ARROW, node] if i else [node]
-                roles += [BRACKET, INTERMEDIATE] if i else [INTERMEDIATE]
+            end = TARGET_END if k == target_branch else DEAD_END
+            walk = list(br) + [end]  # the branch's nodes at levels 1 ... d, then its terminal
+            ids.append(br[0])
+            roles.append(INTERMEDIATE)
+            level, last = 0, len(ids) - 1
+            while level < len(br):
+                s = given[len(ids)] if len(ids) < len(given) else ARROW
+                if s not in steps:
+                    s = ARROW
+                level += _hops(s)
+                if level > len(br) and end not in absorbing:
+                    raise CheckError(f"step past the end of a branch, without the absorbing edge of its terminal")
+                ids += [s, walk[min(level, len(br))]]
+                roles += [BRACKET if s == ARROW else STRIDE, INTERMEDIATE if level < len(br) else TERMINAL]
+                if level < len(br):
+                    last = len(ids) - 1
             if k == target_branch:
-                return ids + [ARROW, TARGET_END], roles[:-1] + [FINAL, BRACKET, TERMINAL]
-            ids += [ARROW, DEAD_END, BACKTRACK]
-            roles += [BRACKET, TERMINAL, BACKTRACK_ROLE]
+                if ids[last] == br[-1]:
+                    roles[last] = FINAL
+                else:
+                    roles[-1] = FINAL
+                return ids, roles
+            ids.append(BACKTRACK)
+            roles.append(BACKTRACK_ROLE)
     raise CheckError(f"unknown answer format {fmt!r}")
 
 
@@ -243,7 +273,7 @@ def check_terminals(p: Parsed, g: Graph, target_set: set, vocab: Vocab, required
     """Terminal edges, if any: exactly one per leaf (a node without a successor), "★" iff the leaf is
     a target, none from a node with a successor. required: True / False (whether the set must have
     them), None: either. Returns whether the sample has them."""
-    term = [(u, v) for u, v in p.edges if _terminal(v)]
+    term = [(u, v) for u, v in p.edges if _terminal(v) and not _terminal(u)]
     if required is not None and bool(term) != required:
         raise CheckError("no terminal edges, expected them" if required else "terminal edges in a set without them")
     if not term:
@@ -265,8 +295,28 @@ def check_terminals(p: Parsed, g: Graph, target_set: set, vocab: Vocab, required
     return True
 
 
-def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = TERM_VOCAB, num_targets: Optional[int] = None,
-            terminal_edges: Optional[bool] = None) -> dict:
+def check_absorbing(p: Parsed, required: Optional[bool]) -> set:
+    """Absorbing edges: a terminal token is the source of an edge only in "⊥ > ⊥" and "★ > ★", each
+    at most once; required True: both, False: none, None: both or none. Returns the terminals that
+    have one."""
+    absorbing = [(u, v) for u, v in p.edges if _terminal(u)]
+    have = set()
+    for u, v in absorbing:
+        if v != u:
+            raise CheckError(f"edge from a terminal token to another token: only '⊥ > ⊥' and '★ > ★' are allowed")
+        if u in have:
+            raise CheckError("an absorbing edge appears twice")
+        have.add(u)
+    if have and have != set(TERMINAL_TOKENS):
+        raise CheckError("only one of the two absorbing edges")
+    if required is not None and bool(have) != required:
+        raise CheckError("no absorbing edges, expected them" if required else "absorbing edges in a set without them")
+    return have
+
+
+def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_targets: Optional[int] = None,
+            terminal_edges: Optional[bool] = None, absorbing_terminals: Optional[bool] = None,
+            steps: Sequence[int] = (ARROW,)) -> dict:
     """Parse and check the graph and the answers. Returns what was derived; raises CheckError.
 
     Invariants: no self-loops, duplicate edges, merges or cycles; every component is a root whose
@@ -274,16 +324,22 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = TERM_VOCAB, num_targ
     per component, each target at the end of a branch; at least 2 targets (exactly num_targets if
     given). Components without a target are allowed. Terminal edges (check_terminals; required or
     forbidden by terminal_edges, if given) are not part of the graph; with them, a node whose only
-    edge is its terminal edge "x > ⊥" (the isolated filler) is allowed, and is not a source."""
+    edge is its terminal edge "x > ⊥" (the isolated filler) is allowed, and is not a source.
+    Absorbing edges (check_absorbing; required or forbidden by absorbing_terminals, if given) are
+    not part of the graph either. steps: the step tokens a dfs_term answer may use (">" and stride
+    tokens; expected_answer)."""
     p = parse(tokens, vocab)
-    regular = [(u, v) for u, v in p.edges if not _terminal(v)]
+    regular = [(u, v) for u, v in p.edges if not _terminal(u) and not _terminal(v)]
     in_regular = {x for e in regular for x in e}
-    isolated = [u for u, v in p.edges if _terminal(v) and u not in in_regular]
+    isolated = [u for u, v in p.edges if _terminal(v) and not _terminal(u) and u not in in_regular]
     g = Graph(regular, isolated)
     g.check_no_merges()
     g.check_acyclic()
     target_set = set(p.targets)
     has_terminals = check_terminals(p, g, target_set, vocab, terminal_edges)
+    absorbing = check_absorbing(p, absorbing_terminals)
+    if absorbing and not has_terminals:
+        raise CheckError("absorbing edges without terminal edges")
     if fmt == "dfs_term" and not has_terminals:
         raise CheckError("answer format dfs_term without terminal edges")
     if len(target_set) != len(p.targets):
@@ -339,7 +395,7 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = TERM_VOCAB, num_targ
         path = path[::-1]
         brs = sorted(components[s], key=lambda b: g.edge_index[(s, b[0])])
         tb = [b[-1] for b in brs].index(t)
-        ids, roles = expected_answer(fmt, brs, tb, s)
+        ids, roles = expected_answer(fmt, brs, tb, s, given=q["answer"], steps=steps, absorbing=absorbing)
         if q["answer"] != ids:
             raise CheckError(f"query {qi}: answer {vocab.decode(q['answer'])} != expected {vocab.decode(ids)} ({fmt})")
         queries.append({"source": s, "target": t, "path": path, "depth": len(path), "branching": len(brs),
@@ -356,13 +412,17 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = TERM_VOCAB, num_targ
 
 def check_edge_order(p: Parsed, g: Graph, edge_order: str) -> None:
     """reverse: every edge after the edges leaving its destination; forward: before them (a branch's
-    terminal edge included: it leaves the branch's end)."""
+    terminal edge included: it leaves the branch's end). The absorbing edges are placed like a branch
+    of their own, so they are left out."""
     if edge_order == "random":
         return
     leaving: Dict[int, List[int]] = {}
     for k, (u, v) in enumerate(p.edges):
-        leaving.setdefault(u, []).append(k)
+        if not _terminal(u):
+            leaving.setdefault(u, []).append(k)
     for k, (u, v) in enumerate(p.edges):
+        if _terminal(u):
+            continue
         for later in leaving.get(v, []):
             if edge_order == "reverse" and later > k:
                 raise CheckError(f"reverse order: edge {u}>{v} appears before its successor")
@@ -371,18 +431,21 @@ def check_edge_order(p: Parsed, g: Graph, edge_order: str) -> None:
 
 
 def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_position: Optional[str] = None,
-                 num_edges: Optional[int] = None, num_targets: Optional[int] = None, vocab: Vocab = TERM_VOCAB,
-                 syntax: Optional[str] = None, terminal_edges: Optional[bool] = None) -> dict:
+                 num_edges: Optional[int] = None, num_targets: Optional[int] = None, vocab: Vocab = STRIDE_VOCAB,
+                 syntax: Optional[str] = None, terminal_edges: Optional[bool] = None,
+                 absorbing_terminals: Optional[bool] = None, steps: Sequence[int] = (ARROW,)) -> dict:
     """Full check of a sample (generate.Sample, or a dict with the same fields as arrays).
 
     Checks the graph and the answers from the tokens, then the metadata against them. Raises
     CheckError with the first problem found; returns the analysis otherwise. num_targets: the
     exact number of targets required (fixed mode); syntax: the edge and prompt syntax required
-    (arrow | pair; the parser reads it from the edges); terminal_edges: whether the sample must
-    have terminal edges (None: either)."""
+    (arrow | pair; the parser reads it from the edges); terminal_edges, absorbing_terminals:
+    whether the sample must have terminal (absorbing) edges (None: either); steps: the step tokens
+    a dfs_term answer may use (">" alone by default; with strides, TaskConfig.step_tokens)."""
     get = (lambda k: sample[k]) if isinstance(sample, dict) else (lambda k: getattr(sample, k))
     tokens = np.asarray(get("tokens"))
-    a = analyze(tokens, fmt, vocab, num_targets=num_targets, terminal_edges=terminal_edges)
+    a = analyze(tokens, fmt, vocab, num_targets=num_targets, terminal_edges=terminal_edges,
+                absorbing_terminals=absorbing_terminals, steps=steps)
     p, g = a["parsed"], a["graph"]
     if edge_order is not None:
         check_edge_order(p, g, edge_order)
@@ -402,6 +465,7 @@ def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_pos
         exp["depth"][lo:hi] = q["depth"]
         exp["branching"][lo:hi] = q["branching"]
         exp["loss_mask"][q["answer_start"]:hi] = True
+        exp["loss_mask"][q["answer_start"]:q["answer_end"]][np.asarray(q["roles"]) == STRIDE] = False
         exp["role"][q["answer_start"]:q["answer_end"]] = q["roles"]
         exp["role"][q["answer_end"]] = END
         final = q["answer_start"] + q["roles"].index(FINAL)  # the last answer token, but in dfs_term the target

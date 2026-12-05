@@ -285,7 +285,9 @@ its root. The audit reports them and doesn't count them as shortcuts (§14).
 Vocabulary (`vocab.json`, the same for every set): 11 special tokens, then the node names
 `n0` … `n2047`, 2059 tokens in total. Sets with terminal edges (below) use the same vocabulary
 with two tokens appended, 2061 in all (`TERM_VOCAB`); every other id is unchanged, and sets
-without terminal edges keep the 2059-token vocabulary and its fingerprint.
+without terminal edges keep the 2059-token vocabulary and its fingerprint. Sets with absorbing
+terminal edges (below) append the stride tokens `>1` … `>8`, 2069 in all (`STRIDE_VOCAB`), and
+`TERM_VOCAB` keeps its fingerprint too.
 
 | id | token | use |
 |---:|---|---|
@@ -301,6 +303,7 @@ without terminal edges keep the 2059-token vocabulary and its fingerprint.
 | 10 | `;` | query separator: after every answer except the last; in pair syntax also ends each edge |
 | 11 … 2058 | `n0` … `n2047` | node names |
 | 2059, 2060 | `⊥`, `★` | terminal edges only: the successor of a dead end, of a target |
+| 2061 … 2068 | `>1` … `>8` | strided dfs_term answers only: the next node is k hops ahead (§7) |
 
 Layout with `targets_position="after"` (the default):
 
@@ -346,6 +349,14 @@ option: looped_lm/README.md §6, "Terminal edges").
   filler is an isolated node with its terminal edge, `x > ⊥` (not a source: never queried, no
   target). With padding avoiding it, this never happened in 2,000 samples of train_term.json.
 
+**Absorbing terminal edges** (`absorbing_terminals=true`, needs terminal edges; off by default
+and then absent from the saved config). Each sample gets exactly one `⊥ > ⊥` and one `★ > ★`,
+shuffled with the other edges (in forward and reverse order, placed like a branch of their own)
+and counted in the edge count: the components get the count minus 2, and the worst case
+(`max_required_edges`) adds 2. A walk along a branch past its end then stays on the branch's
+terminal, which is what a stride overshooting the end needs (§7). The sets use `STRIDE_VOCAB`.
+The rest of the graph is drawn as without them.
+
 ## 7. Answer formats
 
 Throughout, `b_1 … b_b` are the source's branches in canonical order, and `b_k[l]` is the node
@@ -377,6 +388,20 @@ edge, and the token after it is that edge's destination: the next node, `⊥` or
 lookup. `<bt>` follows `⊥` and the end token follows `★`, both fixed by the token copied before.
 `⊥` and `★` have role 6 (terminal); the final answer (role 1, its predicting position in
 `pred_pos`) is still the target t, three tokens before the end.
+
+**Strides** (`stride_mix`, dfs_term with absorbing terminal edges). After a branch's first node,
+each step is drawn from `stride_mix`, `{step: probability}` over `>` and `>1` … `>8`: `>k x`
+writes x, the node k hops ahead of the node written before, or the branch's terminal once the
+walk reaches it, exactly at hop k or earlier with the last hops on the absorbing edge. With d = 4
+and stride 2 the target branch is `c1 >2 h3 >2 ★`; with d = 3, `c1 >2 h3 >2 ★` as well, the second
+step through `★ > ★`. `>` keeps its role (3) and its loss; `>1` means one hop like `>` but is a
+token of its own (a control for the token at the lookup position). The stride tokens `>1` … `>8`
+are given, not predicted: role 7 (stride), no loss, not part of exact match. Branch starts,
+`<bt>` and the end token are unchanged. The final answer is t when it is written, and `★` when a
+stride skips it. The steps are drawn with a generator of their own (`generate.stride_rng`), so
+configs that differ only in `stride_mix` have the same graphs and queries sample for sample, and
+`{">": 1}` with absorbing edges gives the plain dfs_term answers. The length bound is dfs_term's
+(a strided step is two tokens, as a plain one).
 
 After every answer, the model must produce `;`, or `<eos>` after the last query. That token is
 in the loss, so the model learns to signal that an answer is complete (variable length in
@@ -432,6 +457,8 @@ compare the argmax at `pred_pos[t]` with `tokens[t]` wherever `role == 1`.
 | `syntax` | `"arrow"` | | `arrow` (`s > d`, `Q: x ?`) or `pair` (`s d ;`, `Q: x`; needs `targets_position="after"`) (§6) |
 | `pool_size` | 2048 | | names are drawn from `n0 … n{pool_size−1}` |
 | `terminal_edges` | `false` | | every branch end gets an edge to `⊥` (dead end) or `★` (target), counted in the edge count (§6); left out of the saved config when false |
+| `absorbing_terminals` | `false` | | needs `terminal_edges`: one `⊥ > ⊥` and one `★ > ★` per sample, counted in the edge count; the sets use `STRIDE_VOCAB` (§6); left out when false |
+| `stride_mix` | `null` | per step | needs `absorbing_terminals`; used by `dfs_term` (ignored by the other formats): `{step: probability}` over `">"`, `">1"` … `">8"` (§7); left out when null |
 
 **Distributions** (`Dist`), for every field marked "sampled":
 - `4`: always 4;
@@ -554,6 +581,15 @@ the base, and its `cfg/train`, `cfg/train_d1` … `_d8` sets drawn from `configs
 (no lookup sets). It writes to `looped_lm/data/eval_suite_term` (direct) and, with
 `--answer_format dfs_term`, `eval_suite_term_dfs_term`. Its sets record `TERM_VOCAB`.
 
+**`configs/eval_suite_stride.json`** (written without `--answer_format`, to
+`looped_lm/data/eval_suite_stride`) holds the stride families of `configs/train_stride2_b1.json`
+(train_term.json with branching 1 for queries and distractors, absorbing terminal edges, dfs_term,
+and `stride_mix` `{">": 0.25, ">1": 0.25, ">2": 0.5}`), 1,000 samples each, at depths 1 … 8:
+`stride1/dD` (`{">": 1}`), `stride1tok/dD` (`{">1": 1}`) and `stride2/dD` (`{">2": 1}`). It uses
+the suite section `variants` (below): the three families of a depth share their seed stream, so
+sample i has the same graph and queries in all three, and only the steps differ. Its sets record
+`STRIDE_VOCAB`.
+
 A suite JSON describes every fixed set, as in `configs/eval_suite.json`:
 
 ```json
@@ -647,6 +683,15 @@ samples of `train.json`, 1,085 tokens on average, 227–280 first queries per de
 `cfg/train_d1`, `_d2`, `_d3`, `_d4`, `_d6`, `_d8`: 1,000 samples each of `train.json` with
 the depth fixed (`overrides`), 1,064–1,085 tokens on average (the check sets of the depth
 curriculum, looped_lm/README.md §2).
+
+**Paired variants (`<variant>/d<d>`):** the section `variants` names a TaskConfig JSON
+(`config`), `depths`, `num_samples`, optional common `overrides`, and `variants`, a map
+`{name: overrides}`. Each (variant, depth) is a set: the config with the common overrides, then the
+variant's, at that depth. **The variants of a depth share one seed stream** (`variants/d<d>`), so
+when they differ only in what has a generator of its own (`stride_mix`), sample i is the same
+graph with the same queries in every variant: the comparison between variants is paired.
+`configs/eval_suite_stride.json` uses it (above); its sets have 1,129–1,158 tokens on average
+and at most 1,574–1,630 (216–512 edges, as train_term.json; b1 answers of at most 2d + 1 tokens).
 
 **Skipping sections:** `write`, `stats` and `audit` take `--skip companion/ diag/` (any name
 prefixes) to leave sets out; `--only` selects instead (`write --only cfg/` writes only the
@@ -756,9 +801,19 @@ never the generator or `formats.py`, so a generator bug can't hide itself. It:
    - a node whose only edge is `x > ⊥` (the isolated filler) is allowed and is not a source;
    - in forward and reverse order, a terminal edge counts as the successor of its branch's
      last edge; `dfs_term` answers need terminal edges.
+6. **Checks absorbing edges and strides.** A terminal token is the source of an edge only in
+   `⊥ > ⊥` and `★ > ★`, each at most once, both or neither (`absorbing_terminals=True` requires
+   them, `False` forbids them, and they need terminal edges); they are left out of the graph and
+   of the edge-order check. In a dfs_term answer the step tokens are read from the answer, since
+   they are drawn at random: each must be one of the allowed steps (`steps`, from the config's
+   `stride_mix`; `>` alone by default), and each `>k x` must land k hops ahead, on the branch's
+   node or its terminal, past the terminal only through its absorbing edge. The expected roles
+   (stride tokens 7, the final answer on t or on `★`) and the loss mask (none on stride tokens)
+   follow.
 
 `check_sample(sample, fmt, edge_order, targets_position, num_edges, num_targets, syntax,
-terminal_edges)` raises `CheckError` with the first problem found.
+terminal_edges, absorbing_terminals, steps)` raises `CheckError` with the first problem found.
+`check` and `write --check` pass the config's options.
 
 ### Audit (`audit.py`)
 
@@ -1108,3 +1163,29 @@ They run standalone (no pytest needed) and also under pytest. They cover:
     queried, terminal edges where they're forbidden or missing where required, dfs_term without
     them, dfs_term answers missing `> ⊥` or `> ★`, and a terminal edge before its branch in
     forward order.
+- **Absorbing edges and strides:**
+  - `STRIDE_VOCAB` = `TERM_VOCAB` + `>1` … `>8` (ids 2061 … 2068, neither nodes nor terminals);
+    the fingerprints of `VOCAB` and `TERM_VOCAB` unchanged; the file round-trips; both options off
+    by default and absent from the saved config; invalid settings refused (absorbing without
+    terminal edges, strides without absorbing edges, an unknown step, a negative or empty mix);
+    **configs without them generate exactly the samples of the code before them** (hashes of 200
+    samples of train.json, train_term.json in dfs_term and a per-component config);
+  - `train_stride2_b1.json` (b1, worst case 110 edges): 200 samples in batches pass the checker
+    with the config's steps, with the batch's edge count, exactly one `⊥ > ⊥` and one `★ > ★` in
+    varying positions; step frequencies within 0.04 of the mix; stride tokens with role 7 and no
+    loss; the final role on t when written, else on `★`; the four variants (`>`, `>1`, `>2`, the
+    mix) of a sample have the same prompt and queries, `>` gives the plain dfs_term answer, `>1`
+    the same with `>1` for `>`, `>2` the nodes at odd levels then `★`; strides up to `>3` in
+    fixed and per-component configs and every edge order pass the checker;
+  - a strided set records `STRIDE_VOCAB` and reads back as generated; the suite's variants are
+    `stride1/dD`, `stride1tok/dD`, `stride2/dD` for D = 1 … 8, one stream per depth (the same
+    prompts across variants), distinct across depths; `hop_metadata` agrees with a walk along each
+    query's path (hops, kind of landing, 1-hop successor, order of the two edges), with all three
+    kinds present;
+  - the checker (hand-written graph): absorbing edges accepted and left out of the forward-order
+    check; rejected: `⊥ > ★`, one absorbing edge only, one twice, missing where required,
+    present where forbidden, without terminal edges; strided answers (exactly at hop 2 with the
+    target skipped, past `★` through `★ > ★`, mixed with `>`) accepted with their roles, with
+    the metadata rebuilt by storage, and a loss on a stride token rejected; rejected: a step past
+    the end without the absorbing edge, a stride landing on the wrong token, strides not allowed,
+    `>3` outside the steps.
