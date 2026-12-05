@@ -736,6 +736,38 @@ def test_strided_hops_and_exact_match():
     assert {k.rsplit("_", 1)[0].split("_")[-1] for k in flat if k.endswith("_node")} == {"step", "stride1", "stride2"}
 
 
+def test_logit_lens():
+    """The logit lens (diagnostics/logit_lens.py): one reading after the embedding and after every
+    block applied (P + n_loops x C + K), labelled in order; the last reading is the model's own
+    top prediction; probe_set counts the >2 node positions of the first queries (n as in the hop
+    metrics), and at the last layer its share of 2-hop hits is the evaluation's 2-hop node
+    accuracy."""
+    from looped_lm.dataset_generation.storage import write_set
+    from looped_lm.diagnostics.logit_lens import layer_labels, lens_top, probe_set
+    from looped_lm.evaluation import load_set
+    task = TaskConfig(targets_mode="fixed", depth={"range": [3, 5]}, branching=1, num_queries=2, num_targets=4,
+                      total_edges=40, terminal_edges=True, absorbing_terminals=True, stride_mix={">2": 1},
+                      answer_format="dfs_term")
+    with tempfile.TemporaryDirectory() as d:
+        write_set(os.path.join(d, "s"), task, 12, seed=1, stream=2, readable=0)
+        data = load_set(os.path.join(d, "s"))
+    for kw in (dict(core_layers=2), dict(prelude_layers=1, core_layers=1, coda_layers=1, n_loops=3)):
+        model = tiny_model(vocab_size=STRIDE_VOCAB.size, **kw).eval()
+        c = model.config
+        labels = layer_labels(model)
+        assert len(labels) == 1 + c.effective_depth and labels[0] == "embed"
+        tok = data["batches"][0]["tokens"]
+        rows, pos = torch.tensor([0, 1, 2]), torch.tensor([20, 30, 40])
+        top = lens_top(model, tok, rows, pos)
+        with torch.no_grad():
+            assert torch.equal(top[-1], model.head(model(tok))[rows, pos].argmax(-1))
+        r = probe_set(model, data, 2, 1)
+        res = evaluate_set(model, data, "cpu")
+        node = [e["node"] for e in res["first_query_hops"][">2"].values()]
+        assert r["n"] == sum(x["n"] for x in node) > 0 and r["layers"] == labels
+        assert abs(r["top_is_hop2"][-1] - sum(x["n"] * x["accuracy"] for x in node) / r["n"]) < 1e-9
+
+
 def test_first_query_counts_by_depth_and_branching():
     """The objective's first-query counts by d and b: the first queries of each value, adding up to
     first_n / first_correct; bin 0 stays empty on the graph task."""

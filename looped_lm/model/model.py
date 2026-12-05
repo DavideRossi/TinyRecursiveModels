@@ -58,7 +58,7 @@ class LoopedLM(nn.Module):
             e = block(e, cos, sin)
         x = e  # iteration 1: s_0 + e = e
         for i in range(self.config.n_loops):
-            if i:
+            if i and self.config.input_injection:
                 x = x + e  # input injection
             for block in self.core:
                 x = block(x, cos, sin)

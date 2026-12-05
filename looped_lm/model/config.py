@@ -16,7 +16,10 @@ class ModelConfig:
     mlp_hidden: SwiGLU hidden size m; init_std: std of every weight at initialization except the
     embedding (the output projections of attention and MLP get init_std / sqrt(2 * effective_depth));
     embed_init_std: std of the (tied) embedding, 0 for 1 / sqrt(width), resolved at construction
-    so that the saved config holds the value used."""
+    so that the saved config holds the value used.
+    input_injection: add e before every core iteration after the first (the default); false: plain
+    repetition, s_{i+1} = core(s_i) with s_1 = core(e) (the (k x L) looping of Saunshi et al. 2025).
+    Left out of the saved config at its default, so existing configs are unchanged."""
     vocab_size: int = VOCAB.size
     width: int = 256
     num_heads: int = 4
@@ -31,6 +34,7 @@ class ModelConfig:
     norm_eps: float = 1e-5
     init_std: float = 0.02
     embed_init_std: float = 0.0
+    input_injection: bool = True
 
     def __post_init__(self):
         if self.head_dim % 2:
@@ -67,7 +71,10 @@ class ModelConfig:
         return self.vocab_size * d + d + self.num_layers * per_layer
 
     def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
+        out = dataclasses.asdict(self)
+        if self.input_injection:
+            del out["input_injection"]  # the configs of existing checkpoints are unchanged
+        return out
 
     @classmethod
     def from_dict(cls, d: dict) -> "ModelConfig":

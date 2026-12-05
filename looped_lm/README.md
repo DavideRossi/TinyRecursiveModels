@@ -17,10 +17,12 @@ looped_lm/
   configs/              curriculum files (curriculum_depth.json)
   pipeline.py           the full recipe as a chain of runs: python -m looped_lm.pipeline (§6)
   evaluate.py           evaluation of a checkpoint: python -m looped_lm.evaluate
-  diagnostics/          MQAR and induction pretraining, checks of the training stack (§6)
+  diagnostics/          MQAR and induction pretraining, checks of the training stack, logit lens (§6)
+  phop/                 p-hop induction, separate from the graph task (phop/README.md)
   data/                 written evaluation suites (ignored by git)
-slurm/train_looped_lm.sbatch, slurm/bench_looped_lm.sbatch, slurm/pipeline_looped_lm.sh, slurm/eval_looped_lm.sbatch
-tests/looped_lm/: test_model.py, test_curriculum.py, test_mqar.py, test_induction.py, test_pipeline.py
+slurm/train_looped_lm.sbatch, slurm/bench_looped_lm.sbatch, slurm/pipeline_looped_lm.sh, slurm/eval_looped_lm.sbatch,
+slurm/phop.sbatch, slurm/phop_grid.sh
+tests/looped_lm/: test_model.py, test_curriculum.py, test_mqar.py, test_induction.py, test_pipeline.py, test_phop.py
 ```
 
 ## 1. Model (`model/`)
@@ -40,7 +42,9 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
 - **Loops:** the core is one `ModuleList` applied `n_loops` times (shared weights), with input
   injection. With e the prelude's output, s₀ = 0 and sᵢ₊₁ = core(sᵢ + e); the coda reads s_n.
   The first iteration sees exactly e, so `n_loops = 1` is the plain stack of P + C + K layers,
-  bit for bit. No step embedding. Every iteration runs over the whole sequence with causal
+  bit for bit. No step embedding. `input_injection false` drops the injection (plain repetition,
+  sᵢ₊₁ = core(sᵢ)), as in Saunshi et al.'s (k⊗L) models (phop/README.md); on by default, and then
+  absent from the saved config. Every iteration runs over the whole sequence with causal
   attention, the number of iterations is fixed (no halting), and gradients flow through all of
   them.
 - **Head:** tied to the input embedding (`logits = h @ E^T`). Training applies it only at the
@@ -1025,14 +1029,26 @@ settled into instead of learning the composition. The question this round was me
 (can the models compose, and do looped and fixed differ) is therefore open: one fixed-depth run
 shows that composition can be learned within 1,000 steps; the others never left the default.
 
+**Logit lens** (`diagnostics/logit_lens.py`, CPU, no training): at the positions that predict a
+node after `>2` (and, for comparison, after `>` where the answer's successor is a node), the
+residual after the embedding and after every block applied goes through the final norm and the
+head; per layer, the share of positions whose top prediction is the 1-hop node and the 2-hop
+node. On L12 s1's final checkpoint it shows where the intermediate node appears and where the
+answer replaces it. Output: `<run>/eval/lens/<checkpoint>.json`.
+
+```bash
+python -m looped_lm.diagnostics.logit_lens checkpoints/looped_lm/fixed_L12_stride2_s1/model_step_10000.pt
+```
+
 ## 7. Tests
 
 ```bash
-python tests/looped_lm/test_model.py       # 17 tests, CPU, under a minute
+python tests/looped_lm/test_model.py       # 18 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 9 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 11 tests
 python tests/looped_lm/test_pipeline.py    # 7 tests
+python tests/looped_lm/test_phop.py        # 7 tests (p-hop induction, phop/README.md)
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
@@ -1151,6 +1167,10 @@ python tests/looped_lm/test_pipeline.py    # 7 tests
   `<eos>` and the reverse); separators by position run to d; successors by position match their
   levels (2 … d) and terminals sit at level d, each error counted at its own level. Exact match by branching on a set
   mixing b = 1, 2 counts each value's first queries, with the wrong rows where they are.
+- **Logit lens:** one reading after the embedding and after every block applied (P + n_loops × C
+  + K, labelled in order), for a plain and a looped model; the last reading is the model's own top
+  prediction; the positions probed after `>2` are those of the hop metrics, and the last layer's
+  2-hop share is the evaluation's 2-hop node accuracy.
 - **Hops (strided dfs_term, a set written and read with `load_set`):** stride tokens have role 7
   and no loss; branch starts are only the answers' first tokens and the tokens after `<bt>`, never
   a token after a stride token; per step token and depth, the counts of each kind of landing
