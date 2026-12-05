@@ -27,7 +27,7 @@ import os
 import torch
 from torch import nn
 
-from ..dataset_generation.vocab import QUERY, TARGETS
+from ..dataset_generation.vocab import ARROW, QUERY, TARGETS, VOCAB
 from ..evaluate import load_checkpoint
 from ..evaluation import evaluate_set, load_set
 from ..objective import to_device
@@ -94,9 +94,11 @@ def node_accuracy(r: dict, step: str) -> dict:
 @torch.no_grad()
 def two_hop_by_target(wrapped, data: dict) -> dict:
     """Node accuracy after ">2" (first queries), split by whether the 2-hop node is in the sample's
-    target list: {"target": {n, accuracy}, "not_target": {n, accuracy}}."""
+    target list ("target" / "not_target"), and by whether it is inside its branch, i.e. its
+    successor is a node, not ⊥ or ★ ("inside_branch" / "branch_end"); each {n, accuracy}. A node
+    inside the branch is never a target, so nothing in the target list can help predict it."""
     wrapped.eval()
-    cnt = {"target": [0, 0], "not_target": [0, 0]}
+    cnt = {"target": [0, 0], "not_target": [0, 0], "inside_branch": [0, 0], "branch_end": [0, 0]}
     for batch in data["batches"]:
         b = to_device(batch, "cpu")
         tok = b["tokens"]
@@ -107,11 +109,17 @@ def two_hop_by_target(wrapped, data: dict) -> dict:
         pred = wrapped.head(wrapped(tok)[rows, pos - 1]).argmax(-1)
         ok = (pred == tok[rows, pos]).tolist()
         t0, q0 = _first(tok, TARGETS), _first(tok, QUERY)
+        succ = {}
         for r, t, good in zip(rows.tolist(), pos.tolist(), ok):
-            listed = int(tok[r, t]) in set(tok[r, int(t0[r]) + 1:int(q0[r])].tolist())
-            c = cnt["target" if listed else "not_target"]
-            c[0] += 1
-            c[1] += int(good)
+            if r not in succ:  # the successor of every edge source, from the edge list
+                row = tok[r, :int(t0[r])].tolist()
+                succ[r] = {row[i - 1]: row[i + 1] for i in range(1, len(row) - 1) if row[i] == ARROW}
+            node = int(tok[r, t])
+            listed = node in set(tok[r, int(t0[r]) + 1:int(q0[r])].tolist())
+            inside = VOCAB.is_node(succ[r].get(node, -1))
+            for key in ("target" if listed else "not_target", "inside_branch" if inside else "branch_end"):
+                cnt[key][0] += 1
+                cnt[key][1] += int(good)
     return {k: {"n": n, "accuracy": c / n if n else float("nan")} for k, (n, c) in cnt.items()}
 
 
@@ -152,10 +160,24 @@ def main(argv=None):
                 e["two_hop_by_target"] = two_hop_by_target(w, data)
                 tt = e["two_hop_by_target"]
                 line += (f" [target {tt['target']['accuracy']:.3f} n {tt['target']['n']}, "
-                         f"other {tt['not_target']['accuracy']:.3f} n {tt['not_target']['n']}]")
+                         f"other {tt['not_target']['accuracy']:.3f} n {tt['not_target']['n']}; "
+                         f"inside {tt['inside_branch']['accuracy']:.3f} n {tt['inside_branch']['n']}]")
             entry[mode] = e
         out["sets"][name] = entry
         print(line, flush=True)
+    # The cleanest test: 2-hop nodes inside the branch (never targets) at d >= 5, pooled
+    pooled = {}
+    for mode in a.modes:
+        n = c = 0
+        for name, entry in out["sets"].items():
+            if name.startswith("stride2/d") and int(name.split("/d")[1]) >= 5:
+                x = entry[mode]["two_hop_by_target"]["inside_branch"]
+                n, c = n + x["n"], c + x["n"] * (x["accuracy"] if x["n"] else 0)
+        pooled[mode] = {"n": n, "accuracy": c / n if n else float("nan")}
+    if not a.no_stride:
+        out["two_hop_inside_branch_d5plus"] = pooled
+        print("2-hop nodes inside the branch, d >= 5: " +
+              ", ".join(f"{m} {v['accuracy']:.3f} (n {v['n']})" for m, v in pooled.items()), flush=True)
     dest = a.out or os.path.join(os.path.dirname(path), "eval", "edge_isolation",
                                  os.path.splitext(os.path.basename(path))[0] + ".json")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
