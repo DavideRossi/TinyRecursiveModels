@@ -986,6 +986,45 @@ the share of wrong 2-hop nodes equal to the 1-hop successor, 2-hop nodes by edge
 exact match at the end, and exact match on the dfs_term `cfg/train_d1` … `_d8` (b1–b4) to check
 what training on b1 cost.
 
+**Result: 1 of 15 runs learned the 2-hop step.** All 15 runs completed (28–53 minutes each).
+
+| type | `>2` learned (2-hop node accuracy ≥ 0.9, d3–d8) | steps to 0.5 / 0.9 | `>1` learned (node accuracy ≥ 0.9) |
+|---|---|---|---|
+| L8 | 0/3 | — | 3/3 (by step 500–1,500) |
+| P2C4K2 ×2 | 0/3 | — | 0/3 |
+| L12 | 1/3 (s1) | 1,000 / 1,000 | 2/3 |
+| P2C4K2 ×4 | 0/3 | — | 2/3 |
+| L20 | 0/3 | — | 1/3 (s2, at step 2,500) |
+
+- **L12 s1 composes two lookups in one pass.** It was at 0.00 at step 500 and 0.92–0.93 at
+  step 1,000 (a sudden transition, as in the lookup plateaus of this section), 0.99 at every
+  depth d3–d8 at the end (stride-2 exact match 0.97–0.99), with no dependence on the edge order
+  (0.993 when the second hop's edge comes after the first in the edge list, 0.990 before).
+- **The other 14 stayed at 0.00 for all 10,000 steps.** Their terminals after `>2` are at
+  0.99–1.00 (exactly at hop 2 and through the absorbing edge), none of their wrong nodes is the
+  1-hop successor, and their training loss is flat at about 1.35–1.40 from step 1,000 on (L12 s1:
+  0.11). Everything fits **★ as a default answer after `>2`**: at b1 every branch ends in ★, which
+  is the token after `>2` in 41% of training steps, the most likely single token. (Inferred: the
+  evaluation did not store the predicted tokens.)
+- **The `>1` control failed in 7 of 15 runs** (node accuracy 0.01–0.13 after `>1`, against
+  0.98–1.00 after `>` in every run). Only the token changed: in those runs the lookup works after
+  `>` itself and not after a new token at the same place, as the special-swap probe suggested.
+  For them, the `>2` failure says nothing about composition; of the 8 runs that handle `>1`, only
+  L12 s1 learned `>2`.
+- **Training on b1 destroyed dfs_term at b ≥ 2.** On `cfg/train_d1` … `_d8` (0.99–1.00 before),
+  first-query exact match by branching: b1 0.95–1.00, b2 0.13–0.26, b3 0.04–0.12, b4 0.02–0.06.
+  Backtracks fell to 0.00 in 13 runs (`<bt>` never occurs in b1 answers), and terminals to
+  0.58–0.59, the share of ★ among these sets' terminals (1/1.75): every terminal is now written
+  as ★. At b1, "every branch ends in ★" is always true, and that rule replaced the terminal-edge
+  lookup.
+
+**Lesson: never train on a distribution where a lookup's answer is predictable without the
+lookup.** At b1 the terminal is always ★, so the terminal-edge lookup was dropped (and with it
+every b ≥ 2 answer), and ★ became the cheapest answer after `>2`, a default that 14 of 15 runs
+settled into instead of learning the composition. The question this round was meant to answer
+(can the models compose, and do looped and fixed differ) is therefore open: one fixed-depth run
+shows that composition can be learned within 1,000 steps; the others never left the default.
+
 ## 7. Tests
 
 ```bash
