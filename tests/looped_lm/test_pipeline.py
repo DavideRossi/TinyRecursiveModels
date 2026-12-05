@@ -267,6 +267,39 @@ def test_fullterm_recipe():
         assert os.path.exists(os.path.join(out, "x_s3_fullterm_pipeline.json"))
 
 
+def test_stride_recipe():
+    """stride: one run from the given checkpoint (required), train_stride2_b1.json in dfs_term with
+    the 2069-token vocabulary, a fixed 10,000 steps at a constant lr after the warm-up, evaluated
+    every 500 steps on stride2 d2, d3, d4, d8, stride1tok d4 and stride1 d4 of eval_suite_stride;
+    done at model_step_10000.pt; its own record file."""
+    ck = "checkpoints/looped_lm/x_termconsol_s0/model_step_10000.pt"
+    with tempfile.TemporaryDirectory() as out:
+        try:
+            pipeline.plan("x", 0, out, recipe="stride")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("the stride recipe needs init_from")
+        failed, todo = pipeline.plan("x", 0, out, recipe="stride", init_from=ck)
+        assert failed is None and [t[:2] for t in todo] == [("stride2", "x_stride2_s0")]
+        cfg, model_cfg = parse_args(todo[0][2] + MODEL)
+        assert model_cfg.vocab_size == 2069 and cfg.init_from == ck and cfg.curriculum == ""
+        assert cfg.data_config.endswith("train_stride2_b1.json") and os.path.exists(cfg.data_config)
+        assert cfg.answer_format == "dfs_term" and cfg.eval_suite == "looped_lm/data/eval_suite_stride"
+        assert cfg.steps == 10000 and cfg.lr == 3e-4 and cfg.min_lr_ratio == 1.0 and cfg.warmup_steps > 0
+        assert cfg.eval_interval == 500 and cfg.eval_samples == 1000 and cfg.gate_step == 0 and cfg.end_logs == 0
+        assert cfg.eval_sets.split(",") == ["stride2/d2", "stride2/d3", "stride2/d4", "stride2/d8", "stride1tok/d4",
+                                            "stride1/d4"]
+        d = _start(out, "stride2")
+        _write(os.path.join(d, "ckpt_latest.pt"))
+        assert pipeline.plan("x", 0, out, recipe="stride", init_from=ck)[1][0][0] == "stride2"  # interrupted
+        _write(os.path.join(d, "model_step_10000.pt"))
+        assert pipeline.plan("x", 0, out, recipe="stride", init_from=ck) == (None, [])
+        assert pipeline.main(["status", "x", "0", "--out_dir", out, "--recipe", "stride"]) == 0
+        rec = json.load(open(os.path.join(out, "x_s0_stride_pipeline.json")))
+        assert rec["recipe"] == "stride" and rec["status"] == "completed"
+
+
 def test_interrupted_run_exit_status():
     """A run stopped by SIGUSR1 before its end saves a checkpoint and exits with status 5 (so a
     Slurm job chained with afterok doesn't start); started again, it resumes and ends with 0."""

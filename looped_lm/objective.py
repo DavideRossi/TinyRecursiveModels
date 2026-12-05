@@ -12,8 +12,10 @@ from .dataset_generation.vocab import PAD
 
 ROLE_FINAL, ROLE_END = 1, 5
 ANSWER_ROLES = (1, 2, 3, 4, 6)  # final, intermediate, bracket, backtrack, terminal (⊥ ★): the answer, without its end token
+# (and without the stride tokens >k, role 7: given, not predicted)
 MAX_DEPTH, MAX_BRANCHING = 32, 8  # bins of the first-query counts by d and b (larger values go in the last)
-DEVICE_KEYS = ("tokens", "loss_mask", "role", "pred_pos", "depth", "branching", "query_index", "after_special")
+DEVICE_KEYS = ("tokens", "loss_mask", "role", "pred_pos", "depth", "branching", "query_index", "after_special",
+               "hop_k", "hop_given", "hop_kind", "hop1", "hop_order")  # hop_*: strided evaluation sets
 
 
 def to_device(batch: dict, device) -> dict:

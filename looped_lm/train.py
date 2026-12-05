@@ -38,7 +38,7 @@ from torch.utils.data import DataLoader
 from .curriculum import Curriculum, after_check, initial_state, stream_of, write_log
 from .dataset_generation.config import TaskConfig
 from .dataset_generation.dataset import TrainStream
-from .dataset_generation.vocab import TERM_VOCAB
+from .dataset_generation.vocab import vocab_for
 from .diagnostics.induction import InductionConfig, InductionStream, is_induction
 from .diagnostics.mqar import MqarConfig, MqarStream, is_mqar
 from .evaluation import evaluate_set, load_set
@@ -228,12 +228,16 @@ def init_weights(model: LoopedLM, path: str, model_cfg: ModelConfig, device, see
     model.load_state_dict(state)
 
 
-def _check_vocab(model_cfg: ModelConfig, terminal_edges: bool, what: str) -> None:
-    """Data with terminal edges has the tokens ⊥ and ★ (ids 2059, 2060): the model needs
-    --vocab_size 2061 (TERM_VOCAB)."""
-    if terminal_edges and model_cfg.vocab_size < TERM_VOCAB.size:
-        raise ValueError(f"{what} has terminal edges (tokens up to {TERM_VOCAB.size - 1}), but the model's "
-                         f"vocab_size is {model_cfg.vocab_size}: pass --vocab_size {TERM_VOCAB.size}")
+def _check_vocab(model_cfg: ModelConfig, task, what: str) -> None:
+    """The model's vocabulary must hold the data's: with terminal edges the tokens ⊥ and ★ (ids
+    2059, 2060; --vocab_size 2061, TERM_VOCAB), with absorbing terminal edges also the stride
+    tokens >1 ... >8 (ids 2061 ... 2068; --vocab_size 2069, STRIDE_VOCAB). task: the data's
+    TaskConfig (another task, e.g. induction, uses VOCAB)."""
+    need = vocab_for(getattr(task, "terminal_edges", False), getattr(task, "absorbing_terminals", False))
+    if model_cfg.vocab_size < need.size:
+        what_tokens = "absorbing terminal edges and strides" if need.strides else "terminal edges"
+        raise ValueError(f"{what} has {what_tokens} (tokens up to {need.size - 1}), but the model's "
+                         f"vocab_size is {model_cfg.vocab_size}: pass --vocab_size {need.size}")
 
 
 def gate_metric(task) -> str:
@@ -288,6 +292,24 @@ def level_metrics(r: dict, prefix: str) -> dict:
     return out
 
 
+def hop_metrics(r: dict, prefix: str) -> dict:
+    """Hop results of evaluate_set (strided dfs_term sets), as flat metrics: prefix + <step>_<kind>
+    (accuracy after the step token by the kind of landing: node, terminal_exact, terminal_absorbed),
+    <step>_node_wrong_is_hop1, <step>_node_edge_after and _before, where <step> is "step" for ">"
+    and "stride<k>" for ">k"; with several depths, prefix + d<d>_<step>_...."""
+    out = {}
+    for step, by_depth in r.get("first_query_hops", {}).items():
+        label = "step" if step == ">" else f"stride{step[1:]}"
+        for dk, e in by_depth.items():
+            pre = f"{prefix}{label}_" if len(by_depth) == 1 else f"{prefix}{dk}_{label}_"
+            for kind in ("node", "terminal_exact", "terminal_absorbed", "node_edge_after", "node_edge_before"):
+                if kind in e:
+                    out[f"{pre}{kind}"] = e[kind]["accuracy"]
+            if "node_wrong_is_hop1" in e:
+                out[f"{pre}node_wrong_is_hop1"] = e["node_wrong_is_hop1"]
+    return out
+
+
 def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] = None,
           stop_after: Optional[int] = None, record_losses: bool = False) -> dict:
     """Train (or resume) a run. stop_after: stop with a checkpoint once this step is reached, as if
@@ -333,7 +355,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             print(f"{cfg.run_dir}: failed its gate at step {gate['step']} ({metric} "
                   f"{gate[metric]:.3f}); not restarting it", flush=True)
             return {"step": gate["step"], "losses": [], "gate_failed": True}
-    _check_vocab(model_cfg, getattr(task, "terminal_edges", False), "the training data")
+    _check_vocab(model_cfg, task, "the training data")
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device)
     amp = device.type == "cuda"
     bench = cfg.benchmark
@@ -419,7 +441,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
                 raise FileNotFoundError(f"evaluation set {path} not found: write the suite first "
                                         f"(python -m looped_lm.dataset_generation.cli write --suite ...)")
             eval_data[name] = load_set(path, cfg.eval_samples, cfg.eval_max_tokens)
-            _check_vocab(model_cfg, eval_data[name]["config"].terminal_edges, f"evaluation set {path}")
+            _check_vocab(model_cfg, eval_data[name]["config"], f"evaluation set {path}")
     check_data = {}
     if cur is not None and not bench:  # every stage's check sets, so a missing one fails at the start
         for name in dict.fromkeys(s for st in cur.stages for s in st.check_sets):
@@ -427,7 +449,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             if not os.path.exists(os.path.join(path, "meta.json")):
                 raise FileNotFoundError(f"curriculum check set {path} not found: write the suite first")
             check_data[name] = load_set(path, cur.check_samples, cfg.eval_max_tokens)
-            _check_vocab(model_cfg, check_data[name]["config"].terminal_edges, f"curriculum check set {path}")
+            _check_vocab(model_cfg, check_data[name]["config"], f"curriculum check set {path}")
 
     stop = _Stop()
     old_handlers = {s: signal.signal(s, stop) for s in (signal.SIGUSR1, signal.SIGTERM)}
@@ -457,6 +479,7 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             for dk, v in kinds.items():
                 pre = f"eval/{name}/first_query_" + ("" if len(kinds) == 1 else f"{dk}_")
                 out.update({f"{pre}{kind}": x["accuracy"] for kind, x in v.items()})
+            out.update(hop_metrics(r, f"eval/{name}/first_query_"))  # strided dfs_term sets only
         out.update({f"model/{k}": v for k, v in model.embed_norms().items()})
         return out
 

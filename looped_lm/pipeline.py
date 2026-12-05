@@ -32,6 +32,13 @@ Recipe "term" (README section 6, "Terminal edges"): three runs from a given phas
 Recipe "fullterm": phases 1 and 2 of the main recipe, then the term stages (st1term from phase
 2's model_step_10000.pt), for a new seed. Records: NAME_s<SEED>_<recipe>_pipeline.json.
 
+Recipe "stride" (README section 6, "Strides"): one run from a given checkpoint (--init_from, a
+termconsol model_step_10000.pt), with absorbing terminal edges and the 2069-token vocabulary:
+
+    stride2     train_stride2_b1.json (b1, steps ">" 0.25, ">1" 0.25, ">2" 0.5), dfs_term, a fixed
+                10,000 steps, lr 3e-4 constant after the warm-up, evaluated every 500 steps on
+                stride2/d2, d3, d4, d8, stride1tok/d4 and stride1/d4 of eval_suite_stride
+
 The settings are those of the L8 baseline runs; phase 2 evaluates every 500 steps. Run names are
 NAME_<stage>_s<SEED> in out_dir. The model options are not part of the pipeline: the caller
 passes the same ones to every stage (slurm/pipeline_looped_lm.sh), and train.py refuses to
@@ -101,9 +108,19 @@ TERM_STAGES = [
                     "--eval_samples", "1000", "--eval_sets", TERM_EVAL_SETS],
      10000, False, "model_step_10000.pt"),
 ]
+STRIDE_DATA = "looped_lm/dataset_generation/configs/train_stride2_b1.json"
+STRIDE_EVAL_SETS = "stride2/d2,stride2/d3,stride2/d4,stride2/d8,stride1tok/d4,stride1/d4"
+STRIDE_STAGES = [
+    ("stride2", ["--data_config", STRIDE_DATA, "--answer_format", "dfs_term",
+                 "--eval_suite", "looped_lm/data/eval_suite_stride", "--vocab_size", "2069",
+                 "--steps", "10000", "--lr", "3e-4", "--min_lr_ratio", "1.0", "--compile", "true",
+                 "--eval_interval", "500", "--eval_samples", "1000", "--eval_sets", STRIDE_EVAL_SETS],
+     10000, False, "model_step_10000.pt"),
+]
 RECIPES = {"main": STAGES, "term": TERM_STAGES,
-           "fullterm": STAGES[:2] + TERM_STAGES}  # phases 1 and 2, then the term stages from phase 2
-NEEDS_INIT_FROM = {"term"}  # recipes whose first stage starts from a given checkpoint
+           "fullterm": STAGES[:2] + TERM_STAGES,  # phases 1 and 2, then the term stages from phase 2
+           "stride": STRIDE_STAGES}
+NEEDS_INIT_FROM = {"term", "stride"}  # recipes whose first stage starts from a given checkpoint
 
 
 def run_name(name, stage, seed):
@@ -244,7 +261,8 @@ def main(argv=None):
     p.add_argument("seed", type=int)
     p.add_argument("--out_dir", default="checkpoints/looped_lm")
     p.add_argument("--recipe", choices=sorted(RECIPES), default="main")
-    p.add_argument("--init_from", default=None, help="term recipe: the phase 2 checkpoint to start from")
+    p.add_argument("--init_from", default=None,
+                   help="term recipe: the phase 2 checkpoint to start from; stride: the termconsol checkpoint")
     a = p.parse_args(argv)
     if a.command == "plan":
         if a.recipe in NEEDS_INIT_FROM and not a.init_from:

@@ -16,12 +16,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from looped_lm.dataset_generation.config import TaskConfig  # noqa: E402
 from looped_lm.dataset_generation.dataset import collate, to_item  # noqa: E402
 from looped_lm.dataset_generation.generate import make_sample  # noqa: E402
-from looped_lm.dataset_generation.vocab import (ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, PAD, TARGET_END,  # noqa: E402
-                                                TERM_VOCAB, VOCAB)
+from looped_lm.dataset_generation.vocab import (ARROW, BACKTRACK, CLOSE, DEAD_END, OPEN, PAD,  # noqa: E402
+                                                STRIDE_TOKENS, STRIDE_VOCAB, TARGET_END, TERM_VOCAB, VOCAB)
 from looped_lm.evaluation import evaluate_set, wilson  # noqa: E402
 from looped_lm.model import LoopedLM, ModelConfig  # noqa: E402
 from looped_lm.objective import loss_and_stats  # noqa: E402
-from looped_lm.train import TrainConfig, lr_at, train  # noqa: E402
+from looped_lm.train import TrainConfig, hop_metrics, lr_at, train  # noqa: E402
 
 TINY = dict(width=32, num_heads=2, head_dim=16, mlp_hidden=64, core_layers=2, max_positions=512)
 # A small task: one query, 2-3 targets, short chains; worst case 1 x 4 + 2 chains x 2 = 8 edges
@@ -658,6 +658,82 @@ def test_dfs_term_token_kinds_and_exact_match_by_branching():
         bad = sum(q0[r]["branching"] == int(bk[1:]) for r in rows)
         assert s["n"] == n and s["correct"] == n - bad, (bk, s)
     assert sum(s["n"] for s in res["exact_match_by_branching"].values()) == 24  # 2 queries x 12
+
+
+class StridePredicts(Predicts):
+    """Predicts, over the vocabulary with the stride tokens."""
+
+    def forward(self, tokens):
+        shifted = torch.roll(tokens, -1, dims=1)
+        for (r, t), tok in self.cells.items():
+            shifted[r, t - 1] = tok
+        return 30.0 * F.one_hot(shifted, STRIDE_VOCAB.size).float()
+
+
+def test_strided_hops_and_exact_match():
+    """Strided dfs_term (a written set, through load_set): stride tokens are given (no loss, not
+    scored, outside exact match: a wrong prediction there changes nothing); the token after a
+    stride token is a successor or a terminal, never a branch start; first_query_hops has, per step
+    token and depth, the counts of storage.hop_metadata for each kind of landing; with the oracle
+    every hop is right, and with one wrong node equal to the 1-hop successor and one equal to
+    another node, the node accuracy, node_wrong and node_wrong_is_hop1 follow, as do the query's
+    exact match and the edge-order split (after + before = the nodes of a >2 step)."""
+    from looped_lm.dataset_generation.storage import hop_metadata, write_set
+    from looped_lm.evaluation import load_set
+    task = TaskConfig(targets_mode="fixed", depth={"range": [1, 5]}, branching={"range": [1, 2]}, num_queries=2,
+                      num_targets=4, total_edges=60, terminal_edges=True, absorbing_terminals=True,
+                      stride_mix={">": 0.3, ">1": 0.3, ">2": 0.4}, answer_format="dfs_term")
+    with tempfile.TemporaryDirectory() as d:
+        write_set(os.path.join(d, "s"), task, 40, seed=2, stream=5, readable=0)
+        data = load_set(os.path.join(d, "s"))
+    assert len(data["batches"]) == 1
+    batch = data["batches"][0]
+    tok, role, mask = batch["tokens"], batch["role"], batch["loss_mask"]
+    stride = torch.isin(tok, torch.tensor(STRIDE_TOKENS))
+    assert stride.any() and (role[stride] == 7).all() and not mask[stride].any()
+    q0 = [qs[0] for qs in batch["queries"]]
+    expected, starts = {}, 0
+    for r, q in enumerate(q0):
+        n = int(batch["length"][r])
+        hm = hop_metadata(tok[r, :n].numpy(), batch["queries"][r])
+        for t in range(q["answer_start"], q["answer_end"]):
+            if hm["hop_k"][t]:
+                key = (">%d" % hm["hop_k"][t] if hm["hop_given"][t] else ">", q["depth"], int(hm["hop_kind"][t]))
+                expected.setdefault(key, []).append((r, t))
+            if t == q["answer_start"] or int(tok[r, t - 1]) == BACKTRACK:
+                starts += 1
+    names = {1: "node", 2: "terminal_exact", 3: "terminal_absorbed"}
+    r0 = evaluate_set(StridePredicts({}), data, "cpu")
+    assert r0["first_query_exact_match"] == 1.0
+    assert sum(v.get("branch_start", {}).get("n", 0) for v in r0["first_query_token_kinds"].values()) == starts
+    hops = r0["first_query_hops"]
+    assert {k[0] for k in expected} == set(hops) == {">", ">1", ">2"}
+    for (step, depth, kind), cells in expected.items():
+        e = hops[step][f"d{depth}"][names[kind]]
+        assert e["n"] == len(cells) and e["accuracy"] == 1.0, (step, depth, kind)
+    # Two wrong 2-hop nodes in different rows: one equal to the 1-hop successor, one to the source;
+    # and a "wrong" prediction at a stride token, which must count nowhere
+    nodes = [rt for (step, depth, kind), cells in expected.items() if step == ">2" and kind == 1 for rt in cells]
+    (ra, ta), (rb, tb) = nodes[0], next(rt for rt in nodes if rt[0] != nodes[0][0])
+    hop1 = int(hop_metadata(tok[ra].numpy(), batch["queries"][ra])["hop1"][ta])
+    rs, ts = next(rt for rt in zip(*stride.nonzero(as_tuple=True)) if int(rt[0]) not in (ra, rb))
+    cells = {(ra, ta): hop1, (rb, tb): q0[rb]["source"], (int(rs), int(ts)): ARROW}
+    r1 = evaluate_set(StridePredicts(cells), data, "cpu")
+    assert abs(r1["first_query_exact_match"] - (40 - 2) / 40) < 1e-12
+    for depth in {q0[ra]["depth"], q0[rb]["depth"]}:
+        e = r1["first_query_hops"][">2"][f"d{depth}"]
+        cnt = len(expected[(">2", depth, 1)])
+        bad = [rt for rt in ((ra, ta), (rb, tb)) if q0[rt[0]]["depth"] == depth]
+        assert e["node"]["n"] == cnt and abs(e["node"]["accuracy"] - (cnt - len(bad)) / cnt) < 1e-12
+        assert e["node_wrong"] == len(bad)
+        assert e["node_wrong_is_hop1"] == sum(rt == (ra, ta) for rt in bad) / len(bad)
+        assert e["node_edge_after"]["n"] + e["node_edge_before"]["n"] == cnt
+    assert all(e.get("node_wrong", 0) == 0 for step in (">", ">1") for e in r1["first_query_hops"][step].values())
+    # The flat metrics of the periodic evaluation (several depths here: with the depth in the name)
+    flat = hop_metrics(r1, "eval/s/first_query_")
+    d = q0[ra]["depth"]
+    assert flat[f"eval/s/first_query_d{d}_stride2_node"] == r1["first_query_hops"][">2"][f"d{d}"]["node"]["accuracy"]
+    assert {k.rsplit("_", 1)[0].split("_")[-1] for k in flat if k.endswith("_node")} == {"step", "stride1", "stride2"}
 
 
 def test_first_query_counts_by_depth_and_branching():

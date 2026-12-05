@@ -257,6 +257,38 @@ def test_init_from_larger_vocabulary():
             raise AssertionError("terminal-edge data with a 2059-token model must be refused")
 
 
+def test_init_from_term_to_stride_vocabulary():
+    """--init_from a 2061-token checkpoint (terminal edges) into a 2069-token model (strides): every
+    old embedding row unchanged after a step at lr 0, the 8 new rows (>1 ... >8) Normal(0,
+    embed_init_std) from the run's seed, every other weight unchanged; strided data with a
+    2061-token model is refused with the option to pass."""
+    from looped_lm.dataset_generation.config import TaskConfig as Task
+    from looped_lm.dataset_generation.vocab import STRIDE_VOCAB, TERM_VOCAB
+    term_task = Task(targets_mode="fixed", depth={"range": [1, 3]}, branching=1, num_queries=1,
+                     num_targets={"range": [2, 3]}, total_edges={"range": [16, 20]}, terminal_edges=True,
+                     answer_format="dfs_term")
+    stride_task = term_task.replace(absorbing_terminals=True, stride_mix={">": 0.25, ">1": 0.25, ">2": 0.5})
+    term, stride = (ModelConfig(**dict(TINY, vocab_size=v.size)) for v in (TERM_VOCAB, STRIDE_VOCAB))
+    assert (term.vocab_size, stride.vocab_size) == (2061, 2069)
+    with tempfile.TemporaryDirectory() as d:
+        train(_cfg(d, "t", CONFIG, steps=2), term, term_task)
+        ckpt = os.path.join(d, "t", "ckpt_latest.pt")
+        old = torch.load(ckpt, weights_only=False)["model"]
+        train(_cfg(d, "s", CONFIG, init_from=ckpt, lr=0.0, steps=1, seed=5), stride, stride_task)
+        new = torch.load(os.path.join(d, "s", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert new["embed.weight"].shape == (2069, TINY["width"])
+        assert torch.equal(new["embed.weight"][:2061], old["embed.weight"])
+        expected = torch.randn(8, TINY["width"], generator=torch.Generator().manual_seed(5)) * stride.embed_init_std
+        assert torch.equal(new["embed.weight"][2061:], expected)
+        assert all(torch.equal(new[k], old[k]) for k in old if k != "embed.weight")
+        try:
+            train(_cfg(d, "small", CONFIG, steps=1), term, stride_task)
+        except ValueError as e:
+            assert "--vocab_size 2069" in str(e), str(e)
+        else:
+            raise AssertionError("strided data with a 2061-token model must be refused")
+
+
 def test_gate():
     """--gate_step: a failing gate stops the run at that step without a checkpoint, writes
     gate.json, exits with status 3 and is not restarted; a passing gate lets the run finish. The
