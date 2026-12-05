@@ -53,10 +53,24 @@ Adafactor (`torch.optim.Adafactor`), warm-up then cosine to `min_lr_ratio`, earl
 (`stop_extra` steps after `stop_logs` consecutive evaluations at ≥ `stop_threshold`),
 `--bench_steps N` (time N steps, write nothing). A run writes `config.json`, `metrics.jsonl`,
 `ckpt_latest.pt` (resumed when started again) and at the end `result.json`: the final metric,
-`success` (≥ 0.9), the first steps at 0.9 and 0.99, whether it stopped early, and the training
-loss trend over the last 2,000 steps (`loss_rel_drop`, `loss_decreasing` if > 1%). A run with
-`result.json` is done. Input injection in loops is a model option (`--input_injection`, on by
-default).
+`success` (≥ 0.9), the first steps at 0.9 and 0.99, whether it stopped early, the training loss
+trend over the last 2,000 steps (`loss_rel_drop`, `loss_decreasing` if > 1%) and `abort_reason`.
+A run with `result.json` is done. Input injection in loops is a model option
+(`--input_injection`, on by default).
+
+- **Adafactor step (`--adafactor_scale`, false by default):** torch's Adafactor steps by
+  max(1e-3, RMS(parameter)) × min(lr, 1/√t), i.e. lr scaled by the parameter's size. Our weights
+  start at RMS ≈ 0.02, so lr 1e-3 became steps of about 2e-5, and the first validation (below) sat
+  at chance for 200,000 steps. With `adafactor_scale false` the floor is 1 and every step is lr
+  (for parameters with RMS ≤ 1, all of ours); `true` restores torch's default.
+- **Abort rule (`--abort_step 20000 --abort_tolerance 0.01`):** a long run whose training loss (mean
+  of the last 1,000 steps) is within 1% of chance, ln 4 = 1.386, at step 20,000 ends there, with the
+  reason logged and in `result.json`. Not applied when the cap is at or before `abort_step` (the
+  grid). Note: the failed first validation plateaued at 1.365, 1.5% below ln 4, which a 1% band would
+  not catch; `--abort_tolerance 0.02` would.
+- **Smoke test (`--stop_after N`):** the run's real schedule, stopped at step N with a checkpoint
+  and `smoke.json` (training loss over the last 200 steps against ln 4, `left_chance` if more than
+  `abort_tolerance` below it, and an evaluation); no `result.json`.
 
 ## Saunshi et al.'s setup (Section 2.1, Appendix A.1, Table 1)
 
@@ -83,10 +97,14 @@ k ≤ 8, 6 layers k ≤ 16 (Figure 2).
 
 **Our deviations:** pre-norm RMSNorm and SwiGLU with hidden size 512, so the MLP has about 1.5× the
 parameters of theirs (three 128 × 512 matrices against, probably, two); the tied head; warm-up
-2,000 steps (theirs not stated) and cosine to 0; the `saunshi` sampler above; a held-out set of
-16,384 sequences in the validation.
+2,000 steps (theirs not stated) and cosine to 0; Adafactor with steps of lr, not scaled by the
+parameter size (their implementation is not stated; torch's default scaling failed, above); the
+`saunshi` sampler above; a held-out set of 16,384 sequences in the validation.
 
 ## Step 0: step times
+
+Measured on the cluster (width 128, batch 256, compiled): L1 9.1 ms, L8 40.6 ms, a 1-layer core × 8
+34.6 ms per step; the first validation logged 30 ms (6⊗1), 26 ms (1⊗6) and 11 ms (2⊗1).
 
 ```bash
 for m in "--core_layers 1" "--core_layers 8" "--core_layers 1 --n_loops 8"; do
@@ -104,15 +122,30 @@ the fourth run shows that it hurts.
 
 ```bash
 V="--p 16 --target last --sampler saunshi --train_size 4000000 --steps 200000 --batch_size 256 \
-   --optimizer adafactor --lr 1e-3 --warmup_steps 2000 --min_lr_ratio 0 --width 128 --num_heads 8 --head_dim 16 \
-   --mlp_hidden 512 --eval_interval 5000 --eval_samples 16384 --stop_logs 0 --out_dir checkpoints/phop_val"
-sbatch -J phop_val_6x1 --time=10:00:00 slurm/phop.sbatch train_phop $V --run_name val_6x1 --core_layers 6
-sbatch -J phop_val_1x6 --time=10:00:00 slurm/phop.sbatch train_phop $V --run_name val_1x6 --core_layers 1 --n_loops 6 --input_injection false
-sbatch -J phop_val_2x1 --time=10:00:00 slurm/phop.sbatch train_phop $V --run_name val_2x1 --core_layers 2
-sbatch -J phop_val_1x6inj --time=10:00:00 slurm/phop.sbatch train_phop $V --run_name val_1x6inj --core_layers 1 --n_loops 6
+   --optimizer adafactor --adafactor_scale false --lr 1e-3 --warmup_steps 2000 --min_lr_ratio 0 --width 128 \
+   --num_heads 8 --head_dim 16 --mlp_hidden 512 --eval_interval 5000 --eval_samples 16384 --stop_logs 0"
+declare -A M=([val_6x1]="--core_layers 6" [val_1x6]="--core_layers 1 --n_loops 6 --input_injection false"
+              [val_2x1]="--core_layers 2" [val_1x6inj]="--core_layers 1 --n_loops 6")
+# smoke tests: 2,000 steps of the real schedule each (smoke.json: left_chance)
+for r in "${!M[@]}"; do
+  sbatch -J phop_smoke_${r#val_} -t 00:30:00 slurm/phop.sbatch train_phop $V --out_dir checkpoints/phop_smoke \
+      --stop_after 2000 --eval_interval 1000 --run_name $r ${M[$r]}
+done
+# then the long runs
+for r in "${!M[@]}"; do
+  sbatch -J phop_${r} --time=10:00:00 slurm/phop.sbatch train_phop $V --out_dir checkpoints/phop_val2 --run_name $r ${M[$r]}
+done
 ```
 
 A run that hits the time limit resumes from its checkpoint when submitted again.
+
+**First attempt (`checkpoints/phop_val`, torch's Adafactor scaling): all four failed.** Last-position
+accuracy 0.316–0.318 (chance 0.25) for all 200,000 steps, training loss about 1.365 from step 20,000
+on, identical to three decimals across the four models: the optimizer barely moved the weights
+(steps of lr × RMS ≈ 2e-5). On a small CPU problem (p = 1, 1,500 steps) torch's Adafactor reached
+0.48, AdamW and Adafactor with steps of lr 0.995 by step 500. The rerun uses `--adafactor_scale
+false` (the default now), in `checkpoints/phop_val2`, after a 2,000-step smoke test of each
+configuration (`--stop_after 2000`, in `checkpoints/phop_smoke`) whose loss must leave chance.
 
 ## Step 2: the grid (`grid.py`, `slurm/phop_grid.sh`)
 
@@ -156,4 +189,8 @@ per hop) or exponentially (pointer doubling); the failing runs whose loss was st
   the same weights; the loss covers exactly the positions with a target; target `last` reports
   `acc_last`; `summarize` (steps to the thresholds, loss trend) and early stop;
 - the grid: the two ladders' effective depths, the thresholds 2 … 7, the options of a run, the
-  skip rule (not after a p where one seed succeeded; after all failed; propagated), the report.
+  skip rule (not after a p where one seed succeeded; after all failed; propagated), the report;
+- Adafactor: the first step moves each element of a 1-D parameter by exactly lr
+  (`adafactor_scale false`), by lr × RMS with `true`; the abort rule (aborts within the tolerance,
+  not with 0, not at the cap; reason logged and in `result.json`); a smoke test writes `smoke.json`
+  and no result.

@@ -44,7 +44,8 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
   The first iteration sees exactly e, so `n_loops = 1` is the plain stack of P + C + K layers,
   bit for bit. No step embedding. `input_injection false` drops the injection (plain repetition,
   sᵢ₊₁ = core(sᵢ)), as in Saunshi et al.'s (k⊗L) models (phop/README.md); on by default, and then
-  absent from the saved config. Every iteration runs over the whole sequence with causal
+  absent from the saved config. `forward(tokens, attn_mask)` takes an optional boolean mask that
+  replaces the causal one in every attention layer (diagnostics: edge isolation, §6). Every iteration runs over the whole sequence with causal
   attention, the number of iterations is fixed (no halting), and gradients flow through all of
   them.
 - **Head:** tied to the input embedding (`logits = h @ E^T`). Training applies it only at the
@@ -1040,15 +1041,39 @@ answer replaces it. Output: `<run>/eval/lens/<checkpoint>.json`.
 python -m looped_lm.diagnostics.logit_lens checkpoints/looped_lm/fixed_L12_stride2_s1/model_step_10000.pt
 ```
 
+Result (2,400 `>2` and 4,200 `>` positions, d3–d8): after `>2` the top prediction is the 2-hop node
+at 0.00 up to layer 8, 0.82 at layer 9 and 0.99 from layer 10; the 1-hop node is never the top
+prediction (≤ 0.01 at every layer). After `>`, the answer (the 1-hop node) is at 0.41 at layer 9,
+0.85 at layer 10, 1.00 from layer 11. The intermediate node never surfaces in the head's space, and
+the composed answer is readable no later than the single-hop one, which suggests the composition
+is prepared in the prompt (a pointer composed at the later edge of each pair, in either order)
+rather than computed at the query; the edge-order split of the hop metrics cannot tell the two
+apart.
+
+**Edge isolation** (`diagnostics/edge_isolation.py`, CPU, no training): every position of the edge
+list attends only to BOS and the earlier tokens of its own edge (src, >, dst); the target list,
+queries and answers keep full causal attention (`LoopedLM.forward(tokens, attn_mask)`). Nothing can
+then be composed across edges before the queries, while a single lookup at the query (a node and its
+successor share an edge) still works. Reported with and without the restriction: node accuracy
+after `>2` and after `>` (stride suite, d3–d8), and first-query exact match on the plain dfs_term
+`cfg/train_d1` … `_d8`. If L12 s1 precomputes, `>2` collapses and `>` holds; an L8 consolidated
+checkpoint (no stride training) on the plain sets checks that the restriction itself leaves
+ordinary lookups intact. Output: `<run>/eval/edge_isolation/<checkpoint>.json`.
+
+```bash
+python -m looped_lm.diagnostics.edge_isolation checkpoints/looped_lm/fixed_L12_stride2_s1/model_step_10000.pt
+python -m looped_lm.diagnostics.edge_isolation checkpoints/looped_lm/L8_termconsol_s0/model_step_10000.pt --no_stride
+```
+
 ## 7. Tests
 
 ```bash
-python tests/looped_lm/test_model.py       # 18 tests, CPU, under a minute
+python tests/looped_lm/test_model.py       # 19 tests, CPU, under a minute
 python tests/looped_lm/test_curriculum.py  # 9 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 11 tests
 python tests/looped_lm/test_pipeline.py    # 7 tests
-python tests/looped_lm/test_phop.py        # 7 tests (p-hop induction, phop/README.md)
+python tests/looped_lm/test_phop.py        # 8 tests (p-hop induction, phop/README.md)
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
@@ -1167,6 +1192,10 @@ python tests/looped_lm/test_phop.py        # 7 tests (p-hop induction, phop/READ
   `<eos>` and the reverse); separators by position run to d; successors by position match their
   levels (2 … d) and terminals sit at level d, each error counted at its own level. Exact match by branching on a set
   mixing b = 1, 2 counts each value's first queries, with the wrong rows where they are.
+- **Edge isolation:** the mask is causal, and within the edge list each position sees only BOS and
+  the earlier tokens of its own edge (against an explicit construction); an explicit causal mask
+  gives the default output; under the restriction, changing one edge's tokens leaves the hidden
+  states of the other edges unchanged and changes those after the edge list.
 - **Logit lens:** one reading after the embedding and after every block applied (P + n_loops × C
   + K, labelled in order), for a plain and a looped model; the last reading is the model's own top
   prediction; the positions probed after `>2` are those of the hop metrics, and the last layer's

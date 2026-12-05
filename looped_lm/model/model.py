@@ -47,23 +47,25 @@ class LoopedLM(nn.Module):
             else:
                 nn.init.normal_(p, 0.0, std)
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        """tokens [B, S] -> final hidden states [B, S, d] (after the final norm). Use head() for logits."""
+    def forward(self, tokens: torch.Tensor, attn_mask: torch.Tensor = None) -> torch.Tensor:
+        """tokens [B, S] -> final hidden states [B, S, d] (after the final norm). Use head() for logits.
+        attn_mask: None (causal attention), or a boolean mask [B, 1, S, S] used by every attention
+        layer instead (True: may attend; diagnostics)."""
         S = tokens.shape[1]
         if S > self.config.max_positions:
             raise ValueError(f"sequence of {S} tokens, more than max_positions = {self.config.max_positions}")
         cos, sin = self.rotary(S)
         e = self.embed(tokens)
         for block in self.prelude:
-            e = block(e, cos, sin)
+            e = block(e, cos, sin, attn_mask)
         x = e  # iteration 1: s_0 + e = e
         for i in range(self.config.n_loops):
             if i and self.config.input_injection:
                 x = x + e  # input injection
             for block in self.core:
-                x = block(x, cos, sin)
+                x = block(x, cos, sin, attn_mask)
         for block in self.coda:
-            x = block(x, cos, sin)
+            x = block(x, cos, sin, attn_mask)
         return self.final_norm(x)
 
     def head(self, hidden: torch.Tensor) -> torch.Tensor:

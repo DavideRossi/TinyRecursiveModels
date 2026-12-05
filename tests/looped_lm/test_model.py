@@ -768,6 +768,45 @@ def test_logit_lens():
         assert abs(r["top_is_hop2"][-1] - sum(x["n"] * x["accuracy"] for x in node) / r["n"]) < 1e-9
 
 
+def test_edge_isolation():
+    """Edge isolation (diagnostics/edge_isolation.py): the mask is causal everywhere, and within the
+    edge list (after BOS, before T:) each position sees only BOS and the earlier tokens of its own
+    3-token edge (checked against an explicit construction); an explicit causal mask gives the
+    model's default output; with the restriction, the hidden states of an edge's positions don't
+    change when another edge's tokens change, while those after the edge list do; without it the
+    wrapper is the model."""
+    from looped_lm.diagnostics.edge_isolation import Restricted, edge_mask
+    data = loaded(MULTI, 4)
+    tok = data["batches"][0]["tokens"]
+    m = edge_mask(tok)
+    for b in range(tok.shape[0]):
+        L = int(data["batches"][0]["length"][b])
+        t_pos = int((tok[b] == 4).nonzero()[0])  # T:
+        for q in range(L):
+            for k in range(L):
+                if k > q:
+                    ok = False
+                elif 1 <= q < t_pos:
+                    ok = k == 0 or (1 <= k < t_pos and (k - 1) // 3 == (q - 1) // 3)
+                else:
+                    ok = True
+                assert bool(m[b, 0, q, k]) == ok, (b, q, k)
+    model = tiny_model().eval()
+    S = tok.shape[1]
+    causal = torch.ones(S, S, dtype=torch.bool).tril()[None, None]
+    with torch.no_grad():
+        assert torch.allclose(model(tok, attn_mask=causal), model(tok), atol=1e-5)
+        assert torch.equal(Restricted(model, False)(tok), model(tok))
+        r = Restricted(model, True)
+        t_pos = int((tok[0] == 4).nonzero()[0])
+        changed = tok.clone()
+        changed[0, 1] = (int(tok[0, 1]) + 1 - 11) % 2048 + 11  # another node name as edge 0's source
+        h0, h1 = r(tok), r(changed)
+        assert torch.allclose(h0[0, 4:t_pos], h1[0, 4:t_pos], atol=1e-6)  # edges 1, 2, ...: unchanged
+        assert not torch.allclose(h0[0, 1:4], h1[0, 1:4])  # edge 0 itself changes
+        assert not torch.allclose(h0[0, t_pos:], h1[0, t_pos:])  # the target list and queries see it
+
+
 def test_first_query_counts_by_depth_and_branching():
     """The objective's first-query counts by d and b: the first queries of each value, adding up to
     first_n / first_correct; bin 0 stays empty on the graph task."""

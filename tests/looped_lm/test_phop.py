@@ -139,7 +139,7 @@ def test_training_writes_results_resumes_and_masks():
         assert train_phop(cfg, mc) == res  # done: not redone
         # resume: a run interrupted at step 10 (its checkpoint, no result) continues to the same weights
         cfg2, _ = parse_args(TINY + ["--run_name", "b", "--out_dir", d, "--p", "2", "--steps", "20", "--ckpt_interval", "10"])
-        assert train_phop(cfg2, mc, stop_after=10) == {"interrupted_at": 10}
+        assert train_phop(cfg2, mc, stop_after=10)["interrupted_at"] == 10
         assert not os.path.exists(os.path.join(d, "b", "result.json"))
         assert torch.load(os.path.join(d, "b", "ckpt_latest.pt"), weights_only=False)["step"] == 10
         assert train_phop(cfg2, mc)["final"] == res["final"]
@@ -184,6 +184,50 @@ def test_summary_and_early_stop():
         assert res["stopped_early"] and res["end_step"] == 50  # threshold met at 30 (evals 10, 20, 30), +20
     finally:
         tp.evaluate = real
+
+
+def test_adafactor_step_abort_and_smoke():
+    """Adafactor: with adafactor_scale false (the default) the first step moves every element of a
+    1-D parameter by exactly lr; with true by lr x RMS(parameter) (torch's default, the cause of the
+    first validation's failure). The abort rule ends a long run at abort_step when the training
+    loss is within abort_tolerance of ln(alphabet), with the reason in result.json (and not with a
+    tolerance of 0, nor at the cap); a smoke test (stop_after) writes smoke.json and no result."""
+    import math
+    from looped_lm.phop.train_phop import make_optimizer
+
+    class One(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.full((50,), 0.02))
+    for scale, expected in ((False, 1e-3), (True, 1e-3 * 0.02)):
+        cfg, _ = parse_args(["--lr", "1e-3", "--adafactor_scale", str(scale).lower()])
+        m = One()
+        opt = make_optimizer(m, cfg)
+        before = m.w.detach().clone()
+        m.w.grad = torch.randn(50)
+        opt.step()
+        delta = (m.w.detach() - before).abs()
+        assert torch.allclose(delta, torch.full((50,), expected), rtol=1e-3), (scale, delta[:3])
+    with tempfile.TemporaryDirectory() as d:
+        cfg, mc = parse_args(TINY + ["--run_name", "ab", "--out_dir", d, "--p", "2", "--steps", "60",
+                                     "--abort_step", "20", "--abort_tolerance", "1.0"])
+        res = train_phop(cfg, mc)
+        assert res["end_step"] == 20 and "within 100% of chance" in res["abort_reason"]
+        rows = [json.loads(l) for l in open(os.path.join(d, "ab", "metrics.jsonl"))]
+        assert any("abort" in r for r in rows) and any("eval/acc_all" in r and r["step"] == 20 for r in rows)
+        cfg, mc = parse_args(TINY + ["--run_name", "no", "--out_dir", d, "--p", "2", "--steps", "30",
+                                     "--abort_step", "20", "--abort_tolerance", "0"])
+        assert train_phop(cfg, mc)["abort_reason"] is None
+        cfg, mc = parse_args(TINY + ["--run_name", "cap", "--out_dir", d, "--p", "2", "--steps", "20",
+                                     "--abort_step", "20", "--abort_tolerance", "1.0"])
+        assert train_phop(cfg, mc)["abort_reason"] is None  # at the cap: no abort
+        cfg, mc = parse_args(TINY + ["--run_name", "sm", "--out_dir", d, "--p", "2", "--steps", "100",
+                                     "--stop_after", "15"])
+        out = train_phop(cfg, mc)
+        smoke = json.load(open(os.path.join(d, "sm", "smoke.json")))
+        assert out["interrupted_at"] == smoke["step"] == 15 and abs(smoke["chance"] - math.log(4)) < 1e-12
+        assert set(smoke) >= {"train_loss_last_200", "left_chance", "eval"}
+        assert not os.path.exists(os.path.join(d, "sm", "result.json"))
 
 
 def test_grid_rule_names_and_report():

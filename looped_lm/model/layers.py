@@ -64,12 +64,18 @@ class CausalSelfAttention(nn.Module):
         self.qkv_proj = nn.Linear(width, 3 * num_heads * head_dim, bias=False)
         self.o_proj = nn.Linear(num_heads * head_dim, width, bias=False)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                attn_mask: torch.Tensor = None) -> torch.Tensor:
+        """attn_mask: None (causal), or a boolean [B, 1, S, S] (or broadcastable) mask, True where a
+        query may attend to a key; it replaces the causal mask (diagnostics)."""
         B, S, _ = x.shape
         q, k, v = self.qkv_proj(x).view(B, S, 3, self.num_heads, self.head_dim).unbind(2)  # [B, S, H, D]
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
         q, k, v = (t.transpose(1, 2) for t in (q, k, v))  # [B, H, S, D]
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if attn_mask is None:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return self.o_proj(out.transpose(1, 2).reshape(B, S, self.num_heads * self.head_dim))
 
 
@@ -94,6 +100,7 @@ class Block(nn.Module):
         self.mlp_norm = RMSNorm(width, eps)
         self.mlp = SwiGLU(width, mlp_hidden)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x), cos, sin)
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                attn_mask: torch.Tensor = None) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x), cos, sin, attn_mask)
         return x + self.mlp(self.mlp_norm(x))

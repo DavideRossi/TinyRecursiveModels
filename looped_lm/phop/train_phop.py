@@ -13,8 +13,10 @@ for stop_logs consecutive evaluations. Writes metrics.jsonl, ckpt_latest.pt (res
 is started again) and, at the end, result.json; a run with result.json is done and not restarted.
 """
 import argparse
+import collections
 import dataclasses
 import json
+import math
 import os
 import statistics
 import sys
@@ -49,6 +51,8 @@ class PhopTrainConfig:
     warmup_steps: int = 2000
     min_lr_ratio: float = 0.0
     optimizer: str = "adafactor"
+    adafactor_scale: bool = False        # false: each step is lr (per element, after normalization);
+    #                                      true: torch's default, lr x max(1e-3, RMS(parameter))
     weight_decay: float = 0.0
     grad_clip: float = 1.0
     eval_interval: int = 500
@@ -59,6 +63,9 @@ class PhopTrainConfig:
     stop_logs: int = 3                   # 0: no early stop
     stop_extra: int = 2000
     success_threshold: float = 0.9
+    abort_step: int = 20000              # long runs: abort here if the training loss is still at chance
+    abort_tolerance: float = 0.01        # ... within this fraction of ln(alphabet) (mean over the last 1,000 steps)
+    stop_after: int = 0                  # > 0: a smoke test; stop here (the real schedule), write smoke.json
     compile: bool = True
     num_workers: int = 4
     device: str = "cuda"
@@ -127,7 +134,11 @@ def evaluate(model, eval_x: torch.Tensor, eval_y: torch.Tensor, device, amp: boo
 
 def make_optimizer(model, cfg: PhopTrainConfig):
     if cfg.optimizer == "adafactor":
-        return torch.optim.Adafactor(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        # torch's step is max(eps2, RMS(parameter)) x min(lr, 1/sqrt(t)): with eps2 = 1 (and RMS < 1)
+        # the step is lr itself; with its default eps2 = 1e-3 it is lr x RMS(parameter), about 50x
+        # smaller than lr at our initialization (std 0.02), which left the first validation at chance
+        eps = (None, 1e-3) if cfg.adafactor_scale else (None, 1.0)
+        return torch.optim.Adafactor(model.parameters(), lr=cfg.lr, eps=eps, weight_decay=cfg.weight_decay)
     if cfg.optimizer == "adamw":
         return torch.optim.AdamW(param_groups(model, cfg.weight_decay), lr=cfg.lr, betas=(0.9, 0.95))
     raise ValueError(f"optimizer must be one of {OPTIMIZERS}, got {cfg.optimizer!r}")
@@ -155,8 +166,12 @@ def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) ->
 
 
 def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = None) -> dict:
-    """Train (or resume) a run; returns result.json's content. stop_after: stop with a checkpoint
-    and no result once this step is reached, as if interrupted (tests)."""
+    """Train (or resume) a run; returns result.json's content. stop_after (or cfg.stop_after): stop
+    with a checkpoint and no result once this step is reached, and write smoke.json (the training
+    loss over the last 200 steps against chance, and an evaluation): a smoke test, or an
+    interruption in tests. Abort rule: at abort_step (if before the cap), a training loss (mean of
+    the last 1,000 steps) within abort_tolerance of ln(alphabet) ends the run, with abort_reason in
+    result.json."""
     model_cfg = dataclasses.replace(model_cfg, vocab_size=cfg.alphabet, max_positions=cfg.length)
     data = cfg.data()
     bench = cfg.bench_steps > 0
@@ -206,7 +221,10 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
 
     metric = "eval/acc_last" if cfg.target == "last" else "eval/acc_all"
     cap = cfg.bench_steps if bench else cfg.steps
-    losses, times, stopped = [], [], False
+    stop_after = stop_after or cfg.stop_after or None
+    chance = math.log(cfg.alphabet)
+    losses, times, stopped, abort = [], [], False, None
+    recent = collections.deque(maxlen=1000)  # the last 1,000 training losses (abort rule, smoke test)
     model.train()
     while step < cap:
         t0 = time.time()
@@ -222,6 +240,7 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
         opt.step()
         step += 1
         losses.append(loss.item())
+        recent.append(losses[-1])
         times.append(time.time() - t0)
         if bench:
             continue
@@ -240,11 +259,30 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
             if stop["met_step"] is not None and step >= stop["met_step"] + cfg.stop_extra and step < cap:
                 stopped = True  # at an evaluation step: the last evaluation is this step's
                 break
+        if cfg.abort_step and step == cfg.abort_step and step < cap:  # long runs only
+            m = statistics.mean(recent)
+            if abs(m - chance) / chance < cfg.abort_tolerance:
+                abort = (f"training loss {m:.4f} (mean of the last {len(recent)} steps) within "
+                         f"{cfg.abort_tolerance:.0%} of chance, ln {cfg.alphabet} = {chance:.4f}, at step {step}")
+                if step % cfg.eval_interval:
+                    log({"step": step, **evaluate(model, eval_x, eval_y, device, amp)})
+                log({"step": step, "abort": abort})
+                print(f"aborted: {abort}", flush=True)
+                break
         if step % cfg.ckpt_interval == 0:
             save()
-        if stop_after is not None and step >= stop_after:
+        if stop_after is not None and step >= stop_after:  # a smoke test (or an interruption, in tests)
             save()
-            return {"interrupted_at": step}
+            m = statistics.mean(list(recent)[-200:])
+            smoke = {"step": step, "train_loss_last_200": m, "chance": chance,
+                     "left_chance": (chance - m) / chance > cfg.abort_tolerance,
+                     "eval": evaluate(model, eval_x, eval_y, device, amp)}
+            with open(os.path.join(cfg.run_dir, "smoke.json"), "w") as f:
+                json.dump(smoke, f, indent=1)
+            print(f"smoke test at step {step}: training loss {m:.4f} (chance {chance:.4f}), left chance: "
+                  f"{smoke['left_chance']}; acc_all {smoke['eval']['eval/acc_all']:.4f}, "
+                  f"acc_last {smoke['eval']['eval/acc_last']:.4f}", flush=True)
+            return {"interrupted_at": step, **smoke}
     if bench:
         half = times[len(times) // 2:]
         ms = 1000 * statistics.median(half)
@@ -255,10 +293,11 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
         rows = [json.loads(line) for line in f]
     res = summarize(rows, cfg, step, stopped)
+    res["abort_reason"] = abort
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)
     print(f"{cfg.run_name}: final {res['final']:.4f}, success {res['success']}, end step {step}"
-          f"{' (early stop)' if stopped else ''}", flush=True)
+          f"{' (early stop)' if stopped else ''}{' (aborted)' if abort else ''}", flush=True)
     return res
 
 
