@@ -2,8 +2,10 @@
 
 How depth and looping trade against the number of sequential lookups, on a task with a known
 depth law, separate from the graph task: a generator, per-position training of the looped LM of
-`looped_lm/model` from scratch, a validation against Saunshi et al. (2025), and a grid over
-effective depth and p.
+`looped_lm/model` from scratch, a validation, and a grid over effective depth and p. The validation
+was first against Saunshi et al. (2025); that target is dropped (their construction is
+unspecified and their code unreleased, Step 1), and the study moves to Sanford et al.'s (2024)
+protocol.
 
 ```
 phop/data.py        the task: hops, samplers, batches (pure functions of (seed, index))
@@ -31,9 +33,10 @@ both samplers here never repeat a symbol twice in a row (as Sanford et al.), so 
 identity.
 - **Samplers:** `norepeat` (Sanford et al.'s distribution: x₁ uniform, then each symbol uniform
   among the others); `saunshi`, the same drawn again until the last position's hop is defined.
-  This approximates Saunshi et al.'s construction ("first picking the sequence of p-hops randomly
-  and then shuffling them around in a sequence with filler tokens"), which is underspecified;
-  their hop distances may be distributed differently.
+  Despite its name, `saunshi` is **not** an approximation of Saunshi et al.'s construction, which
+  plants the chain among filler tokens (below): it is uniform strings conditioned on a defined last
+  hop. At n = 256 and p = 16 that condition always holds (16,384 of 16,384 eval sequences), so it
+  is the `norepeat` distribution there.
 - **Targets:** `all` (hopₚ at every position, ⊥ masked) or `last` (the last position only).
 - **Training set:** infinite (every sample new), or `train_size` samples cycled (Saunshi et al.'s
   4M).
@@ -91,16 +94,47 @@ block looped L times; input injection is not mentioned. Accuracy at the last pos
 | 3⊗1 | 97.2 | 73.0 |
 | 3⊗2 | 99.9 | 99.5 |
 
+**Their sequences** (Appendix A.1, the whole description): "we sample instances randomly while
+enforcing that there always exists p-hops present in the input sequence. We do this by first
+picking the sequence of p-hops randomly and then shuffling them around in a sequence with filler
+tokens to be filled by the remaining characters. After the shuffle, we sample the remaining
+characters to occur in place of the filler tokens while respecting the p-hop order." So the chain
+is planted; the sequences are not uniform strings. Not specified: how the chain's symbols and
+positions are drawn, whether neighbours may repeat, how the filler is kept from breaking the
+chain, the filler distribution, the answer format and loss masking, the warm-up length and final
+lr, and whether p-hop (like their addition task) reports the best of 3 seeds. No code is released
+(no link in the arXiv or ICLR PDFs, none found on GitHub or OpenReview). **Dropped as a validation
+target** for that reason.
+
 Sanford et al.: a transformer of ⌊log₂ k⌋ + 2 layers computes hop_k (Theorem 4.2, pointer doubling)
-and, under a conjecture, depth Ω(log k) is needed (Corollary 4.3). Trained on a mixture of k ≤ 16
-(GPT-2, N = 100, alphabet 4, Adam lr 1e-4, 100k steps, batch 32), 4 layers solve k ≤ 4, 5 layers
-k ≤ 8, 6 layers k ≤ 16 (Figure 2).
+and, under a conjecture, depth Ω(log k) is needed (Corollary 4.3). Their code
+(github.com/chsanford/hop-induction-heads, commit 5735bca) adds what the paper omits:
+- **data:** 98 symbols, alphabet 4, no repeated neighbours, preceded by a token giving k; one model
+  for all k, k uniform in 0 … 16 per sequence, fresh samples every step; a target at every position
+  (hop_k of that position's symbol), undefined hops as a token `~` in the loss, excluded from the
+  error;
+- **model:** GPT-2, width 128, 4 heads, GELU MLP 512, learned positions, dropout 0.1 (the default),
+  L = 2 … 6, no output head (the logits are the final normed 128-d hidden state);
+- **training:** AdamW lr 1e-4, weight decay 0.01, batch 32, 100,001 steps, linear warm-up 1,000 and
+  linear decay to 0; one run per configuration (the torch seed is never set);
+- **result** (`local/errors.json`, token error per k, 100 sequences per k): the boundary is soft. At
+  the headline points the accuracy is L4 k = 4: 0.985, L5 k = 8: 0.963, L6 k = 16: 0.938; one step
+  past it, L4 k = 8: 0.784, L5 k = 16: 0.586. No "solved" threshold is stated; with ours (0.9),
+  4 layers solve k ≤ 6 (k = 6: 0.938, k = 7: 0.891), 5 layers k ≤ 9 (k = 9: 0.942, k = 10: 0.897),
+  6 layers every k ≤ 16 (lowest 0.938 at k = 16). Their accuracy per k:
+
+  | k | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | L4 | .999 | .997 | .995 | .985 | .966 | .938 | .891 | .784 | .722 | .641 | .605 | .533 | .470 | .467 | .421 | .388 |
+  | L5 | .999 | .999 | .999 | .997 | .988 | .985 | .983 | .963 | .942 | .897 | .852 | .782 | .720 | .661 | .624 | .586 |
+  | L6 | 1.000 | 1.000 | .999 | .998 | .997 | .997 | .993 | .994 | .993 | .990 | .989 | .988 | .979 | .973 | .965 | .938 |
 
 **Our deviations:** pre-norm RMSNorm and SwiGLU with hidden size 512, so the MLP has about 1.5× the
 parameters of theirs (three 128 × 512 matrices against, probably, two); the tied head; warm-up
 2,000 steps (theirs not stated) and cosine to 0; Adafactor with steps of lr, not scaled by the
-parameter size (their implementation is not stated; torch's default scaling failed, above); the
-`saunshi` sampler above; a held-out set of 16,384 sequences in the validation.
+parameter size (their implementation is not stated; torch's default scaling failed, above);
+uniform strings (the `saunshi` sampler) instead of their planted chain; a held-out set of 16,384
+sequences in the validation.
 
 ## Step 0: step times
 
@@ -150,6 +184,18 @@ false` (the default now), in `checkpoints/phop_val2`, after a positive control o
 architecture: p = 1, last position, the same optimizer and schedule, 5,000 steps (`--stop_after
 5000`, in `checkpoints/phop_smoke`), passing at last-position accuracy ≥ 0.9. (A 2,000-step smoke
 test at p = 16 could only be inconclusive: the warm-up ends at step 2,000.)
+
+**Second attempt (`checkpoints/phop_val2`, steps of lr): inconclusive, and the target dropped.** The
+positive controls passed (`checkpoints/phop_smoke`, last-position accuracy at step 5,000: 6⊗1
+0.9998, 1⊗6 0.9997, 1⊗6 with injection 0.9994, 2⊗1 0.9905). At p = 16 all four long runs aborted at
+step 20,000: last-position accuracy 0.311–0.314 (1⊗6 with injection 0.250), training loss flat at
+about 1.367 from step 3,000. The plateau is a positional shortcut: 16 hops go back 47.5 ± 9.7
+positions (each hop about 3), so the last hop lands at positions 189–222 (5–95%; 70% in 200–219),
+and the most frequent symbol in positions 190–224 scores 0.312. The same shortcut exists with
+per-position targets (the majority symbol 30–65 positions back: 0.306 at p = 16). It comes from
+uniform strings, not from the redraw, which never fires here. Saunshi et al.'s planted chain may
+not have it, so these runs cannot be compared with their Table 1; the 200k-step reruns were not
+submitted, and Saunshi et al. are dropped as a target (above).
 
 ## Step 2: the grid (`grid.py`, `slurm/phop_grid.sh`)
 

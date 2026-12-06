@@ -1045,10 +1045,11 @@ Result (2,400 `>2` and 4,200 `>` positions, d3–d8): after `>2` the top predict
 at 0.00 up to layer 8, 0.82 at layer 9 and 0.99 from layer 10; the 1-hop node is never the top
 prediction (≤ 0.01 at every layer). After `>`, the answer (the 1-hop node) is at 0.41 at layer 9,
 0.85 at layer 10, 1.00 from layer 11. The intermediate node never surfaces in the head's space, and
-the composed answer is readable no later than the single-hop one, which suggests the composition
+the composed answer is readable no later than the single-hop one, which suggested the composition
 is prepared in the prompt (a pointer composed at the later edge of each pair, in either order)
 rather than computed at the query; the edge-order split of the hop metrics cannot tell the two
-apart.
+apart. Prompt isolation (below) tested this and refuted it: L12 s1 composes at the query, and the
+lens timing reflects when the answer becomes readable, not where it is computed.
 
 **Prompt isolation** (`diagnostics/edge_isolation.py`, CPU, no training): in mode `isolated`, every
 position of the edge list attends only to BOS and the earlier tokens of its own edge (src, >, dst),
@@ -1069,6 +1070,33 @@ that the isolation itself leaves ordinary lookups intact. Output:
 python -m looped_lm.diagnostics.edge_isolation checkpoints/looped_lm/fixed_L12_stride2_s1/model_step_10000.pt
 python -m looped_lm.diagnostics.edge_isolation checkpoints/looped_lm/L8_termconsol_s0/model_step_10000.pt --no_stride
 ```
+
+Result (`--modes full edges isolated`, 200 samples per set, first queries): **the precomputation
+hypothesis is refuted.** Node accuracy on L12 s1 after `>` (1-hop) and after `>2` (2-hop):
+
+| d | 1-hop full | 1-hop edges | 1-hop isolated | 2-hop full | 2-hop edges | 2-hop isolated | (1-hop isolated)² |
+|---|---|---|---|---|---|---|---|
+| 3 | 1.000 | 0.823 | 0.818 | 0.995 | 0.685 | 0.675 | 0.668 |
+| 4 | 1.000 | 0.842 | 0.840 | 0.980 | 0.705 | 0.710 | 0.706 |
+| 5 | 1.000 | 0.834 | 0.836 | 0.993 | 0.703 | 0.700 | 0.699 |
+| 6 | 0.999 | 0.823 | 0.824 | 0.990 | 0.672 | 0.675 | 0.679 |
+| 7 | 0.999 | 0.822 | 0.821 | 0.992 | 0.682 | 0.682 | 0.674 |
+| 8 | 1.000 | 0.823 | 0.822 | 0.993 | 0.688 | 0.688 | 0.676 |
+
+(n: 400–1,400 1-hop and 200–600 2-hop positions per depth.) With the prompt isolated, the 2-hop
+accuracy equals the square of the 1-hop accuracy within 0.012 at every depth: two lookups at the
+query, each degraded alike by the isolation. A model that read composed pointers from the prompt
+would fall far below that. The 2-hop nodes inside the branch (never targets, so the target list
+cannot help them), d ≥ 5 pooled, n = 1,600: 0.992 full, 0.693 edges, 0.691 isolated, the same as all
+2-hop nodes. Isolating the target list on top of the edges changes nothing (within 0.01), so the
+target list is not used either.
+
+The L8 control (no stride training, plain `cfg/train_d1` … `_d8`): first-query exact match falls
+from 1.000 to 0.75 (d1) … 0.05 (d8) under isolation, but its single lookups survive (successor
+accuracy 0.97–0.99 at d2–d8). What breaks is `separator` (0.65–0.69 at d5–d8) and `branch_start`
+(about 0.8), tokens that need information gathered across edges. So the isolation does not damage a
+plain lookup, and exact match is the wrong control metric. L12 s1's lookups lean on other edges more
+than L8's: 0.82–0.84 under isolation against 0.97–0.99.
 
 ## 7. Tests
 
