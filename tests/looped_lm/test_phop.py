@@ -255,6 +255,21 @@ def test_mixed_k_data():
         raise AssertionError("saunshi with mixed k must be refused")
     except ValueError:
         pass
+    # skewed (the OOD set): no repeated neighbours, rare symbols rarer, pure; find_mixed's pointers
+    from looped_lm.phop.data import find_mixed
+    sk = PhopConfig(k_max=6, length=40, sampler="skewed", freqs=(0.45, 0.45, 0.05, 0.05))
+    xs, ys = batch(sk, "eval", 2, range(300))
+    s = xs[:, 1:]
+    assert (s[:, 1:] != s[:, :-1]).all() and np.bincount(s.ravel(), minlength=4)[2:].sum() < 0.25 * s.size
+    assert (batch(sk, "eval", 2, [7])[0][0] == xs[7]).all()
+    ptr, yy = find_mixed(s, xs[:, 0] - 4)
+    assert (yy == ys[:, 1:]).all() and (np.where(ptr >= 0, np.take_along_axis(s, np.maximum(ptr, 0), 1), -1) == yy).all()
+    for bad in [dict(freqs=(0.5, 0.5)), dict(freqs=(1, 1, 0, 1))]:
+        try:
+            PhopConfig(sampler="skewed", **bad)
+            raise AssertionError(f"skewed with {bad} must be refused")
+        except ValueError:
+            pass
 
 
 def test_linear_injection_and_loop_states():
@@ -305,6 +320,8 @@ def test_mixed_k_training_and_per_k_metrics():
     logged = [{"step": s, "train/loss": v, "train/loss_max": 2 * v}
               for s, v in [(900, 1.0), (1000, 2.0), (1100, 0.5), (1200, 0.59), (1300, 0.61), (1400, 0.9)]]
     assert loss_spikes(logged) == [(1400, 0.9, 0.61, 1.8)]  # after step 1000, > 20% above the previous window
+    tiny = [{"step": s, "train/loss": v} for s, v in [(2000, 0.001), (2100, 0.002), (2200, 0.06)]]
+    assert loss_spikes(tiny) == [(2200, 0.06, 0.002, None)]  # doubling at 1e-3 is not a spike (floor 0.05 nats)
     with tempfile.TemporaryDirectory() as d:
         cfg, mc = parse_args(TINY + ["--run_name", "m", "--out_dir", d, "--k_max", "3", "--steps", "20",
                                      "--n_loops", "2", "--core_layers", "1", "--optimizer", "adamw", "--lr", "3e-3"])
@@ -334,6 +351,17 @@ def test_mixed_k_training_and_per_k_metrics():
         m = (y >= 0) & rows[:, None]
         assert ev[f"eval/n_k{k}"] == int(m.sum())
         assert abs(ev[f"eval/acc_k{k}"] - float((pred[m] == y[m]).float().mean())) < 1e-6  # float32 mean
+    # the probe: per k as the training evaluation on the same held-out set; the distance bins add up
+    from looped_lm.phop.probe import probe_set
+    from looped_lm.phop.train_phop import EVAL_SEED
+    data = cfg.data()
+    pr = probe_set(model, data, EVAL_SEED, cfg.eval_samples, 5)
+    ex, ey = batch(data, "eval", EVAL_SEED, range(cfg.eval_samples))
+    ev = evaluate(model, torch.from_numpy(ex), torch.from_numpy(ey), "cpu", False, classes=4, k_max=3)
+    assert all(abs(pr["acc_per_k"][k] - ev[f"eval/acc_k{k}"]) < 1e-9 for k in range(4))
+    assert pr["n_per_k"] == [ev[f"eval/n_k{k}"] for k in range(4)]
+    assert [sum(r) for r in pr["n_per_k_bin"]] == pr["n_per_k"] and sum(pr["n_per_bin"]) == sum(pr["n_per_k"][1:])
+    assert pr["n_per_k_bin"][0][1:] == [0] * (len(pr["bins"]) - 1)  # k = 0 lands where it starts
 
 
 def test_grid_models_options_and_report():

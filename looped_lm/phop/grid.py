@@ -26,6 +26,7 @@ fixed before the runs: the variant with the largest mean largest_k_solved, a tie
 The grid then runs L1 ... L8 and only the chosen variant of loop1x2 ... loop1x8.
 """
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -33,7 +34,7 @@ import statistics
 import sys
 
 from ..model import ModelConfig
-from .train_phop import PhopTrainConfig, parse_args, train_phop
+from .train_phop import PhopTrainConfig, parse_args, summarize, train_phop
 
 SEEDS = (0, 1, 2, 3, 4)
 INJECTIONS = {"": [], "_noinj": ["--input_injection", "false"], "_lin": ["--injection", "linear"]}
@@ -94,8 +95,25 @@ def collect(out_dir: str) -> dict:
         path = os.path.join(out_dir, name, "result.json")
         if m and m.group(1) in MODELS and os.path.exists(path):
             with open(path) as f:
-                out.setdefault(m.group(1), {})[int(m.group(2))] = json.load(f)
+                out.setdefault(m.group(1), {})[int(m.group(2))] = redetect(json.load(f), os.path.join(out_dir, name))
     return out
+
+
+def redetect(res: dict, run_dir: str) -> dict:
+    """res with the loss trend and spikes recomputed from metrics.jsonl by the current detectors
+    (so a change of detector applies to finished runs)."""
+    mpath, cpath = os.path.join(run_dir, "metrics.jsonl"), os.path.join(run_dir, "config.json")
+    if not (os.path.exists(mpath) and os.path.exists(cpath)):
+        return res
+    with open(mpath) as f:
+        rows = [json.loads(line) for line in f]
+    with open(cpath) as f:
+        train = json.load(f)["train"]
+    names = {f.name for f in dataclasses.fields(PhopTrainConfig)}
+    cfg = PhopTrainConfig(**{k: v for k, v in train.items() if k in names})
+    s = summarize(rows, cfg, res.get("end_step", cfg.steps), res.get("stopped_early", False))
+    keys = ("loss_rel_drop", "loss_abs_drop", "loss_decreasing") + (("loss_spikes",) if "loss_spikes" in s else ())
+    return {**res, **{k: s[k] for k in keys}}
 
 
 def mean_per_k(recs: dict) -> list:
@@ -140,7 +158,7 @@ def looped_detail(res: dict, n: int = 6) -> None:
             print(f"  {m:14s} k {' '.join(f'{k:2d}' for k in ks)} ({statistics.mean(ks):.1f})   "
                   + " ".join(f"{a:.2f}" for a in mean_per_k(res[m])))
     print("\nLoop stats at the end (per iteration), the largest RMS ratio seen, loss spikes (window mean > 20% "
-          "above the previous):")
+          "and > 0.05 nats above the previous):")
     for s in INJECTIONS:
         for seed, r in sorted(res.get(f"loop1x{n}{s}", {}).items()):
             ls, sp = r.get("loop_stats", {}), r.get("loss_spikes", [])
@@ -179,7 +197,8 @@ def report(out_dir: str, looped: str = "", json_out: str = None, check_validatio
           + ("".join(f"\n  {run_name(m, s)}: k <= {k}, bound {bound(effective_depth(m))}" for m, s, k in flagged)
              or " none"))
     still = [(m, s, r) for m, recs in res.items() for s, r in recs.items() if r.get("loss_decreasing")]
-    print("Runs whose training loss was still decreasing at the end (relative drop over the last 2,000 steps > 1%):"
+    print("Runs whose training loss was still decreasing at the end (drop over the last 2,000 steps > 1% and "
+          "> 0.01 nats):"
           + ("".join(f"\n  {run_name(m, s)}: drop {r['loss_rel_drop']:.3f}, largest k {r['largest_k_solved']}"
                      for m, s, r in still) or " none"))
     stats = {m: recs for m, recs in res.items() if any("loop_stats" in r for r in recs.values())}

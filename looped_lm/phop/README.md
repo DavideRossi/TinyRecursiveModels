@@ -13,6 +13,7 @@ phop/data.py        the task: hops, samplers, batches (pure functions of (seed, 
 phop/train_phop.py  training and evaluation of one run: python -m looped_lm.phop.train_phop
 phop/grid.py        validation and grid: python -m looped_lm.phop.grid run MODEL | report
 phop/loop_stats.py  the core's states of a checkpoint (injection): python -m looped_lm.phop.loop_stats CKPT
+phop/probe.py       accuracy per k and landing distance, in distribution and long-hop OOD: python -m looped_lm.phop.probe CKPT ...
 slurm/phop.sbatch, slurm/phop_grid.sh
 tests/looped_lm/test_phop.py
 ```
@@ -263,6 +264,23 @@ python -m looped_lm.phop.loop_stats checkpoints/phop_val3/val_1x6inj_all/ckpt_la
 The graph-task looped models (P2C4K2) used the additive injection, so the finding there that the
 looped models reach phase 1's criterion later (README §6, "Pipeline") may be confounded with it.
 
+**After training.** Under the earlier Adafactor recipe (lr 1e-3, steps of lr), the additive state
+exploded: RMS(sᵢ)/RMS(e) about 925–1,000 at every iteration for 1⊗6 with per-position targets
+(`phop_val3/val_1x6inj_all`, cos 0.14–0.18) and 1.0e5–3.6e5 with the last-position target
+(`phop_val2/val_1x6inj`, cos about 0.11), against 21–43 without injection (`val_1x6_all`). So the
+earlier "injection hurts" result (Steps 1–2: 1⊗6 with injection never left the plateau) is
+confounded with that recipe. Under the adopted recipe (AdamW 3e-4, Step 3) nothing exploded: the
+additive state peaks early (64–178× RMS(e) at step 1,000), then settles at 20–25× after the 6th
+iteration with cos(s, e) about 0.03, so the core's own features dominate the copies of e; the
+linear variant peaks at 57–74× at step 1,000, settles at 3 by step 5,000 and ends at 6–7 (bounded,
+so no RMSNorm after W); without injection the ratio grows steadily to 9–10 at the end.
+
+**Decision: no injection for the grid**, by the rule fixed before Step 3. The three variants tied
+at the ceiling (every seed solved k ≤ 16, mean largest k 16.0 for each), so the tie is
+uninformative; speed points the same way: k ≤ 16 first solved at steps 4,000–5,000 without
+injection (like L6, 3,000–7,000), 6,000–11,000 with the linear map, 9,000–10,000 with additive
+injection.
+
 ## Protocol (Sanford et al.'s, adopted for Steps 3 and 4)
 
 One model per (architecture, seed), trained on k uniform in 0 … k_max with k as a prefix token;
@@ -292,13 +310,56 @@ The report (`--validation`) also gives the three variants next to L6 (largest k 
 accuracy per k), their loop stats at the end per iteration, the largest RMS ratio seen at any
 evaluation (looped runs log `loop/rms_ratio` and `loop/cos_e` at every evaluation) and the loss
 spikes (`loss_spikes` in `result.json`: logged 100-step windows after step 1,000 whose mean loss
-is more than 20% above the previous window's, with the largest single-step loss,
-`train/loss_max`).
+is more than 20% **and** more than 0.05 nats above the previous window's, with the largest
+single-step loss, `train/loss_max`). "Still decreasing" needs a drop over the last 2,000 steps of
+more than 1% **and** more than 0.01 nats. (Without the absolute floors, both fired on noise at
+losses near 1e-4: 129–155 "spikes" per run. The report recomputes both from `metrics.jsonl`, so
+the floors apply to finished runs.)
 
 ```bash
 VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford \
     slurm/phop_grid.sh L4 L5 L6 loop1x6 loop1x6_noinj loop1x6_lin
 python -m looped_lm.phop.grid report --out_dir checkpoints/phop_sanford --validation
+```
+
+**Result (`checkpoints/phop_sanford`): passes, and the sanity flag fires.** Every run of every
+model solved every k ≤ 16 (all 18 runs; 6–8.5 ms per step, 7–15 minutes per run):
+
+| k | 4 | 8 | 12 | 16 | k ≤ 16 first solved |
+|---|---|---|---|---|---|
+| L4, ours (mean of 3) | 1.000 | 1.000 | 1.000 | 0.992 | steps 9,000–13,000 |
+| L4, Sanford | 0.985 | 0.784 | 0.533 | 0.388 | |
+| L5, ours | 1.000 | 1.000 | 1.000 | 1.000 | 3,000–5,000 |
+| L5, Sanford | 0.997 | 0.963 | 0.782 | 0.586 | |
+| L6, ours | 1.000 | 1.000 | 1.000 | 1.000 | 3,000–7,000 |
+| L6, Sanford | 0.998 | 0.994 | 0.988 | 0.938 | |
+
+No real loss spikes and no run still decreasing (with the floors). L4 and L5 solve beyond their
+bounds (7 and 15) on every seed. Nothing proven is contradicted (2^(d−1) − 1 is what pointer
+doubling is shown to reach; the lower bound is conditional and asymptotic), but the depth law the
+grid is meant to test does not show at this N. Two explanations: (1) a window strategy: on 4
+symbols each hop goes back about 3 positions, the 16th lands 46 ± 10 back (97% within 64), and a
+model with relative (RoPE) attention could read a window of recent symbols and look the answer up;
+(2) Sanford et al.'s models were held back (dropout 0.1, learned absolute positions, linear decay
+to 0, 3.2M sequences — about what our L4 needed to solve k ≤ 16). **The grid waits** for:
+
+1. **the ladder below L4** in the validation setting (L1, L2, L3, 3 seeds): if L2 or L3 solve k = 16
+   too, this N and alphabet cannot test the law;
+2. **accuracy per landing distance** (`phop/probe.py`): per k and per 10-position bin of
+   i − findᵏ(i); a window model loses accuracy beyond its window, a pointer-following one does not;
+3. **a long-hop OOD set** (`sampler skewed`, symbol weights 0.45/0.45/0.05/0.05, no repeated
+   neighbours, the same N and k): chains through the rare symbols jump far back (8.7% of the k = 16
+   targets land more than 60 positions back, against about 3% in distribution; the mean distance
+   is shorter, 35 against 46, since the frequent pair alternates). If L6 fails it too, the test is
+   inconclusive (the shift itself is to blame). `probe.py` evaluates both sets.
+
+If 2–3 point to a window strategy, the task is redesigned with a larger alphabet before the grid
+(the hop distance grows with the alphabet, so distance and hop count can be varied
+independently).
+
+```bash
+VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford slurm/phop_grid.sh L1 L2 L3
+python -m looped_lm.phop.probe checkpoints/phop_sanford/{L4,L5,L6,loop1x6_noinj}_s{0,1,2}/ckpt_latest.pt
 ```
 
 ## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
@@ -309,7 +370,7 @@ all three); one GPU job per (model, seed). The step budget (50,000 in `grid.COMM
 Step 3.
 
 ```bash
-V=_noinj   # the suffix chosen at Step 3: "" (additive), _noinj or _lin
+V=_noinj   # the suffix chosen at Step 3 (no injection, by the rule)
 slurm/phop_grid.sh L1 L2 L3 L4 L5 L6 L7 L8 $(for n in 2 3 4 5 6 7 8; do echo loop1x${n}${V}; done)
 python -m looped_lm.phop.grid report --out_dir checkpoints/phop --looped "${V}" --json phop_grid.json
 ```
@@ -333,9 +394,13 @@ cos(s, e) after the last iteration, at init and at the end.
   the same weights; the loss covers exactly the positions with a target; target `last` reports
   `acc_last`; `summarize` (steps to the thresholds, loss trend) and early stop;
 - mixed k: the k token then the symbols, k uniform, targets −1 at the k token and hopₖ (as `hops`)
-  after it, pure functions of (split, seed, index), `saunshi` refused; a mixed-k run's vocabulary
-  and positions, acc_k{k} equal to a direct count, `acc_per_k`, `largest_k_solved` (stops at the
-  first k below 0.9), `first_step_solved_k`, `loop_stats.json` at init and at the end;
+  after it, pure functions of (split, seed, index), `saunshi` refused; `skewed` has no repeated
+  neighbours, rare symbols rare, bad weights refused, and `find_mixed`'s pointers give its targets;
+  a mixed-k run's vocabulary and positions, acc_k{k} equal to a direct count, `acc_per_k`,
+  `largest_k_solved` (stops at the first k below 0.9), `first_step_solved_k`, `loop_stats.json` at
+  init and at the end (and `loop/rms_ratio` at every evaluation); the probe's accuracy per k equals
+  the training evaluation's on the same set, and its distance bins add up; loss spikes need the
+  absolute rise (a doubling at 1e-3 is not one);
 - linear injection: W = [I, I] / 2 at init, not weight-decayed, 2d² more parameters, in the saved
   config; the forward pass equals the loop written out; `loop_states`; with additive injection the
   state is about i × e at init, and `loop_stats` reports it;

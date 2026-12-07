@@ -205,34 +205,42 @@ def make_optimizer(model, cfg: PhopTrainConfig):
 SPIKE_RISE = 0.2  # a loss spike: a logged window whose mean loss is > 20% above the previous window's
 
 
+SPIKE_FLOOR = 0.05  # ... and by more than 0.05 nats (relative rises on losses near 0 are noise)
+DECREASE_FLOOR = 0.01  # "still decreasing": relative drop > 1% and absolute drop > 0.01 nats
+
+
 def loss_spikes(rows: list, after: int = 1000) -> list:
     """[(step, window mean, previous window mean, largest single-step loss)] of the logged windows
-    after step `after` whose mean training loss rose by more than SPIKE_RISE over the previous one."""
+    after step `after` whose mean training loss rose by more than SPIKE_RISE and by more than
+    SPIKE_FLOOR nats over the previous one."""
     train = [r for r in rows if "train/loss" in r]
     return [(b["step"], b["train/loss"], a["train/loss"], b.get("train/loss_max"))
             for a, b in zip(train, train[1:])
-            if b["step"] > after and b["train/loss"] > (1 + SPIKE_RISE) * a["train/loss"]]
+            if b["step"] > after and b["train/loss"] > (1 + SPIKE_RISE) * a["train/loss"]
+            and b["train/loss"] - a["train/loss"] > SPIKE_FLOOR]
 
 
 def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) -> dict:
     """result.json from the logged rows: the final evaluation, the first steps at which the run's
     metric reached success_threshold and stop_threshold, its maximum, and whether the training loss
     was still decreasing at the end (mean of the logged train/loss over the last 2,000 steps against
-    the 2,000 before: loss_rel_drop, decreasing if > 1%)."""
+    the 2,000 before: loss_rel_drop and loss_abs_drop, decreasing if > 1% and > DECREASE_FLOOR
+    nats)."""
     metric = "eval/acc_last" if cfg.target == "last" else "eval/acc_all"
     evals = [r for r in rows if metric in r]
     first = lambda thr: next((r["step"] for r in evals if r[metric] >= thr), None)  # noqa: E731
     train = [(r["step"], r["train/loss"]) for r in rows if "train/loss" in r]
     last = [l for s, l in train if s > end_step - 2000]
     prev = [l for s, l in train if end_step - 4000 < s <= end_step - 2000]
-    drop = (statistics.mean(prev) - statistics.mean(last)) / statistics.mean(prev) if last and prev else None
+    absdrop = statistics.mean(prev) - statistics.mean(last) if last and prev else None
+    drop = absdrop / statistics.mean(prev) if absdrop is not None else None
     final = evals[-1] if evals else {}
     res = {"run": cfg.run_name, "p": cfg.p, "metric": metric, "final": final.get(metric),
            "final_eval": final, "max": max((r[metric] for r in evals), default=None),
            "success": bool(final and final[metric] >= cfg.success_threshold),
            "steps_to_success": first(cfg.success_threshold), "steps_to_stop_threshold": first(cfg.stop_threshold),
-           "end_step": end_step, "stopped_early": stopped, "loss_rel_drop": drop,
-           "loss_decreasing": bool(drop is not None and drop > 0.01)}
+           "end_step": end_step, "stopped_early": stopped, "loss_rel_drop": drop, "loss_abs_drop": absdrop,
+           "loss_decreasing": bool(drop is not None and drop > 0.01 and absdrop > DECREASE_FLOOR)}
     if cfg.k_max >= 0 and final:
         # mixed k: per-k accuracy, the largest k solved (every k' <= k at >= success_threshold), and
         # for each k the first evaluation step at which the largest k solved was >= k
