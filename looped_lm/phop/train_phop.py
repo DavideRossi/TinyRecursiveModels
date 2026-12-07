@@ -1,7 +1,16 @@
-"""Train a looped LM on p-hop induction from scratch (README.md): per-position targets, one p per run.
+"""Train a looped LM on p-hop induction from scratch (README.md): per-position targets, one p per
+run, or a uniform mixture of k in 0 ... k_max with k given as a prefix token (--k_max, Sanford et
+al.'s protocol).
 
     python -m looped_lm.phop.train_phop --run_name NAME --p 16 [--target all|last] [--sampler norepeat|saunshi]
         [--train_size N] [--steps 20000] [--core_layers L --n_loops n --input_injection true|false] ...
+    python -m looped_lm.phop.train_phop --run_name NAME --k_max 16 --length 98 ...
+
+Mixed k: the loss and the predictions use the alphabet's logits only; the evaluation adds the
+accuracy per k (acc_k{k}), and result.json the final accuracy per k, the largest k solved (every
+k' <= k at >= success_threshold) and when each k was first solved. Looped models (n_loops > 1)
+write loop_stats.json: RMS of the core's state after each iteration and its cosine with the
+injected e, at initialization and at the end.
 
 Every position whose hop is defined has a target (target "all"; "last": the last position only);
 the model reads the symbols and predicts hop_p at each position with its (tied) head over the
@@ -31,6 +40,7 @@ from ..train import _add_fields, lr_at, param_groups
 from .data import PhopConfig, batch, train_indices
 
 EVAL_SEED = 12345  # the held-out set: split "eval", this seed, indices 0 ... eval_samples - 1
+LOOP_STATS_SAMPLES = 64  # held-out sequences for loop_stats (looped models: at init and at the end)
 OPTIMIZERS = ("adafactor", "adamw")
 
 
@@ -44,6 +54,7 @@ class PhopTrainConfig:
     sampler: str = "norepeat"
     target: str = "all"
     train_size: int = 0                  # 0: every sample new; else a finite training set, cycled
+    k_max: int = -1                      # >= 0: mixed k in 0 ... k_max with a k token (Sanford et al.); p unused
     seed: int = 0                        # model initialization and training stream
     batch_size: int = 256
     steps: int = 20000                   # the cap (and the length of the cosine schedule)
@@ -54,6 +65,8 @@ class PhopTrainConfig:
     adafactor_scale: bool = False        # false: each step is lr (per element, after normalization);
     #                                      true: torch's default, lr x max(1e-3, RMS(parameter))
     weight_decay: float = 0.0
+    beta1: float = 0.9                   # AdamW
+    beta2: float = 0.999
     grad_clip: float = 1.0
     eval_interval: int = 500
     eval_samples: int = 4096
@@ -78,7 +91,7 @@ class PhopTrainConfig:
 
     def data(self) -> PhopConfig:
         return PhopConfig(p=self.p, alphabet=self.alphabet, length=self.length, sampler=self.sampler,
-                          target=self.target, train_size=self.train_size)
+                          target=self.target, train_size=self.train_size, k_max=self.k_max)
 
 
 class PhopStream(IterableDataset):
@@ -98,29 +111,38 @@ class PhopStream(IterableDataset):
             j += nw
 
 
-def loss_on(model, x: torch.Tensor, y: torch.Tensor):
-    """Cross-entropy over the positions with a target (y >= 0), and the logits [B, n, alphabet]."""
-    logits = model.head(model(x)).float()
+def loss_on(model, x: torch.Tensor, y: torch.Tensor, classes: int = None):
+    """Cross-entropy over the positions with a target (y >= 0), and the logits [B, n, classes]: the
+    first `classes` logits (the alphabet; the k tokens of mixed k are never predicted)."""
+    logits = model.head(model(x)).float()[..., :classes]
     m = y >= 0
     return F.cross_entropy(logits[m], y[m]), logits
 
 
 @torch.no_grad()
-def evaluate(model, eval_x: torch.Tensor, eval_y: torch.Tensor, device, amp: bool, bs: int = 512) -> dict:
+def evaluate(model, eval_x: torch.Tensor, eval_y: torch.Tensor, device, amp: bool, bs: int = 512,
+             classes: int = None, k_max: int = -1) -> dict:
     """acc_all / loss_all over every position with a defined hop, acc_last / loss_last at the last
-    position (where defined)."""
+    position (where defined); mixed k (k_max >= 0, k = first token - classes): also acc_k{k} and
+    n_k{k} over the defined positions of the sequences with that k (Sanford et al.'s per-k metric)."""
     was = model.training
     model.eval()
     ok_all = n_all = ok_last = n_last = 0
     loss_all = loss_last = 0.0
+    ok_k = torch.zeros(max(k_max + 1, 0), dtype=torch.long)
+    n_k = torch.zeros_like(ok_k)
     for i in range(0, len(eval_x), bs):
         x, y = eval_x[i:i + bs].to(device), eval_y[i:i + bs].to(device)
         with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
-            logits = model.head(model(x)).float()
+            logits = model.head(model(x)).float()[..., :classes]
         m = y >= 0
         pred = logits.argmax(-1)
         ok_all += int((pred[m] == y[m]).sum())
         n_all += int(m.sum())
+        if k_max >= 0:
+            k = (x[:, 0] - classes).cpu()
+            ok_k.index_add_(0, k, ((pred == y) & m).sum(1).cpu())
+            n_k.index_add_(0, k, m.sum(1).cpu())
         loss_all += float(F.cross_entropy(logits[m], y[m], reduction="sum"))
         ml = m[:, -1]
         ok_last += int((pred[ml, -1] == y[ml, -1]).sum())
@@ -128,9 +150,44 @@ def evaluate(model, eval_x: torch.Tensor, eval_y: torch.Tensor, device, amp: boo
         if ml.any():
             loss_last += float(F.cross_entropy(logits[ml, -1], y[ml, -1], reduction="sum"))
     model.train(was)
-    return {"eval/acc_all": ok_all / max(n_all, 1), "eval/acc_last": ok_last / max(n_last, 1),
-            "eval/loss_all": loss_all / max(n_all, 1), "eval/loss_last": loss_last / max(n_last, 1),
-            "eval/n_all": n_all, "eval/n_last": n_last}
+    out = {"eval/acc_all": ok_all / max(n_all, 1), "eval/acc_last": ok_last / max(n_last, 1),
+           "eval/loss_all": loss_all / max(n_all, 1), "eval/loss_last": loss_last / max(n_last, 1),
+           "eval/n_all": n_all, "eval/n_last": n_last}
+    for k in range(k_max + 1):
+        out[f"eval/acc_k{k}"] = int(ok_k[k]) / max(int(n_k[k]), 1)
+        out[f"eval/n_k{k}"] = int(n_k[k])
+    return out
+
+
+def per_k(ev: dict, k_max: int) -> list:
+    """[acc_k0, acc_k1, ...] from an evaluation row."""
+    return [ev[f"eval/acc_k{k}"] for k in range(k_max + 1)]
+
+
+def largest_k_solved(accs: list, threshold: float) -> int:
+    """The largest k such that every k' <= k has accuracy >= threshold (-1 if k = 0 fails)."""
+    k = -1
+    while k + 1 < len(accs) and accs[k + 1] >= threshold:
+        k += 1
+    return k
+
+
+@torch.no_grad()
+def loop_stats(model, tokens: torch.Tensor) -> dict:
+    """The core's states: for each iteration i, RMS(s_i), RMS(s_i) / RMS(e) and the mean cosine
+    (per token) between s_i and e (e: the prelude's output, the injected input). With additive
+    injection s_i holds i copies of e; with none or a linear map it does not."""
+    was = model.training
+    model.eval()
+    e, states = model.loop_states(tokens)
+    rms = lambda t: float(t.float().pow(2).mean().sqrt())  # noqa: E731
+    out = {"rms_e": rms(e), "rms": [], "rms_ratio": [], "cos_e": []}
+    for s in states:
+        out["rms"].append(rms(s))
+        out["rms_ratio"].append(rms(s) / rms(e))
+        out["cos_e"].append(float(F.cosine_similarity(s.float(), e.float(), dim=-1).mean()))
+    model.train(was)
+    return out
 
 
 def make_optimizer(model, cfg: PhopTrainConfig):
@@ -141,8 +198,20 @@ def make_optimizer(model, cfg: PhopTrainConfig):
         eps = (None, 1e-3) if cfg.adafactor_scale else (None, 1.0)
         return torch.optim.Adafactor(model.parameters(), lr=cfg.lr, eps=eps, weight_decay=cfg.weight_decay)
     if cfg.optimizer == "adamw":
-        return torch.optim.AdamW(param_groups(model, cfg.weight_decay), lr=cfg.lr, betas=(0.9, 0.95))
+        return torch.optim.AdamW(param_groups(model, cfg.weight_decay), lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
     raise ValueError(f"optimizer must be one of {OPTIMIZERS}, got {cfg.optimizer!r}")
+
+
+SPIKE_RISE = 0.2  # a loss spike: a logged window whose mean loss is > 20% above the previous window's
+
+
+def loss_spikes(rows: list, after: int = 1000) -> list:
+    """[(step, window mean, previous window mean, largest single-step loss)] of the logged windows
+    after step `after` whose mean training loss rose by more than SPIKE_RISE over the previous one."""
+    train = [r for r in rows if "train/loss" in r]
+    return [(b["step"], b["train/loss"], a["train/loss"], b.get("train/loss_max"))
+            for a, b in zip(train, train[1:])
+            if b["step"] > after and b["train/loss"] > (1 + SPIKE_RISE) * a["train/loss"]]
 
 
 def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) -> dict:
@@ -158,12 +227,23 @@ def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) ->
     prev = [l for s, l in train if end_step - 4000 < s <= end_step - 2000]
     drop = (statistics.mean(prev) - statistics.mean(last)) / statistics.mean(prev) if last and prev else None
     final = evals[-1] if evals else {}
-    return {"run": cfg.run_name, "p": cfg.p, "metric": metric, "final": final.get(metric),
-            "final_eval": final, "max": max((r[metric] for r in evals), default=None),
-            "success": bool(final and final[metric] >= cfg.success_threshold),
-            "steps_to_success": first(cfg.success_threshold), "steps_to_stop_threshold": first(cfg.stop_threshold),
-            "end_step": end_step, "stopped_early": stopped, "loss_rel_drop": drop,
-            "loss_decreasing": bool(drop is not None and drop > 0.01)}
+    res = {"run": cfg.run_name, "p": cfg.p, "metric": metric, "final": final.get(metric),
+           "final_eval": final, "max": max((r[metric] for r in evals), default=None),
+           "success": bool(final and final[metric] >= cfg.success_threshold),
+           "steps_to_success": first(cfg.success_threshold), "steps_to_stop_threshold": first(cfg.stop_threshold),
+           "end_step": end_step, "stopped_early": stopped, "loss_rel_drop": drop,
+           "loss_decreasing": bool(drop is not None and drop > 0.01)}
+    if cfg.k_max >= 0 and final:
+        # mixed k: per-k accuracy, the largest k solved (every k' <= k at >= success_threshold), and
+        # for each k the first evaluation step at which the largest k solved was >= k
+        accs = per_k(final, cfg.k_max)
+        res.update({"p": None, "k_max": cfg.k_max, "acc_per_k": accs, "loss_spikes": loss_spikes(rows),
+                    "largest_k_solved": largest_k_solved(accs, cfg.success_threshold),
+                    "success": largest_k_solved(accs, cfg.success_threshold) == cfg.k_max,
+                    "first_step_solved_k": [next((r["step"] for r in evals
+                                                  if largest_k_solved(per_k(r, cfg.k_max), cfg.success_threshold) >= k),
+                                                 None) for k in range(cfg.k_max + 1)]})
+    return res
 
 
 def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = None) -> dict:
@@ -173,8 +253,9 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     interruption in tests. Abort rule: at abort_step (if before the cap), a training loss (mean of
     the last 1,000 steps) within abort_tolerance of ln(alphabet) ends the run, with abort_reason in
     result.json."""
-    model_cfg = dataclasses.replace(model_cfg, vocab_size=cfg.alphabet, max_positions=cfg.length)
     data = cfg.data()
+    model_cfg = dataclasses.replace(model_cfg, vocab_size=data.vocab_size, max_positions=data.seq_len)
+    classes = cfg.alphabet
     bench = cfg.bench_steps > 0
     result_path = os.path.join(cfg.run_dir, "result.json")
     if not bench and os.path.exists(result_path):
@@ -204,6 +285,11 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     if not bench:
         ex, ey = batch(dataclasses.replace(data, target="all"), "eval", EVAL_SEED, range(cfg.eval_samples))
         eval_x, eval_y = torch.from_numpy(ex), torch.from_numpy(ey)
+    stats_path = os.path.join(cfg.run_dir, "loop_stats.json")
+    looped = model_cfg.n_loops > 1 and not bench
+    if looped and step == 0:  # the core's states at initialization (README: injection)
+        with open(stats_path, "w") as f:
+            json.dump({"init": loop_stats(model, eval_x[:LOOP_STATS_SAMPLES].to(device))}, f, indent=1)
     fwd = torch.compile(model) if cfg.compile and device.type == "cuda" else model
     loader = DataLoader(PhopStream(data, cfg.seed, cfg.batch_size, step), batch_size=None,
                         num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
@@ -234,7 +320,7 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
         for g in opt.param_groups:
             g["lr"] = lr_at(step, cfg)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-            loss, _ = loss_on(fwd, x, y)
+            loss, _ = loss_on(fwd, x, y, classes)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -246,13 +332,18 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
         if bench:
             continue
         if step % cfg.log_interval == 0:
-            log({"step": step, "train/loss": sum(losses) / len(losses), "lr": lr_at(step - 1, cfg),
-                 "time/step_ms": 1000 * statistics.median(times)})
+            log({"step": step, "train/loss": sum(losses) / len(losses), "train/loss_max": max(losses),
+                 "lr": lr_at(step - 1, cfg), "time/step_ms": 1000 * statistics.median(times)})
             losses, times = [], []
         if step % cfg.eval_interval == 0 or step == cap:
-            r = evaluate(model, eval_x, eval_y, device, amp)
+            r = evaluate(model, eval_x, eval_y, device, amp, classes=classes, k_max=cfg.k_max)
+            if looped:  # the core's states during training (README: injection)
+                ls = loop_stats(model, eval_x[:LOOP_STATS_SAMPLES].to(device))
+                r = {**r, "loop/rms_ratio": ls["rms_ratio"], "loop/cos_e": ls["cos_e"]}
             log({"step": step, **r})
-            print(f"step {step}: acc_all {r['eval/acc_all']:.4f} acc_last {r['eval/acc_last']:.4f}", flush=True)
+            print(f"step {step}: acc_all {r['eval/acc_all']:.4f} acc_last {r['eval/acc_last']:.4f}"
+                  + (f" largest k solved {largest_k_solved(per_k(r, cfg.k_max), cfg.success_threshold)}"
+                     if cfg.k_max >= 0 else ""), flush=True)
             if cfg.stop_logs > 0 and stop["met_step"] is None:
                 stop["run"] = stop["run"] + 1 if r[metric] >= cfg.stop_threshold else 0
                 if stop["run"] >= cfg.stop_logs:
@@ -266,7 +357,7 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
                 abort = (f"training loss {m:.4f} (mean of the last {len(recent)} steps) within "
                          f"{cfg.abort_tolerance:.0%} of chance, ln {cfg.alphabet} = {chance:.4f}, at step {step}")
                 if step % cfg.eval_interval:
-                    log({"step": step, **evaluate(model, eval_x, eval_y, device, amp)})
+                    log({"step": step, **evaluate(model, eval_x, eval_y, device, amp, classes=classes, k_max=cfg.k_max)})
                 log({"step": step, "abort": abort})
                 print(f"aborted: {abort}", flush=True)
                 break
@@ -275,7 +366,7 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
         if stop_after is not None and step >= stop_after:  # a smoke test (or an interruption, in tests)
             save()
             m = statistics.mean(list(recent)[-200:])
-            ev = evaluate(model, eval_x, eval_y, device, amp)
+            ev = evaluate(model, eval_x, eval_y, device, amp, classes=classes, k_max=cfg.k_max)
             smoke = {"step": step, "train_loss_last_200": m, "chance": chance,
                      "left_chance": (chance - m) / chance > cfg.abort_tolerance, "eval": ev,
                      "metric": metric, "passed": ev[metric] >= cfg.success_threshold}
@@ -298,6 +389,21 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     res["abort_reason"] = abort
     res["status"] = ("aborted: inconclusive, investigate (the loss never left chance; not a failed run)" if abort
                      else "completed")
+    if looped:  # and at the end, with the largest RMS ratio seen at any evaluation
+        stats = {}
+        if os.path.exists(stats_path):
+            with open(stats_path) as f:
+                stats = json.load(f)
+        stats["final"] = loop_stats(model, eval_x[:LOOP_STATS_SAMPLES].to(device))
+        seen = [(max(r["loop/rms_ratio"]), r["step"]) for r in rows if "loop/rms_ratio" in r]
+        if seen:
+            stats["max_rms_ratio"], stats["max_rms_ratio_step"] = max(seen)
+        with open(stats_path, "w") as f:
+            json.dump(stats, f, indent=1)
+        res["loop_stats"] = stats
+    if cfg.k_max >= 0:
+        print("accuracy per k: " + " ".join(f"{a:.3f}" for a in res["acc_per_k"])
+              + f"; largest k solved {res['largest_k_solved']}", flush=True)
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)
     print(f"{cfg.run_name}: final {res['final']:.4f}, success {res['success']}, end step {step}"

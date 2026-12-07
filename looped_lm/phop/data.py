@@ -17,7 +17,14 @@ seeded by those alone. Samplers:
     norepeat: x_1 uniform, then each symbol uniform among the others (Sanford et al.)
     saunshi:  norepeat, drawn again until hop_p at the last position is defined (an approximation
               of Saunshi et al.'s construction, which places a p-hop chain and fills around it)
+              (despite the name, not Saunshi et al.'s construction, which plants the chain among
+              filler tokens: README.md)
 Targets: "all", hop_p at every position (undefined: -1); "last", at the last position only.
+
+Mixed k (k_max >= 0; Sanford et al.'s protocol): each sample draws k uniformly from 0 ... k_max
+(from its generator, before its symbols) and is the token alphabet + k followed by `length`
+symbols (norepeat); the targets are -1 at the k token and hop_k of each symbol after it. The
+vocabulary is alphabet + k_max + 1; a sample's k is its first token - alphabet.
 """
 import dataclasses
 from typing import Tuple
@@ -38,6 +45,7 @@ class PhopConfig:
     sampler: str = "norepeat"
     target: str = "all"
     train_size: int = 0  # 0: every training sample new; else the training set is indices 0 ... train_size - 1
+    k_max: int = -1      # >= 0: mixed k (k uniform in 0 ... k_max, given as a prefix token; p unused)
 
     def __post_init__(self):
         if self.p < 0 or self.alphabet < 2 or self.length < 2:
@@ -46,6 +54,21 @@ class PhopConfig:
             raise ValueError(f"sampler in {SAMPLERS}, target in {TARGETS}")
         if self.train_size < 0:
             raise ValueError("train_size must be >= 0")
+        if self.mixed and self.sampler != "norepeat":
+            raise ValueError("mixed k (k_max >= 0) uses the norepeat sampler")
+
+    @property
+    def mixed(self) -> bool:
+        return self.k_max >= 0
+
+    @property
+    def vocab_size(self) -> int:
+        return self.alphabet + (self.k_max + 1 if self.mixed else 0)
+
+    @property
+    def seq_len(self) -> int:
+        """Tokens per sample: the symbols, and the k token in mixed mode."""
+        return self.length + (1 if self.mixed else 0)
 
 
 def find1(x: np.ndarray) -> np.ndarray:
@@ -71,6 +94,17 @@ def hops(x: np.ndarray, p: int) -> Tuple[np.ndarray, np.ndarray]:
     return ptr, np.where(ptr >= 0, np.take_along_axis(x, np.maximum(ptr, 0), axis=1), -1)
 
 
+def hops_mixed(x: np.ndarray, ks: np.ndarray) -> np.ndarray:
+    """hop_k of each sequence of x [B, n] at its own k (ks [B]); -1 where undefined."""
+    f = find1(x)
+    ptr = np.broadcast_to(np.arange(x.shape[1]), x.shape).copy()
+    ks = np.asarray(ks)
+    for step in range(int(ks.max(initial=0))):
+        nxt = np.where(ptr >= 0, np.take_along_axis(f, np.maximum(ptr, 0), axis=1), -1)
+        ptr = np.where((ks > step)[:, None], nxt, ptr)
+    return np.where(ptr >= 0, np.take_along_axis(x, np.maximum(ptr, 0), axis=1), -1)
+
+
 def _rng(split: str, seed: int, index: int) -> np.random.Generator:
     return np.random.default_rng(np.random.SeedSequence([7000 + SPLITS[split], int(seed), int(index)]))
 
@@ -90,8 +124,17 @@ def batch(cfg: PhopConfig, split: str, seed: int, indices) -> Tuple[np.ndarray, 
     """(symbols [B, n], targets [B, n]) of the samples with these indices: the target is hop_p, -1
     where undefined, and with target "last" -1 everywhere but the last position. Each sample's
     draws come from its own generator; saunshi draws a sample again (from that generator) until its
-    last position's hop is defined, so a sample is the same whatever batch it is in."""
+    last position's hop is defined, so a sample is the same whatever batch it is in. Mixed k: the
+    tokens [B, 1 + n] start with the k token (module docstring)."""
     rngs = [_rng(split, seed, i) for i in indices]
+    if cfg.mixed:
+        ks = np.array([r.integers(cfg.k_max + 1) for r in rngs], dtype=np.int64)
+        x = np.stack([_norepeat(r, cfg) for r in rngs])
+        y = hops_mixed(x, ks)
+        if cfg.target == "last":
+            y[:, :-1] = -1
+        pre = np.full((len(ks), 1), -1, dtype=np.int64)
+        return np.concatenate([(cfg.alphabet + ks)[:, None], x], 1), np.concatenate([pre, y], 1)
     x = np.stack([_norepeat(r, cfg) for r in rngs])
     f, y = hops(x, cfg.p)
     if cfg.sampler == "saunshi":

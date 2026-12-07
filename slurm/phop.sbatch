@@ -3,7 +3,7 @@
 # container on one GPU. Submit from the repo root:
 #
 #   sbatch -J phop_val_6x1 slurm/phop.sbatch train_phop --run_name val_6x1_p16 --p 16 ...
-#   sbatch -J phop_L4_p8 slurm/phop.sbatch grid run L4 8
+#   sbatch -J phop_L4_s0 slurm/phop.sbatch grid run L4 --seeds 0 --validation   (or slurm/phop_grid.sh)
 #
 # Logs go to slurm/logs/<job name>_<job id>.out.
 #SBATCH --job-name=phop

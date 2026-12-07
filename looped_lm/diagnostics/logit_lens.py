@@ -50,8 +50,8 @@ def lens_top(model, tokens: torch.Tensor, rows: torch.Tensor, pos: torch.Tensor)
         read(e)
     x = e
     for i in range(model.config.n_loops):
-        if i and model.config.input_injection:
-            x = x + e
+        if i:
+            x = model.inject_input(x, e)
         for block in model.core:
             x = block(x, cos, sin)
             read(x)

@@ -234,35 +234,152 @@ def test_adafactor_step_abort_and_smoke():
         assert not os.path.exists(os.path.join(d, "sm", "result.json"))
 
 
-def test_grid_rule_names_and_report():
-    """The two ladders (every effective depth 2-8 has a fixed and a looped model), run names, the
-    predicted thresholds 2 ... 7 for p = 1 ... 32, the skip-larger-p rule (all seeds failed or skipped
-    at the previous p, not before), and a report over hand-written results."""
-    assert [grid.effective_depth(f"L{L}") for L in range(1, 9)] == list(range(1, 9))
-    assert [grid.effective_depth(f"loop1x{n}") for n in range(2, 9)] == list(range(2, 9))
-    assert [grid.threshold(p) for p in grid.P_VALUES] == [2, 3, 4, 5, 6, 7]
-    opts = grid.options("loop1x4", 8, 2, "/tmp/x")
-    cfg, mc = parse_args(opts)
-    assert (mc.core_layers, mc.n_loops, mc.input_injection, mc.width, mc.num_heads, mc.mlp_hidden) == (1, 4, True, 128, 8, 512)
-    assert (cfg.p, cfg.seed, cfg.steps, cfg.optimizer, cfg.lr, cfg.warmup_steps, cfg.target) == \
-        (8, 2, 20000, "adafactor", 1e-3, 2000, "all") and cfg.run_name == "loop1x4_p8_s2"
+def test_mixed_k_data():
+    """Mixed k (Sanford et al.'s protocol): each sample is its k token then the symbols; k is uniform
+    in 0 ... k_max; the targets are -1 at the k token and hop_k of the symbols (as hops at that k);
+    a sample is a pure function of (split, seed, index), the same alone and in any batch."""
+    c = PhopConfig(k_max=6, length=40)
+    assert (c.vocab_size, c.seq_len) == (11, 41)
+    x, y = batch(c, "train", 3, range(600))
+    ks = x[:, 0] - 4
+    assert x.shape == y.shape == (600, 41) and ks.min() == 0 and ks.max() == 6
+    assert np.bincount(ks).min() > 600 / 7 * 0.6  # every k present, about uniformly
+    assert (y[:, 0] == -1).all() and (x[:, 1:] < 4).all() and (x[:, 2:] != x[:, 1:-1]).all()
+    for b in range(0, 600, 37):
+        assert (y[b, 1:] == hops(x[b:b + 1, 1:], int(ks[b]))[1][0]).all()
+    x2, y2 = batch(c, "train", 3, [5, 1])
+    assert (x2[0] == x[5]).all() and (y2[1] == y[1]).all() and (sample(c, "train", 3, 5) == x[5]).all()
+    assert not (batch(c, "eval", 3, [5])[0][0] == x[5]).all()
+    try:
+        PhopConfig(k_max=4, sampler="saunshi")
+        raise AssertionError("saunshi with mixed k must be refused")
+    except ValueError:
+        pass
+
+
+def test_linear_injection_and_loop_states():
+    """injection "linear": W [s ; e] with W = [I, I] / 2 at init, excluded from weight decay, 2 d^2
+    more parameters, saved in the config (and "add" absent at its default); the forward pass equals
+    the loop written out; loop_states returns e and one state per iteration, and with additive
+    injection s_i - (i-1) e stays small at init (the copies of e accumulate); loop_stats reports it."""
+    from looped_lm.phop.train_phop import loop_stats
+    from looped_lm.train import param_groups
+    base = dict(vocab_size=8, width=16, num_heads=2, head_dim=8, mlp_hidden=32, core_layers=1, n_loops=3, max_positions=32)
+    lin = ModelConfig(**base, injection="linear")
+    assert lin.to_dict()["injection"] == "linear" and "injection" not in ModelConfig(**base).to_dict()
+    assert not ModelConfig(**dict(base, n_loops=1), injection="linear").linear_injection
+    torch.manual_seed(0)
+    m = LoopedLM(lin)
+    assert m.num_params() == lin.expected_num_params() == LoopedLM(ModelConfig(**base)).num_params() + 2 * 16 * 16
+    eye = torch.eye(16)
+    assert torch.equal(m.inject.weight, torch.cat([eye, eye], 1) / 2)
+    decayed = {id(p) for p in param_groups(m, 0.1)[0]["params"]}
+    assert id(m.inject.weight) not in decayed
+    tok = torch.randint(0, 8, (2, 10))
+    with torch.no_grad():
+        cos, sin = m.rotary(10)
+        e = m.embed(tok)
+        x = m.core[0](e, cos, sin)
+        for _ in range(2):
+            x = m.core[0](m.inject(torch.cat([x, e], -1)), cos, sin)
+        assert torch.allclose(m(tok), m.final_norm(x), atol=1e-6)
+        e2, states = m.loop_states(tok)
+        assert torch.equal(e2, e) and len(states) == 3 and torch.allclose(states[-1], x, atol=1e-6)
+        add = LoopedLM(ModelConfig(**dict(base, n_loops=4)))
+        e, states = add.loop_states(tok)
+        for i, s in enumerate(states, 1):  # i copies of e, plus the core's small output at init
+            assert (s - i * e).pow(2).mean().sqrt() < 0.2 * i * e.pow(2).mean().sqrt()
+    st = loop_stats(add, tok)
+    assert len(st["rms"]) == 4 and 3.5 < st["rms_ratio"][-1] < 4.5 and st["cos_e"][-1] > 0.95
+
+
+def test_mixed_k_training_and_per_k_metrics():
+    """A mixed-k run: the model's vocabulary holds the k tokens and its positions the prefix; the
+    loss and predictions use the alphabet's logits only; the evaluation reports acc_k{k} matching
+    a direct count; result.json has acc_per_k, largest_k_solved and first_step_solved_k; a looped
+    run writes loop_stats.json at init and at the end. largest_k_solved stops at the first k below
+    the threshold."""
+    from looped_lm.phop.train_phop import evaluate, largest_k_solved, loss_spikes
+    assert largest_k_solved([1, .95, .91, .5, .99], 0.9) == 2 and largest_k_solved([.5, 1], 0.9) == -1
+    assert largest_k_solved([1, 1, 1], 0.9) == 2
+    logged = [{"step": s, "train/loss": v, "train/loss_max": 2 * v}
+              for s, v in [(900, 1.0), (1000, 2.0), (1100, 0.5), (1200, 0.59), (1300, 0.61), (1400, 0.9)]]
+    assert loss_spikes(logged) == [(1400, 0.9, 0.61, 1.8)]  # after step 1000, > 20% above the previous window
     with tempfile.TemporaryDirectory() as d:
-        def put(model, p, s, success, extra=None):
-            os.makedirs(os.path.join(d, grid.run_name(model, p, s)), exist_ok=True)
-            with open(os.path.join(d, grid.run_name(model, p, s), "result.json"), "w") as f:
-                json.dump(dict({"success": success, "final": 0.95 if success else 0.4, "steps_to_success": 3000,
-                                "loss_decreasing": True, "loss_rel_drop": 0.05}, **(extra or {})), f)
-        assert not grid.should_skip(d, "L2", 1)
-        for s in grid.SEEDS:
-            put("L2", 1, s, s == 0)
-        assert not grid.should_skip(d, "L2", 2)  # one seed succeeded at p = 1
-        for s in grid.SEEDS:
-            put("L2", 2, s, False)
-        assert grid.should_skip(d, "L2", 4)
-        grid.run("L2", 4, grid.SEEDS, d)  # writes skip.json, trains nothing
-        assert all(grid.status(d, "L2", 4, s) == "skipped" for s in grid.SEEDS) and grid.should_skip(d, "L2", 8)
-        summary = grid.report(d)
-        assert summary["L2"]["largest_p_any_seed"] == 1 and summary["L2"]["largest_p_solved"] == 0
+        cfg, mc = parse_args(TINY + ["--run_name", "m", "--out_dir", d, "--k_max", "3", "--steps", "20",
+                                     "--n_loops", "2", "--core_layers", "1", "--optimizer", "adamw", "--lr", "3e-3"])
+        res = train_phop(cfg, mc)
+        assert len(res["acc_per_k"]) == 4 and -1 <= res["largest_k_solved"] <= 3 and len(res["first_step_solved_k"]) == 4
+        model_cfg = json.load(open(os.path.join(d, "m", "config.json")))["model"]
+        assert (model_cfg["vocab_size"], model_cfg["max_positions"]) == (8, 33)
+        stats = json.load(open(os.path.join(d, "m", "loop_stats.json")))
+        assert set(stats) == {"init", "final", "max_rms_ratio", "max_rms_ratio_step"} and len(stats["final"]["rms"]) == 2
+        assert res["loop_stats"] == stats and isinstance(res["loss_spikes"], list)
+        rows = [json.loads(line) for line in open(os.path.join(d, "m", "metrics.jsonl"))]
+        seen = [max(r["loop/rms_ratio"]) for r in rows if "loop/rms_ratio" in r]
+        assert len(seen) == 2 and stats["max_rms_ratio"] == max(seen)  # evaluations at steps 10 and 20
+        assert all("train/loss_max" in r for r in rows if "train/loss" in r)
+        ck = torch.load(os.path.join(d, "m", "ckpt_latest.pt"), weights_only=False)
+    model = LoopedLM(ModelConfig.from_dict(ck["model_config"]))
+    model.load_state_dict(ck["model"])
+    x, y = batch(cfg.data(), "eval", 1, range(64))
+    x, y = torch.from_numpy(x), torch.from_numpy(y)
+    ev = evaluate(model, x, y, "cpu", False, classes=4, k_max=3)
+    with torch.no_grad():
+        full = model.head(model(x))
+        pred = full[..., :4].argmax(-1)
+    assert full.shape[-1] == 8
+    for k in range(4):
+        rows = x[:, 0] == 4 + k
+        m = (y >= 0) & rows[:, None]
+        assert ev[f"eval/n_k{k}"] == int(m.sum())
+        assert abs(ev[f"eval/acc_k{k}"] - float((pred[m] == y[m]).float().mean())) < 1e-6  # float32 mean
+
+
+def test_grid_models_options_and_report():
+    """The ladders (every effective depth 2-8 has a fixed model and looped ones in three injection
+    variants), the bound 2^(d-1) - 1, a run's options (COMMON, the validation preset, overrides),
+    and the report over hand-written results: largest k per seed, beyond-bound flags, the
+    validation against Sanford et al. (one-sided, tolerance 0.05)."""
+    assert [grid.effective_depth(f"L{L}") for L in range(1, 9)] == list(range(1, 9))
+    for suffix in ("", "_noinj", "_lin"):
+        assert [grid.effective_depth(f"loop1x{n}{suffix}") for n in range(2, 9)] == list(range(2, 9))
+    assert [grid.bound(d) for d in (2, 4, 5, 6, 7)] == [1, 7, 15, 31, 63]
+    cfg, mc = parse_args(grid.options("loop1x6_lin", 2, "/tmp/x"))
+    assert (mc.core_layers, mc.n_loops, mc.injection, mc.width, mc.num_heads, mc.head_dim, mc.mlp_hidden) == \
+        (1, 6, "linear", 128, 4, 32, 512)
+    assert (cfg.k_max, cfg.length, cfg.optimizer, cfg.lr, cfg.beta2, cfg.weight_decay, cfg.warmup_steps,
+            cfg.min_lr_ratio, cfg.steps, cfg.stop_logs, cfg.seed, cfg.run_name) == \
+        (32, 256, "adamw", 3e-4, 0.999, 0.01, 1000, 0.1, 50000, 0, 2, "loop1x6_lin_s2")
+    _, mc = parse_args(grid.options("loop1x6_noinj", 0, "/tmp/x"))
+    assert not mc.input_injection
+    cfg, _ = parse_args(grid.options("L4", 0, "/tmp/x") + grid.VALIDATION)
+    assert (cfg.k_max, cfg.length, cfg.steps) == (16, 98, 50000)
+    assert grid.SANFORD[4][4] == 0.985 and grid.SANFORD[6][16] == 0.938
+    with tempfile.TemporaryDirectory() as d:
+        def put(model, s, accs):
+            os.makedirs(os.path.join(d, grid.run_name(model, s)), exist_ok=True)
+            from looped_lm.phop.train_phop import largest_k_solved
+            with open(os.path.join(d, grid.run_name(model, s), "result.json"), "w") as f:
+                json.dump({"acc_per_k": accs, "largest_k_solved": largest_k_solved(accs, 0.9),
+                           "loss_decreasing": False, "loss_rel_drop": 0.0}, f)
+        for s in range(3):
+            put("L4", s, [min(1.0, a + 0.01) for a in grid.SANFORD[4]])  # better than theirs: passes
+            put("L5", s, [a - (0.1 if k == 12 else 0) for k, a in enumerate(grid.SANFORD[5])])  # 0.1 below at k = 12
+        put("L2", 0, [1.0, 1.0, 0.95] + [0.3] * 14)  # k <= 2 solved at depth 2: beyond the bound 1
+        assert grid.choose_injection(grid.collect(d))["chosen"] is None  # no looped runs yet
+        for s in range(3):  # the injection rule: largest mean largest_k_solved, a tie -> no injection
+            put("loop1x6", s, [1.0] * (8 + s) + [0.5] * (9 - s))       # k = 7, 8, 9: mean 8
+            put("loop1x6_lin", s, [1.0] * 9 + [0.5] * 8)                # k = 8: mean 8
+            put("loop1x6_noinj", s, [1.0] * 6 + [0.5] * 11)             # k = 5: mean 5
+        choice = grid.choose_injection(grid.collect(d))
+        assert choice["means"] == {"": 8, "_noinj": 5, "_lin": 8} and choice["tie"] and choice["chosen"] == "_noinj"
+        put("loop1x6_lin", 0, [1.0] * 10 + [0.5] * 7)                   # k = 9, 8, 8: mean 8.33
+        assert grid.choose_injection(grid.collect(d))["chosen"] == "_lin"
+        summary = grid.report(d, check_validation=True)
+        val = grid.validation(grid.collect(d))
+        assert val["L4"]["pass"] and not val["L5"]["pass"] and val["L5"]["below"] == [12] and "L6" not in val
+        assert summary["L4"]["largest_k_solved"] == [7, 7, 7] and summary["L2"]["largest_k_solved"] == [2]
 
 
 if __name__ == "__main__":

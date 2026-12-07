@@ -3,8 +3,10 @@
     embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (K layers) -> RMSNorm -> head
 
 The core is one module list applied n_loops times (shared weights), with input injection: e is
-the prelude's output, s_0 = 0 and s_{i+1} = core(s_i + e), so the first iteration sees exactly e
-and n_loops = 1 is the plain stack of P + C + K layers. Every iteration runs over the whole
+the prelude's output, s_1 = core(e) and s_{i+1} = core(s_i + e) (injection "add"; the residual
+stream keeps every copy of e) or core(W [s_i ; e]) (injection "linear", W initialized to
+[I, I] / 2), so the first iteration sees exactly e and n_loops = 1 is the plain stack of
+P + C + K layers. Every iteration runs over the whole
 sequence with causal attention; gradients flow through all iterations. The head is tied to the
 input embedding.
 """
@@ -30,15 +32,21 @@ class LoopedLM(nn.Module):
         self.coda = stack(c.coda_layers)
         self.final_norm = RMSNorm(c.width, c.norm_eps)
         self.rotary = RotaryEmbedding(c.head_dim, c.max_positions, c.rope_base)
+        if c.linear_injection:
+            self.inject = nn.Linear(2 * c.width, c.width, bias=False)  # W [s ; e]
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         """Normal(0, init_std) everywhere except the embedding, Normal(0, embed_init_std); attention
         and MLP output projections scaled by 1 / sqrt(2 * effective_depth) (P + n_loops * C + K);
-        norm gains 1."""
+        norm gains 1; the injection map W = [I, I] / 2."""
         std, out_std = self.config.init_std, self.config.init_std / math.sqrt(2 * self.config.effective_depth)
         for name, p in self.named_parameters():
-            if name.endswith("norm.weight"):
+            if name == "inject.weight":
+                with torch.no_grad():
+                    eye = torch.eye(self.config.width, dtype=p.dtype, device=p.device)
+                    p.copy_(torch.cat([eye, eye], dim=1) / 2)
+            elif name.endswith("norm.weight"):
                 nn.init.ones_(p)
             elif name == "embed.weight":
                 nn.init.normal_(p, 0.0, self.config.embed_init_std)
@@ -51,6 +59,10 @@ class LoopedLM(nn.Module):
         """tokens [B, S] -> final hidden states [B, S, d] (after the final norm). Use head() for logits.
         attn_mask: None (causal attention), or a boolean mask [B, 1, S, S] used by every attention
         layer instead (True: may attend; diagnostics)."""
+        return self._run(tokens, attn_mask)[0]
+
+    def _run(self, tokens: torch.Tensor, attn_mask: torch.Tensor = None, states: bool = False):
+        """(final hidden states, e, [s_1 ... s_n] if states else None)."""
         S = tokens.shape[1]
         if S > self.config.max_positions:
             raise ValueError(f"sequence of {S} tokens, more than max_positions = {self.config.max_positions}")
@@ -58,15 +70,30 @@ class LoopedLM(nn.Module):
         e = self.embed(tokens)
         for block in self.prelude:
             e = block(e, cos, sin, attn_mask)
-        x = e  # iteration 1: s_0 + e = e
+        x, kept = e, []  # iteration 1 sees e
         for i in range(self.config.n_loops):
-            if i and self.config.input_injection:
-                x = x + e  # input injection
+            if i:
+                x = self.inject_input(x, e)
             for block in self.core:
                 x = block(x, cos, sin, attn_mask)
+            if states:
+                kept.append(x)
         for block in self.coda:
             x = block(x, cos, sin, attn_mask)
-        return self.final_norm(x)
+        return self.final_norm(x), e, (kept if states else None)
+
+    def inject_input(self, s: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        """The core's input at iterations 2, 3, ...: s + e ("add"), W [s ; e] ("linear"), s (none)."""
+        if not self.config.input_injection:
+            return s
+        if self.config.linear_injection:
+            return self.inject(torch.cat([s, e], dim=-1))
+        return s + e
+
+    def loop_states(self, tokens: torch.Tensor):
+        """(e, [s_1 ... s_n]): the prelude's output and the state after each core iteration."""
+        _, e, kept = self._run(tokens, states=True)
+        return e, kept
 
     def head(self, hidden: torch.Tensor) -> torch.Tensor:
         """Logits from hidden states (any leading shape), with the tied embedding."""

@@ -44,7 +44,14 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
   The first iteration sees exactly e, so `n_loops = 1` is the plain stack of P + C + K layers,
   bit for bit. No step embedding. `input_injection false` drops the injection (plain repetition,
   sᵢ₊₁ = core(sᵢ)), as in Saunshi et al.'s (k⊗L) models (phop/README.md); on by default, and then
-  absent from the saved config. `forward(tokens, attn_mask)` takes an optional boolean mask that
+  absent from the saved config. The additive injection accumulates: the core is pre-norm
+  residual, so its output keeps the injected e, and after i iterations the state holds i copies
+  of e (at initialization RMS(sᵢ) = i × RMS(e), cos(sᵢ, e) = 0.997; phop/README.md), against which
+  the core's own features shrink. `injection linear` replaces it with sᵢ₊₁ = core(W [sᵢ ; e]), W a
+  learned 2d → d map shared across iterations, initialized to [I, I] / 2 and excluded from weight
+  decay (Huginn-style; nothing accumulates); `injection add` (the default) is absent from the
+  saved config. `loop_states(tokens)` returns e and the state after each iteration.
+  `forward(tokens, attn_mask)` takes an optional boolean mask that
   replaces the causal one in every attention layer (diagnostics: edge isolation, §6). Every iteration runs over the whole sequence with causal
   attention, the number of iterations is fixed (no halting), and gradients flow through all of
   them.
@@ -783,7 +790,10 @@ from the previous one's weights, with the settings of the L8 baseline runs.
 Every stage uses lr 3e-4 and `--compile true`. Run names are `NAME_<stage>_s<SEED>`. Phase 1
 ended at a fixed 10,000 steps (cosine) with a gate at step 6,000 (supervised-token accuracy >
 0.9) until the sanity runs of the looped models, which reached 0.95 later than the fixed-depth
-ones (steps 5,250–6,850 against 3,200–4,700). Runs of that version count as done
+ones (steps 5,250–6,850 against 3,200–4,700). Caveat: every looped model of the graph task
+(P2C4K2) used the additive injection, whose residual stream keeps every injected copy of e (§1;
+measured in phop/README.md: the state is i × e after i iterations at initialization), so "looping
+slows phase 1" may be confounded with that accumulation. Runs of that version count as done
 (`model_step_10000.pt`, from their own `config.json`), and the next stage starts from their
 `ckpt_latest.pt`, which holds the same weights.
 `slurm/pipeline_looped_lm.sh` submits the stages still to run as a chain of
@@ -1106,7 +1116,7 @@ python tests/looped_lm/test_curriculum.py  # 9 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 11 tests
 python tests/looped_lm/test_pipeline.py    # 7 tests
-python tests/looped_lm/test_phop.py        # 8 tests (p-hop induction, phop/README.md)
+python tests/looped_lm/test_phop.py        # 11 tests (p-hop induction and injection, phop/README.md)
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's
@@ -1261,7 +1271,8 @@ python tests/looped_lm/test_phop.py        # 8 tests (p-hop induction, phop/READ
   P2 C4 K2 equals P0 C8 K0. `n_loops = 2` and 4 match s₀ = 0, sᵢ₊₁ = core(sᵢ + e) computed by
   hand. With iteration 1's input replaced by a detached copy, the prelude's output gets exactly
   the sum of the gradients at the later iterations' core inputs, each nonzero: the prelude gets
-  gradient through every injection. Every parameter gets gradient.
+  gradient through every injection. Every parameter gets gradient. (The linear injection and
+  `loop_states` are tested in test_phop.py.)
 - **Learning-rate schedule** values at the warm-up, the middle and the end.
 - **Overfitting:** a tiny model reaches a loss below 0.05 on one fixed batch.
 - **Resuming:** a run stopped at step 6 and resumed gives the same losses on steps 7–12 as an

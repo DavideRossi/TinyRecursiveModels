@@ -1,29 +1,34 @@
 #!/bin/bash
-# Submit the p-hop grid (looped_lm/phop/README.md, looped_lm/phop/grid.py): for each model, one GPU
-# job per p (its 5 seeds one after the other), chained in increasing p with afterany, so that each
-# job can apply the skip-larger-p rule to the results of the previous one. From the repo root:
+# Submit p-hop runs (looped_lm/phop/README.md, looped_lm/phop/grid.py): one GPU job per (model, seed).
+# From the repo root:
 #
-#   slurm/phop_grid.sh                      # the two ladders: L1 ... L8 and loop1x2 ... loop1x8
-#   slurm/phop_grid.sh loop2x2 loop2x4      # given models only
+#   slurm/phop_grid.sh L1 L2 ... loop1x8            # the grid, 5 seeds, into checkpoints/phop
+#   VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford \
+#       slurm/phop_grid.sh L4 L5 L6 loop1x6 loop1x6_noinj loop1x6_lin
 #
-# Submitting again is safe: finished runs (result.json) and skipped ones are not redone.
+# Settings (environment): SEEDS (default "0 1 2 3 4"), OUT_DIR (default checkpoints/phop),
+# VALIDATION=1 (Sanford et al.'s setting: N = 98, k <= 16, 50,000 steps), TIME_PHOP (default 06:00:00),
+# EXTRA (more train_phop options, e.g. "--steps 80000"). Submitting again is safe: a run with
+# result.json is not redone, and an interrupted one resumes from its checkpoint.
 set -euo pipefail
 
-MODELS=("$@")
-if [[ ${#MODELS[@]} -eq 0 ]]; then
-    MODELS=(L1 L2 L3 L4 L5 L6 L7 L8 loop1x2 loop1x3 loop1x4 loop1x5 loop1x6 loop1x7 loop1x8)
+if [[ $# -eq 0 ]]; then
+    echo "usage: slurm/phop_grid.sh MODEL [MODEL ...]   (see the header)" >&2
+    exit 1
 fi
-P_VALUES=(1 2 4 8 16 32)
+SEEDS="${SEEDS:-0 1 2 3 4}"
+OUT_DIR="${OUT_DIR:-checkpoints/phop}"
 TIME="${TIME_PHOP:-06:00:00}"
+FLAGS=(--out_dir "${OUT_DIR}")
+[[ "${VALIDATION:-0}" == 1 ]] && FLAGS+=(--validation)
+read -r -a EXTRA_ARGS <<< "${EXTRA:-}"
 
-for m in "${MODELS[@]}"; do
-    dep=""
+for m in "$@"; do
     line="${m}:"
-    for p in "${P_VALUES[@]}"; do
-        job=$(sbatch --parsable -J "phop_${m}_p${p}" --time="${TIME}" ${dep:+--dependency=afterany:${dep}} \
-              slurm/phop.sbatch grid run "${m}" "${p}")
-        line+=" p${p}=${job}"
-        dep="${job}"
+    for s in ${SEEDS}; do
+        job=$(sbatch --parsable -J "phop_${m}_s${s}" --time="${TIME}" \
+              slurm/phop.sbatch grid run "${m}" --seeds "${s}" "${FLAGS[@]}" "${EXTRA_ARGS[@]}")
+        line+=" s${s}=${job}"
     done
     echo "${line}"
 done

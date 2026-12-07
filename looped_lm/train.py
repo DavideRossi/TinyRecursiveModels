@@ -117,7 +117,9 @@ def lr_at(step: int, cfg: TrainConfig) -> float:
 def param_groups(model: LoopedLM, weight_decay: float):
     decay, no_decay = [], []
     for name, p in model.named_parameters():
-        (decay if p.ndim >= 2 and not name.startswith("embed.") else no_decay).append(p)
+        # no decay: the embedding, norm gains and the injection map W (initialized to [I, I] / 2,
+        # which decay would pull towards 0)
+        (decay if p.ndim >= 2 and not name.startswith(("embed.", "inject.")) else no_decay).append(p)
     return [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
 
 

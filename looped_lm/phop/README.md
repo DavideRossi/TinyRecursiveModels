@@ -2,15 +2,17 @@
 
 How depth and looping trade against the number of sequential lookups, on a task with a known
 depth law, separate from the graph task: a generator, per-position training of the looped LM of
-`looped_lm/model` from scratch, a validation, and a grid over effective depth and p. The validation
-was first against Saunshi et al. (2025); that target is dropped (their construction is
-unspecified and their code unreleased, Step 1), and the study moves to Sanford et al.'s (2024)
-protocol.
+`looped_lm/model` from scratch, a validation, and a grid over effective depth. The validation
+was first against Saunshi et al. (2025), one p per run; that target is dropped (their construction
+is unspecified and their code unreleased, Step 1), and the whole study now follows Sanford et
+al.'s (2024) protocol (one model per architecture and seed, trained on a mixture of k with k as a
+prefix token, evaluated per k), so that validation and grid are the same runs (Steps 3 and 4).
 
 ```
 phop/data.py        the task: hops, samplers, batches (pure functions of (seed, index))
 phop/train_phop.py  training and evaluation of one run: python -m looped_lm.phop.train_phop
-phop/grid.py        the grid: python -m looped_lm.phop.grid run MODEL P | report
+phop/grid.py        validation and grid: python -m looped_lm.phop.grid run MODEL | report
+phop/loop_stats.py  the core's states of a checkpoint (injection): python -m looped_lm.phop.loop_stats CKPT
 slurm/phop.sbatch, slurm/phop_grid.sh
 tests/looped_lm/test_phop.py
 ```
@@ -42,6 +44,12 @@ identity.
   4M).
 - **Defined targets** at n = 256 with the alphabet of 4 (each hop goes back about 3 positions):
   98% of positions at p = 1, 95% at p = 4, 81% at p = 16, 62% at p = 32; the last position always.
+- **Mixed k (`k_max ≥ 0`, Sanford et al.'s protocol):** each sample draws k uniformly from
+  0 … k_max (from its own generator, before its symbols) and is the token `alphabet + k` followed
+  by n symbols (`norepeat`); the targets are −1 at the k token and hopₖ of every symbol after it
+  (⊥ masked: a deviation from their `~` target, which is in their loss but not their error). The
+  vocabulary is the alphabet and the k_max + 1 k tokens. Defined targets at n = 256: 100% at
+  k = 0, 98% at 1, 90% at 8, 81% at 16, 71% at 24, 62% at 32.
 - A sample is a pure function of (split, seed, index); the held-out set is split `eval`, seed
   12345, indices 0 … eval_samples − 1, the same for every run.
 
@@ -59,7 +67,19 @@ Adafactor (`torch.optim.Adafactor`), warm-up then cosine to `min_lr_ratio`, earl
 `success` (≥ 0.9), the first steps at 0.9 and 0.99, whether it stopped early, the training loss
 trend over the last 2,000 steps (`loss_rel_drop`, `loss_decreasing` if > 1%) and `abort_reason`.
 A run with `result.json` is done. Input injection in loops is a model option
-(`--input_injection`, on by default).
+(`--input_injection`, on by default; `--injection add|linear`, below).
+
+**Mixed k (`--k_max K`):** the loss and the predictions use the alphabet's logits only (a k token is
+never predicted). Each evaluation adds `acc_k{k}` and `n_k{k}`: the accuracy over the defined
+positions of the held-out sequences with that k, pooled (Sanford et al.'s metric). `result.json`
+adds `acc_per_k` (final), `largest_k_solved` (the largest k such that every k′ ≤ k is at ≥ 0.9; −1
+if k = 0 fails), `first_step_solved_k` (per k, the first evaluation where the largest k solved was
+≥ k) and `success` (every k solved). AdamW's betas are options (`--beta1 0.9 --beta2 0.999`, torch's
+defaults and Sanford et al.'s; the AdamW parameter groups decay neither the embedding, the norm
+gains nor the injection map). **Looped models** (n_loops > 1) write `loop_stats.json`: for each
+iteration i, RMS(sᵢ), RMS(sᵢ)/RMS(e) and the mean cosine between sᵢ and e, on 64 held-out
+sequences, at initialization and at the end (also in `result.json`); `phop/loop_stats.py`
+computes the same for any checkpoint.
 
 - **Adafactor step (`--adafactor_scale`, false by default):** torch's Adafactor steps by
   max(1e-3, RMS(parameter)) × min(lr, 1/√t), i.e. lr scaled by the parameter's size. Our weights
@@ -129,7 +149,7 @@ and, under a conjecture, depth Ω(log k) is needed (Corollary 4.3). Their code
   | L5 | .999 | .999 | .999 | .997 | .988 | .985 | .983 | .963 | .942 | .897 | .852 | .782 | .720 | .661 | .624 | .586 |
   | L6 | 1.000 | 1.000 | .999 | .998 | .997 | .997 | .993 | .994 | .993 | .990 | .989 | .988 | .979 | .973 | .965 | .938 |
 
-**Our deviations:** pre-norm RMSNorm and SwiGLU with hidden size 512, so the MLP has about 1.5× the
+**Our deviations (the Saunshi validation, Steps 1–2):** pre-norm RMSNorm and SwiGLU with hidden size 512, so the MLP has about 1.5× the
 parameters of theirs (three 128 × 512 matrices against, probably, two); the tied head; warm-up
 2,000 steps (theirs not stated) and cosine to 0; Adafactor with steps of lr, not scaled by the
 parameter size (their implementation is not stated; torch's default scaling failed, above);
@@ -197,33 +217,107 @@ uniform strings, not from the redraw, which never fires here. Saunshi et al.'s p
 not have it, so these runs cannot be compared with their Table 1; the 200k-step reruns were not
 submitted, and Saunshi et al. are dropped as a target (above).
 
-## Step 2: the grid (`grid.py`, `slurm/phop_grid.sh`)
+## Step 2: dense single-p checks (`checkpoints/phop_val3`)
 
-- **Models:** two ladders, so that every effective depth from 2 to 8 has a fixed and a looped
-  model: L1 … L8 (fixed depth) and loop1x2 … loop1x8 (P = K = 0, a 1-layer core looped n times,
-  with input injection). Optional, last: loop2x2, loop2x4.
-- **p ∈ {1, 2, 4, 8, 16, 32};** predicted thresholds ⌊log₂ p⌋ + 2 = 2, 3, 4, 5, 6, 7 (L5 and L7 are
-  needed to test the law). 5 seeds.
-- **Every run:** width 128, 8 heads of 16, SwiGLU 512, n = 256, alphabet 4, `norepeat`, per-position
-  targets, Adafactor lr 1e-3, warm-up 2,000, cosine over a 20,000-step cap, batch 256, evaluation
-  every 500 steps on 4,096 sequences, early stop 2,000 steps after 3 evaluations at ≥ 0.99.
-- **Skip-larger-p rule:** one job per (model, p) runs its 5 seeds one after the other; the jobs of a
-  model are chained in increasing p, and a job skips its runs (`skip.json`) when every seed at the
-  previous p failed (final accuracy < 0.9) or was skipped.
-- **Failing runs** record whether the training loss was still decreasing at the cap
-  (`loss_decreasing`), to be rerun longer.
+The setting of the original grid (one p per run, per-position targets, `norepeat`, n = 256, the
+Adafactor recipe above, 20,000 steps), at p = 16, one seed each:
+
+| run | left the 0.31 plateau | final acc_all | training loss at 20k | still decreasing |
+|---|---|---|---|---|
+| 6⊗1 | about step 12,500 | 0.547 | 0.967 | yes (5.9% over the last 2,000 steps) |
+| 1⊗6, no injection | about step 11,000 | 0.426 | 1.185 | yes (2.3%) |
+| 1⊗6, additive injection | never | 0.313 | 1.362 | no (flat from step 3,000) |
+
+Per-position targets let the models leave the positional shortcut, but only after about 11,000
+steps, and the cosine schedule (lr → 0 at the 20,000-step cap) stopped them while they were
+improving: a single p with that cap would have recorded failures that are budget limits. With
+additive injection 1⊗6 never left the plateau here or with last-position targets (Step 1). Hence
+the move to Sanford et al.'s protocol (mixed k, budget from the validation curves) and the
+injection test below.
+
+## Injection
+
+**Accumulation.** With `injection add` the core's input at iteration i + 1 is sᵢ + e, and the core
+is pre-norm residual, so its output keeps that e: after i iterations the state holds i copies of
+e. Measured at initialization (1-layer core × 6, width 128, 4 heads of 32, SwiGLU 512, 64 sequences
+of 99 tokens):
+
+| after iteration | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| RMS(sᵢ)/RMS(e), additive | 1.00 | 2.01 | 3.01 | 4.02 | 5.02 | 6.02 |
+| cos(sᵢ, e), additive | 0.997 | 0.997 | 0.997 | 0.997 | 0.997 | 0.997 |
+| RMS(sᵢ)/RMS(e), none | 1.01 | 1.03 | 1.05 | 1.09 | 1.14 | 1.19 |
+| cos(sᵢ, e), none | 0.995 | 0.980 | 0.958 | 0.930 | 0.897 | 0.862 |
+
+(With additive injection, sᵢ − i·e has RMS 0.007 per iteration against 0.09 for e.) Every
+iteration's normed input is then almost the same direction e, and a feature written by an early
+iteration is diluted by the copies of e added after it. `injection linear` (Huginn-style)
+replaces the sum with sᵢ₊₁ = core(W [sᵢ ; e]), W a learned 2d → d map shared across iterations,
+initialized to [I, I] / 2 and not weight-decayed: nothing accumulates. Every looped run records
+`loop_stats.json` (init and end); `phop/loop_stats.py` measures a checkpoint after the fact:
 
 ```bash
-slurm/phop_grid.sh                     # the two ladders (15 models x 6 p, chained per model)
-slurm/phop_grid.sh loop2x2 loop2x4     # optional, last
-python -m looped_lm.phop.grid report --out_dir checkpoints/phop --json phop_grid.json
+python -m looped_lm.phop.loop_stats checkpoints/phop_val3/val_1x6inj_all/ckpt_latest.pt
 ```
 
-**Report:** success rates (seeds ≥ 0.9) per (effective depth, p), fixed and looped side by side, with
-the predicted threshold marked; per model the largest p solved (a majority of seeds) and with any
-seed, steps to 0.9; the fixed ladder against Sanford et al.'s thresholds (4 layers p ≤ 4, 5 layers
-p ≤ 8, 6 layers p ≤ 16); whether the largest p solved grows about linearly with depth (one layer
-per hop) or exponentially (pointer doubling); the failing runs whose loss was still decreasing.
+The graph-task looped models (P2C4K2) used the additive injection, so the finding there that the
+looped models reach phase 1's criterion later (README §6, "Pipeline") may be confounded with it.
+
+## Protocol (Sanford et al.'s, adopted for Steps 3 and 4)
+
+One model per (architecture, seed), trained on k uniform in 0 … k_max with k as a prefix token;
+per-position targets; undefined hops masked; accuracy per k. Every run (`grid.COMMON`): width 128,
+4 heads of 32, SwiGLU 512, alphabet 4, `norepeat`, AdamW lr 3e-4 (their 1e-4 at batch 32, scaled
+for batch 256), betas (0.9, 0.999), weight decay 0.01, warm-up 1,000, cosine to 10%, batch 256, no
+early stop, evaluation every 1,000 steps on 8,192 held-out sequences (about 480 per k at
+k_max = 16, 250 at 32). **Deviations from their code:** our model (pre-norm RMSNorm, RoPE instead
+of learned positions, SwiGLU 512 with about 1.5× their MLP parameters, the tied head where they
+have none, no dropout where theirs is 0.1); ⊥ masked instead of their `~` target; batch 256 and
+the lr above instead of batch 32 and 1e-4; cosine to 10% instead of linear to 0; 3 or 5 seeds
+where they ran one.
+
+**Theory marker:** depth d suffices for k ≤ 2^(d−1) − 1 (d ≥ ⌊log₂ k⌋ + 2): L4 → 7, L5 → 15,
+L6 → 31, L7 → 63.
+
+## Step 3: validation (Sanford et al.'s setting)
+
+N = 98 symbols, k = 0 … 16, 50,000 steps (12.8M sequences, 4× theirs): L4, L5, L6, and loop1x6 in
+the three injection variants (`loop1x6` additive, `loop1x6_noinj`, `loop1x6_lin`), 3 seeds each, 18
+runs. **Acceptance (one-sided):** for every k ≤ 16, our mean over 3 seeds ≥ Sanford et al.'s
+accuracy − 0.05 (L4, L5, L6; doing better is fine). **Sanity flag, not a criterion:** a run solving
+k beyond its depth's bound is investigated before the grid. **Injection rule (fixed before the
+runs):** the loop1x6 variant with the largest mean `largest_k_solved` over its 3 seeds; on a tie,
+no injection. The grid's step budget is set from where the validation's per-k curves flatten.
+The report (`--validation`) also gives the three variants next to L6 (largest k per seed, mean
+accuracy per k), their loop stats at the end per iteration, the largest RMS ratio seen at any
+evaluation (looped runs log `loop/rms_ratio` and `loop/cos_e` at every evaluation) and the loss
+spikes (`loss_spikes` in `result.json`: logged 100-step windows after step 1,000 whose mean loss
+is more than 20% above the previous window's, with the largest single-step loss,
+`train/loss_max`).
+
+```bash
+VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford \
+    slurm/phop_grid.sh L4 L5 L6 loop1x6 loop1x6_noinj loop1x6_lin
+python -m looped_lm.phop.grid report --out_dir checkpoints/phop_sanford --validation
+```
+
+## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
+
+N = 256, k = 0 … 32, 5 seeds; the fixed ladder L1 … L8 and the looped ladder loop1x2 … loop1x8
+(P = K = 0, a 1-layer core looped n times) in the injection variant chosen at Step 3 only (not
+all three); one GPU job per (model, seed). The step budget (50,000 in `grid.COMMON`) is set from
+Step 3.
+
+```bash
+V=_noinj   # the suffix chosen at Step 3: "" (additive), _noinj or _lin
+slurm/phop_grid.sh L1 L2 L3 L4 L5 L6 L7 L8 $(for n in 2 3 4 5 6 7 8; do echo loop1x${n}${V}; done)
+python -m looped_lm.phop.grid report --out_dir checkpoints/phop --looped "${V}" --json phop_grid.json
+```
+
+**Report:** the largest k solved (every k′ ≤ k at ≥ 0.9) per (effective depth, seed), fixed and
+looped side by side, with the bound 2^(d−1) − 1; the mean accuracy per k per model; runs beyond
+their bound; runs whose loss was still decreasing at the end; the looped models' RMS(s)/RMS(e) and
+cos(s, e) after the last iteration, at init and at the end.
 
 ## Tests (`tests/looped_lm/test_phop.py`, CPU)
 
@@ -238,8 +332,16 @@ per hop) or exponentially (pointer doubling); the failing runs whose loss was st
 - a short run writes its files and result, is not redone, and resumed after an interruption ends at
   the same weights; the loss covers exactly the positions with a target; target `last` reports
   `acc_last`; `summarize` (steps to the thresholds, loss trend) and early stop;
-- the grid: the two ladders' effective depths, the thresholds 2 … 7, the options of a run, the
-  skip rule (not after a p where one seed succeeded; after all failed; propagated), the report;
+- mixed k: the k token then the symbols, k uniform, targets −1 at the k token and hopₖ (as `hops`)
+  after it, pure functions of (split, seed, index), `saunshi` refused; a mixed-k run's vocabulary
+  and positions, acc_k{k} equal to a direct count, `acc_per_k`, `largest_k_solved` (stops at the
+  first k below 0.9), `first_step_solved_k`, `loop_stats.json` at init and at the end;
+- linear injection: W = [I, I] / 2 at init, not weight-decayed, 2d² more parameters, in the saved
+  config; the forward pass equals the loop written out; `loop_states`; with additive injection the
+  state is about i × e at init, and `loop_stats` reports it;
+- the grid: the ladders' effective depths (three injection variants), the bound 2^(d−1) − 1, a
+  run's options (COMMON, the validation preset), the report over hand-written results (largest k
+  per seed, beyond-bound flags, the one-sided validation against Sanford et al.);
 - Adafactor: the first step moves each element of a 1-D parameter by exactly lr
   (`adafactor_scale false`), by lr × RMS with `true`; the abort rule (aborts within the tolerance,
   not with 0, not at the cap; reason logged and in `result.json`); a smoke test writes `smoke.json`
