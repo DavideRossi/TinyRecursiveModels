@@ -34,6 +34,8 @@ class LoopedLM(nn.Module):
         self.rotary = RotaryEmbedding(c.head_dim, c.max_positions, c.rope_base)
         if c.linear_injection:
             self.inject = nn.Linear(2 * c.width, c.width, bias=False)  # W [s ; e]
+        if c.positions == "learned":
+            self.pos_embed = nn.Embedding(c.max_positions, c.width)  # Normal(0, init_std), as GPT-2's
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -66,8 +68,7 @@ class LoopedLM(nn.Module):
         S = tokens.shape[1]
         if S > self.config.max_positions:
             raise ValueError(f"sequence of {S} tokens, more than max_positions = {self.config.max_positions}")
-        cos, sin = self.rotary(S)
-        e = self.embed(tokens)
+        e, cos, sin = self.inputs(tokens)
         for block in self.prelude:
             e = block(e, cos, sin, attn_mask)
         x, kept = e, []  # iteration 1 sees e
@@ -81,6 +82,18 @@ class LoopedLM(nn.Module):
         for block in self.coda:
             x = block(x, cos, sin, attn_mask)
         return self.final_norm(x), e, (kept if states else None)
+
+    def inputs(self, tokens: torch.Tensor):
+        """(the embedded tokens, cos, sin): with positions "rope" the token embedding and the rotary
+        tables; with "learned" the token embedding plus a learned position embedding, and cos = 1,
+        sin = 0, under which the rotary rotation is the identity."""
+        S = tokens.shape[1]
+        cos, sin = self.rotary(S)
+        e = self.embed(tokens)
+        if self.config.positions == "learned":
+            e = e + self.pos_embed.weight[:S].to(e.dtype)
+            cos, sin = torch.ones_like(cos), torch.zeros_like(sin)
+        return e, cos, sin
 
     def inject_input(self, s: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         """The core's input at iterations 2, 3, ...: s + e ("add"), W [s ; e] ("linear"), s (none)."""

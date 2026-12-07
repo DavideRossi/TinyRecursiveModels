@@ -37,13 +37,11 @@ def layer_labels(model) -> List[str]:
 def lens_top(model, tokens: torch.Tensor, rows: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
     """Top predictions [layers, n] at (rows, pos) from the residual after the embedding and after
     every block applied, through the final norm and the head (the forward pass of LoopedLM)."""
-    S = tokens.shape[1]
-    cos, sin = model.rotary(S)
     tops = []
 
     def read(x):
         tops.append(model.head(model.final_norm(x[rows, pos])).argmax(-1))
-    e = model.embed(tokens)
+    e, cos, sin = model.inputs(tokens)
     read(e)
     for block in model.prelude:
         e = block(e, cos, sin)

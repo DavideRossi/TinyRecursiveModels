@@ -6,7 +6,8 @@ same runs with different options.
         [train_phop options, which override COMMON]
     python -m looped_lm.phop.grid report [--out_dir checkpoints/phop] [--looped SUFFIX] [--validation] [--json FILE]
 
-Models: L1 ... L8 (fixed depth), and loop1x2 ... loop1x8 (P = K = 0, a 1-layer core looped n times)
+Models: L1 ... L8 (fixed depth; L1_abs ... L8_abs with learned absolute positions instead of RoPE,
+as Sanford et al.), and loop1x2 ... loop1x8 (P = K = 0, a 1-layer core looped n times)
 in three injection variants: loop1xN (additive, s + e), loop1xN_noinj (none), loop1xN_lin (W [s ; e],
 W = [I, I] / 2 at init). Every run (COMMON): width 128, 4 heads of 32, SwiGLU 512, N = 256 symbols,
 alphabet 4, k in 0 ... 32, AdamW lr 3e-4 (betas 0.9, 0.999, weight decay 0.01), warm-up 1,000,
@@ -39,6 +40,7 @@ from .train_phop import PhopTrainConfig, parse_args, summarize, train_phop
 SEEDS = (0, 1, 2, 3, 4)
 INJECTIONS = {"": [], "_noinj": ["--input_injection", "false"], "_lin": ["--injection", "linear"]}
 MODELS = {**{f"L{L}": ["--core_layers", str(L)] for L in range(1, 9)},
+          **{f"L{L}_abs": ["--core_layers", str(L), "--positions", "learned"] for L in range(1, 9)},
           **{f"loop1x{n}{suffix}": ["--core_layers", "1", "--n_loops", str(n)] + opts
              for n in range(2, 9) for suffix, opts in INJECTIONS.items()}}
 COMMON = ["--width", "128", "--num_heads", "4", "--head_dim", "32", "--mlp_hidden", "512",
@@ -122,16 +124,17 @@ def mean_per_k(recs: dict) -> list:
 
 
 def validation(res: dict) -> dict:
-    """Per fixed model L4, L5, L6: whether the mean over seeds is >= Sanford et al.'s accuracy -
-    TOLERANCE at every k <= 16, and the k where it is not."""
+    """Per fixed model L2 ... L6 (RoPE, and with learned positions: L<d>_abs): whether the mean over
+    seeds is >= Sanford et al.'s accuracy - TOLERANCE at every k <= 16, and the k where it is not."""
     out = {}
-    for L in (4, 5, 6):
-        recs = res.get(f"L{L}")
-        if not recs:
-            continue
-        ours = mean_per_k(recs)
-        below = [k for k in range(min(len(ours), len(SANFORD[L]))) if ours[k] < SANFORD[L][k] - TOLERANCE]
-        out[f"L{L}"] = {"pass": not below, "below": below, "ours": ours, "sanford": SANFORD[L], "seeds": len(recs)}
+    for L in sorted(SANFORD):
+        for m in (f"L{L}", f"L{L}_abs"):
+            recs = res.get(m)
+            if not recs:
+                continue
+            ours = mean_per_k(recs)
+            below = [k for k in range(min(len(ours), len(SANFORD[L]))) if ours[k] < SANFORD[L][k] - TOLERANCE]
+            out[m] = {"pass": not below, "below": below, "ours": ours, "sanford": SANFORD[L], "seeds": len(recs)}
     return out
 
 

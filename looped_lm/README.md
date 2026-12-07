@@ -51,6 +51,8 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
   learned 2d → d map shared across iterations, initialized to [I, I] / 2 and excluded from weight
   decay (Huginn-style; nothing accumulates); `injection add` (the default) is absent from the
   saved config. `loop_states(tokens)` returns e and the state after each iteration.
+  `positions learned` replaces RoPE with a learned absolute position embedding added to the
+  token embedding (as GPT-2; phop/README.md); `rope` (the default) is absent from the saved config.
   `forward(tokens, attn_mask)` takes an optional boolean mask that
   replaces the causal one in every attention layer (diagnostics: edge isolation, §6). Every iteration runs over the whole sequence with causal
   attention, the number of iterations is fixed (no halting), and gradients flow through all of
@@ -1116,7 +1118,7 @@ python tests/looped_lm/test_curriculum.py  # 9 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 11 tests
 python tests/looped_lm/test_pipeline.py    # 7 tests
-python tests/looped_lm/test_phop.py        # 11 tests (p-hop induction and injection, phop/README.md)
+python tests/looped_lm/test_phop.py        # 12 tests (p-hop induction, injection, positions; phop/README.md)
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's

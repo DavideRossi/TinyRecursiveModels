@@ -362,6 +362,82 @@ VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford slurm/phop_grid.sh L
 python -m looped_lm.phop.probe checkpoints/phop_sanford/{L4,L5,L6,loop1x6_noinj}_s{0,1,2}/ckpt_latest.pt
 ```
 
+**Result of the checks: the depth law cannot be tested at alphabet 4, N = 98.**
+
+1. *The ladder below L4* (3 seeds each, largest k solved per seed; mean accuracy at k = 4 / 8 / 16):
+
+   | depth | bound 2^(d−1) − 1 | largest k solved | k = 4 / 8 / 16 |
+   |---|---|---|---|
+   | L1 | 0 | 1 1 1 | 0.46 / 0.32 / 0.28 |
+   | L2 | 1 | 6 5 6 | 0.98 / 0.76 / 0.42 |
+   | L3 | 3 | 13 13 13 | 1.00 / 0.99 / 0.81 |
+   | L4 | 7 | 16 16 16 | 1.00 / 1.00 / 0.99 |
+
+   Two layers solve 5–6 hops and three layers 13, where doubling allows 1 and 3: the shallow
+   models are not composing pointers by doubling. Our curves run about two layers ahead of Sanford
+   et al.'s: our L2 is close to their L4 (k = 4: 0.984 against 0.985; k = 8: 0.763 against 0.784;
+   k = 16: 0.424 against 0.388), our L3 above their L5.
+2. *Accuracy per (k, landing distance), in distribution* (the deciding cells; distance and k are
+   correlated, so the pooled distance table is not used; cells with fewer than 100 targets are
+   not read). At fixed k, L4 is perfect up to about 60 positions back and falls beyond, on every
+   seed: at k = 16, 0.989–0.994 at 50–59 (n 5,798), 0.947–0.969 at 60–69 (n 1,629), 0.852–0.891 at
+   70–79 (n 256); at k = 13, 14, 15, 0.964–0.991 at 60–69 (n 356–1,014) and at k = 15 0.771–0.893 at
+   70–79 (n 131). L5, L6 and loop1x6 (no injection) stay ≥ 0.988 in every cell up to 79 back (the
+   farthest with n ≥ 100). A window of about 60 positions fits L4; L5 and L6 reach past where
+   in-distribution chains land.
+3. *The long-hop OOD set: inconclusive.* Every model, L6 included, degrades with distance on the
+   skewed set (k = 16, 80–89, n 297: L4 0.54–0.57, L5 0.61–0.71, L6 0.67–0.70, loop1x6 0.52–0.63),
+   and all lose a little at short distances too (the shift itself). The ordering at long distances
+   (L4 below L5 and L6 in about every cell, k = 8 … 16) fits a reach growing with depth but
+   decides nothing.
+
+Read together: the reach grows by a roughly fixed amount per layer (L2 solves k ≈ 5–6, chains about
+15 back; L3 k ≈ 13, about 38 back; L4 degrades past about 60), about 20 positions or 7 hops on 4
+symbols per layer: linear in depth with a large constant, not doubling. What matters is the
+chain's span (k × the mean hop distance) against the model's reach, not k alone. (The L2 and L3
+reaches are inferred from the mean distance per k; `probe.py` on their checkpoints measures them.)
+Hence a redesign of the task (larger alphabet, being planned) before the grid. Two follow-ups:
+
+- the probe on L2 and L3 (the reach per depth, measured);
+- **L4 with learned absolute positions** (`L4_abs`: `--positions learned`, a learned position
+  embedding added to the tokens and no rotary, as Sanford et al.), validation setting, 3 seeds.
+  Hypothesis: relative positions (RoPE) make the window strategy easy, which is why our curves
+  exceed theirs; if learned positions bring back doubling-like thresholds, that explains the
+  discrepancy.
+
+```bash
+python -m looped_lm.phop.probe checkpoints/phop_sanford/{L2,L3}_s{0,1,2}/ckpt_latest.pt
+VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford slurm/phop_grid.sh L4_abs
+```
+
+## Step 3b: the redesign at alphabet 16 (planned)
+
+A = 16, N = 512, k = 0 … 16 mixed, dense targets, no repeated neighbours; the model and recipe of
+Step 3; L1 … L6 and loop1x2 … loop1x6 (no injection), 3 seeds. At A = 16 a hop goes back 14.6
+positions on average (2.9 at A = 4); at N = 512 the 16th lands 227 back (95th percentile 324) and
+is defined at 53% of positions: the A = 4, N = 98 setting scaled by 5 in distance, so the same k
+range fits. The step time at N = 512 is measured first (`--bench_steps`), and the budget (50,000
+steps or fewer) set from it.
+
+**Predictions (stated before the runs).**
+
+| | L2 | L3 | L4 | L5 | L6 |
+|---|---|---|---|---|---|
+| window: largest k ≈ reach / 14.6 (reach at A = 4: about 15, 38, 60, ≥ 80 positions) | about 1 | 2–3 | about 4 | ≥ 5 | ≥ 5 |
+| pointer composition: largest k at most the doubling bound, possibly below | ≤ 1 | ≤ 3 | ≤ 7 | ≤ 15 | all k ≤ 16 |
+
+A window also predicts accuracy at fixed k falling with the landing distance (and it may shrink
+faster than 1/A: a windowed position carries 4 bits instead of 2); pointer composition predicts
+accuracy at fixed k independent of distance. (The A = 4 results cannot stand for pointer
+composition: they came from a window strategy.)
+
+**Decision rule (fixed before the runs).**
+- Per-(k, distance) cells at fixed k (cells with fewer than 100 targets not read): flat → pointer
+  composition; falling with distance → window.
+- L5 or L6 solving k = 16 with a flat distance profile → pointer composition (a window would need
+  a reach of at least about 230 positions).
+- Largest k alone is not used to decide for L2 … L4, where the two predictions overlap.
+
 ## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
 
 N = 256, k = 0 … 32, 5 seeds; the fixed ladder L1 … L8 and the looped ladder loop1x2 … loop1x8
@@ -404,6 +480,9 @@ cos(s, e) after the last iteration, at init and at the end.
 - linear injection: W = [I, I] / 2 at init, not weight-decayed, 2d² more parameters, in the saved
   config; the forward pass equals the loop written out; `loop_states`; with additive injection the
   state is about i × e at init, and `loop_stats` reports it;
+- learned positions: a position embedding added to the tokens (max_positions × d more parameters,
+  in the saved config), no rotation (the forward pass equals the blocks with cos = 1, sin = 0),
+  the same token at two positions gives different outputs; the grid's `L<d>_abs`;
 - the grid: the ladders' effective depths (three injection variants), the bound 2^(d−1) − 1, a
   run's options (COMMON, the validation preset), the report over hand-written results (largest k
   per seed, beyond-bound flags, the one-sided validation against Sanford et al.);

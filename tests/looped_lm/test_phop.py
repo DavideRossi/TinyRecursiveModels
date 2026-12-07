@@ -308,6 +308,31 @@ def test_linear_injection_and_loop_states():
     assert len(st["rms"]) == 4 and 3.5 < st["rms_ratio"][-1] < 4.5 and st["cos_e"][-1] > 0.95
 
 
+def test_learned_positions():
+    """positions "learned": a position embedding added to the tokens' (max_positions x d more
+    parameters, in the saved config, "rope" absent at its default), no rotary (the forward pass
+    equals the blocks run with cos = 1, sin = 0, i.e. no rotation); positions matter; the grid's
+    L<d>_abs models use it."""
+    base = dict(vocab_size=8, width=16, num_heads=2, head_dim=8, mlp_hidden=32, core_layers=2, max_positions=12)
+    c = ModelConfig(**base, positions="learned")
+    assert c.to_dict()["positions"] == "learned" and "positions" not in ModelConfig(**base).to_dict()
+    torch.manual_seed(0)
+    m = LoopedLM(c)
+    assert m.num_params() == c.expected_num_params() == LoopedLM(ModelConfig(**base)).num_params() + 12 * 16
+    tok = torch.randint(0, 8, (2, 10))
+    with torch.no_grad():
+        x = m.embed(tok) + m.pos_embed.weight[:10]
+        one, zero = torch.ones(10, 8), torch.zeros(10, 8)
+        for blk in m.core:
+            x = blk(x, one, zero)
+        assert torch.allclose(m(tok), m.final_norm(x), atol=1e-6)
+        same = torch.full((1, 10), 3)
+        out = m(same)
+        assert not torch.allclose(out[0, 4], out[0, 7], atol=1e-4)  # same token, different positions
+    _, mc = parse_args(grid.options("L4_abs", 0, "/tmp/x"))
+    assert mc.positions == "learned" and mc.core_layers == 4 and grid.effective_depth("L4_abs") == 4
+
+
 def test_mixed_k_training_and_per_k_metrics():
     """A mixed-k run: the model's vocabulary holds the k tokens and its positions the prefix; the
     loss and predictions use the alphabet's logits only; the evaluation reports acc_k{k} matching
