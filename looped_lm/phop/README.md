@@ -434,8 +434,12 @@ python -m looped_lm.phop.probe --report checkpoints/phop_sanford
    16); mean accuracy at k = 16 0.908 (RoPE 0.992); the final k first reached at steps
    33,000–39,000 (RoPE 9,000–13,000). Still far beyond the bound (7) and Sanford et al.'s L4 (k ≤ 6
    at 0.9, 0.388 at k = 16). RoPE makes the task easier and faster to learn; learned positions do
-   not bring back doubling-like thresholds. Whether L4_abs's accuracy also falls with distance at
-   fixed k (the window strategy is then not a RoPE artifact): the probe on its checkpoints, pending.
+   not bring back doubling-like thresholds. *Its accuracy at fixed k also falls with distance,
+   more steeply than with RoPE: the window strategy is not a RoPE artifact.* Reach 40–49 (per seed
+   40–49, 50–59, 40–49; RoPE L4 60–69 in every seed); at k = 16, 0.964 (30–39), 0.938 (40–49),
+   0.869 (50–59), 0.725 (60–69), 0.569 (70–79, n 256), where RoPE L4 has 0.999, 0.998, 0.992, 0.962,
+   0.874; at k = 12, 0.995, 0.986, 0.943, 0.792 (30–39 … 60–69) against 1.000, 1.000, 0.997, 0.972.
+   Learned positions shorten the window; they do not replace it.
 3. *At Sanford et al.'s budget: the gap is not mostly budget.* 3.2M sequences (their 100,001 steps
    of 32) is step 12,500 at batch 256; from `metrics.jsonl`, the mean of the evaluations at 12,000
    and 13,000, mean over 3 seeds; largest k from the mean curve:
@@ -507,6 +511,36 @@ positions, they give largest k about 1, 2–3, 4–5, ≥ 5 (L4 slightly above t
 - L5 or L6 solving k = 16 with a flat distance profile → pointer composition (a window would need
   a reach of at least about 230 positions).
 - Largest k alone is not used to decide for L2 … L4, where the two predictions overlap.
+
+**Result (`checkpoints/phop_a16`; the verdict waits for the probe).** All 33 runs reached the cap
+(no run had every k at ≥ 0.99; 17.0 GPU-h, the longest job 50 minutes). Largest k solved per seed,
+next to A = 4 (`grid compare`):
+
+| depth | bound 2^(d−1) − 1 | fixed, A = 4 | fixed, A = 16 | looped (no injection), A = 16 |
+|---|---|---|---|---|
+| 1 | 0 | 1 1 1 | 0 0 0 | – |
+| 2 | 1 | 6 5 6 | 1 1 1 | 1 0 1 |
+| 3 | 3 | 13 13 13 | 3 3 3 | 2 3 3 |
+| 4 | 7 | 16 16 16 | 7 7 7 | 4 5 7 |
+| 5 | 15 | 16 16 16 | 11 13 11 | 7 3 9 |
+| 6 | 31 | 16 16 16 | 14 9 10 | 3 9 13 (A = 4: 16 16 16) |
+
+- **Per seed, the accuracy per k is a step:** about 1.00 up to the largest k solved, partial one k
+  past it (L2 k = 2: 0.59–0.66; L3 k = 4: 0.52–0.77; L4 k = 8: 0.69–0.84), then near chance (0.10–
+  0.15; chance 1/16). The means over seeds show plateaus at about 0.4 and 0.7 only because one or
+  two of the three seeds solved that k.
+- **L1 … L4 sit exactly at the bound in every seed** (0, 1, 3, 7), where the window row predicted
+  about 1, 2–3, 4–5. By the rule this does not decide for L2 … L4; the per-(k, distance) cells do.
+- **Ks are learned in steps, often in pairs, and still being learned at the cap.** Pairs solved at
+  the same or the next evaluation: k = 6, 7 (L4 seeds 0–2 at 25–26, 9, 7 thousand steps; L5 s0 at
+  17; L6 s2 at 12; L5 s2 solved k = 5, 6, 7 together at 6), k = 9, 10 (L5 s0 and s2 at 34). New k still arrived late: L5 s1 k = 13 at 32,000; L6 s1
+  k = 9 at 43,000; loop1x4 s1 k = 4, 5 at 42,000 and 46,000; loop1x5 s0 k = 6, 7 at 47,000. So for
+  L5, L6 and the looped models 50,000 steps is a snapshot, not convergence. The loss-trend detector
+  flags only 2 runs (L6 s1, loop1x5 s0): between steps the loss is flat, so it misses staircase
+  learning.
+- **Looped below fixed** at equal effective depth from d = 3, with a wide spread across seeds
+  (loop1x6: 3, 9, 13); at A = 4 loop1x6 solved every k ≤ 16. Given the late arrivals, this may be
+  slower learning rather than a lower limit.
 
 ## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
 
