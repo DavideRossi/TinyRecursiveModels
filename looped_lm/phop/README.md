@@ -11,9 +11,10 @@ prefix token, evaluated per k), so that validation and grid are the same runs (S
 ```
 phop/data.py        the task: hops, samplers, batches (pure functions of (seed, index))
 phop/train_phop.py  training and evaluation of one run: python -m looped_lm.phop.train_phop
-phop/grid.py        validation and grid: python -m looped_lm.phop.grid run MODEL | report
+phop/grid.py        validation and grid: python -m looped_lm.phop.grid run MODEL | report | compare
 phop/loop_stats.py  the core's states of a checkpoint (injection): python -m looped_lm.phop.loop_stats CKPT
 phop/probe.py       accuracy per k and landing distance, in distribution and long-hop OOD: python -m looped_lm.phop.probe CKPT ...
+                    (--report RUN_DIR: the reach and the cells per k, over seeds)
 slurm/phop.sbatch, slurm/phop_grid.sh
 tests/looped_lm/test_phop.py
 ```
@@ -391,33 +392,100 @@ python -m looped_lm.phop.probe checkpoints/phop_sanford/{L4,L5,L6,loop1x6_noinj}
    (L4 below L5 and L6 in about every cell, k = 8 … 16) fits a reach growing with depth but
    decides nothing.
 
-Read together: the reach grows by a roughly fixed amount per layer (L2 solves k ≈ 5–6, chains about
-15 back; L3 k ≈ 13, about 38 back; L4 degrades past about 60), about 20 positions or 7 hops on 4
-symbols per layer: linear in depth with a large constant, not doubling. What matters is the
-chain's span (k × the mean hop distance) against the model's reach, not k alone. (The L2 and L3
-reaches are inferred from the mean distance per k; `probe.py` on their checkpoints measures them.)
-Hence a redesign of the task (larger alphabet, being planned) before the grid. Two follow-ups:
+Read together: the reach grows with depth (L2 solves k ≈ 5–6, L3 k ≈ 13, L4 degrades past about 60
+positions back), and what matters is the chain's span (k × the mean hop distance) against the
+model's reach, not k alone. Hence a redesign of the task (larger alphabet, Step 3b) before the grid.
+Two follow-ups, and a check from the logs:
 
 - the probe on L2 and L3 (the reach per depth, measured);
 - **L4 with learned absolute positions** (`L4_abs`: `--positions learned`, a learned position
   embedding added to the tokens and no rotary, as Sanford et al.), validation setting, 3 seeds.
   Hypothesis: relative positions (RoPE) make the window strategy easy, which is why our curves
   exceed theirs; if learned positions bring back doubling-like thresholds, that explains the
-  discrepancy.
+  discrepancy;
+- L4_abs at Sanford et al.'s budget (3.2M sequences), from its `metrics.jsonl`: if it is close to
+  their L4, the gap is mostly training budget.
 
 ```bash
-python -m looped_lm.phop.probe checkpoints/phop_sanford/{L2,L3}_s{0,1,2}/ckpt_latest.pt
+python -m looped_lm.phop.probe checkpoints/phop_sanford/{L2,L3,L4_abs}_s{0,1,2}/ckpt_latest.pt
 VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford slurm/phop_grid.sh L4_abs
+python -m looped_lm.phop.probe --report checkpoints/phop_sanford
 ```
 
-## Step 3b: the redesign at alphabet 16 (planned)
+**Results of the follow-ups.**
+
+1. *The reach per depth, measured* (`probe.py --report`: the last 10-position bin of the pooled
+   profile, k ≥ 1, at ≥ 0.9 in every seed, every earlier bin too; the 3 seeds agree in every row):
+
+   | model | reach | the next bin |
+   |---|---|---|
+   | L2 | 10–19 | 0.76 at 20–29 |
+   | L3 | 30–39 | 0.89 at 40–49 |
+   | L4 | 60–69 | 0.87 at 70–79 |
+   | L5, L6, loop1x6 (no injection) | ≥ 70–79 | the data stop at 80 |
+
+   About 20, 40 and 70 positions; with three points and 10-position bins, linear and doubling
+   growth cannot be told apart. At fixed k the accuracy falls with distance at every depth (the
+   window signature): L3 at k = 12, 0.973 (30–39), 0.906 (40–49), 0.655 (50–59), 0.398 (60–69);
+   L2 at k = 6, 0.961 (10–19), 0.805 (20–29), 0.428 (30–39). L2 also loses accuracy with k at a
+   fixed distance (10–19: 0.998 at k = 2, 0.961 at k = 6, 0.799 at k = 12); part of that may be
+   larger k landing farther back within the bin.
+2. *L4 with learned positions: not the explanation.* Largest k solved 15, 16, 15 (RoPE L4: 16, 16,
+   16); mean accuracy at k = 16 0.908 (RoPE 0.992); the final k first reached at steps
+   33,000–39,000 (RoPE 9,000–13,000). Still far beyond the bound (7) and Sanford et al.'s L4 (k ≤ 6
+   at 0.9, 0.388 at k = 16). RoPE makes the task easier and faster to learn; learned positions do
+   not bring back doubling-like thresholds. Whether L4_abs's accuracy also falls with distance at
+   fixed k (the window strategy is then not a RoPE artifact): the probe on its checkpoints, pending.
+3. *At Sanford et al.'s budget: the gap is not mostly budget.* 3.2M sequences (their 100,001 steps
+   of 32) is step 12,500 at batch 256; from `metrics.jsonl`, the mean of the evaluations at 12,000
+   and 13,000, mean over 3 seeds; largest k from the mean curve:
+
+   | k | 4 | 6 | 8 | 10 | 12 | 14 | 16 | largest k |
+   |---|---|---|---|---|---|---|---|---|
+   | L4_abs, 3.2M sequences | 0.999 | 0.987 | 0.958 | 0.907 | 0.830 | 0.734 | 0.655 | 10 |
+   | L4_abs, 12.8M (the end) | 1.000 | 1.000 | 1.000 | 0.998 | 0.991 | 0.964 | 0.908 | 16 |
+   | L4 (RoPE), 3.2M | 1.000 | 1.000 | 0.999 | 0.997 | 0.992 | 0.975 | 0.921 | 16 |
+   | Sanford L4, 3.2M | 0.985 | 0.938 | 0.784 | 0.641 | 0.533 | 0.467 | 0.388 | 6 |
+   | Sanford L5, 3.2M | 0.997 | 0.985 | 0.963 | 0.897 | 0.782 | 0.661 | 0.586 | 9 |
+
+   At equal data L4_abs is 0.17–0.30 above their L4 at k ≥ 8, close to their L5: about one layer
+   ahead. Of the gap at the end of our training, 50–80% (k = 16 … 8) is already there at equal data;
+   the extra training accounts for the rest. The comparison favours them: at step 12,500 our lr is
+   still about 0.88 × the peak (cosine over 50,000 steps), theirs has decayed to 0. The rest of the
+   gap is open (their dropout 0.1, batch 32 at lr 1e-4, GELU MLP with about 2/3 of our MLP
+   parameters, no output head, one run). The budget does show one thing: L4_abs's largest k grows
+   from 10 at 3.2M sequences to 15–16 at 12.8M, so on our models the largest k solved at a fixed
+   depth is a snapshot of training, not a limit. Whether theirs would also have kept improving is
+   not known (they did not train longer), so their phase transitions may be snapshots too, but
+   that is not shown.
+
+## Step 3b: the redesign at alphabet 16
 
 A = 16, N = 512, k = 0 … 16 mixed, dense targets, no repeated neighbours; the model and recipe of
-Step 3; L1 … L6 and loop1x2 … loop1x6 (no injection), 3 seeds. At A = 16 a hop goes back 14.6
-positions on average (2.9 at A = 4); at N = 512 the 16th lands 227 back (95th percentile 324) and
-is defined at 53% of positions: the A = 4, N = 98 setting scaled by 5 in distance, so the same k
-range fits. The step time at N = 512 is measured first (`--bench_steps`), and the budget (50,000
-steps or fewer) set from it.
+Step 3; L1 … L6 and loop1x2 … loop1x6 (no injection), 3 seeds, 33 runs (`grid run --preset a16`).
+At A = 16 a hop goes back 14.6 positions on average (2.9 at A = 4); at N = 512 the 16th lands 227
+back (95th percentile 324) and is defined at 53% of positions: the A = 4, N = 98 setting scaled by
+5 in distance, so the same k range fits.
+
+**Step time and budget.** Measured at N = 512 (L40S, batch 256, compiled, 7 loader workers):
+L1 12.7 ms, L6 54.2 ms, loop1x6 56.0 ms per step, about 4.4 + 8.3·d ms at effective depth d. The
+loader keeps up (one worker makes a batch in 61 ms, so 7 make about 115 a second; L1 needs 79).
+At A = 4 the deep models solved every k by 3,000–13,000 steps (L4 9,000–13,000, L5, L6 and loop1x6
+3,000–7,000), the shallow ones were still gaining until 33,000–41,000 (L2, L3, L4_abs). The cap
+stays 50,000, with an **early stop**: once every k is at ≥ 0.99 for 3 consecutive evaluations,
+2,000 more steps (with mixed k the stop value is the lowest accuracy over k). A run whose loss is
+still decreasing at the cap is extended on its own. Cost: about 17 GPU-h if every run reaches the
+cap, about 9 if the deep half (L4 … L6, loop1x4 … loop1x6) stops near 15,000; the longest job
+(L6, loop1x6) about 50 minutes.
+
+```bash
+PRESET=a16 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_a16 TIME_PHOP=01:15:00 \
+    slurm/phop_grid.sh L1 L2 L3 L4 L5 L6 loop1x{2,3,4,5,6}_noinj
+python -m looped_lm.phop.grid report --out_dir checkpoints/phop_a16 --looped _noinj
+python -m looped_lm.phop.grid compare checkpoints/phop_sanford checkpoints/phop_a16   # largest k per (depth, A)
+python -m looped_lm.phop.probe --bin 30 checkpoints/phop_a16/*/ckpt_latest.pt         # no skewed set at A = 16
+python -m looped_lm.phop.probe --report checkpoints/phop_a16
+```
 
 **Predictions (stated before the runs).**
 
@@ -429,7 +497,9 @@ steps or fewer) set from it.
 A window also predicts accuracy at fixed k falling with the landing distance (and it may shrink
 faster than 1/A: a windowed position carries 4 bits instead of 2); pointer composition predicts
 accuracy at fixed k independent of distance. (The A = 4 results cannot stand for pointer
-composition: they came from a window strategy.)
+composition: they came from a window strategy.) The window row's reaches were estimates from the
+mean distance per k; measured afterwards (Step 3, follow-up 1), about 20, 40, 70 and ≥ 80
+positions, they give largest k about 1, 2–3, 4–5, ≥ 5 (L4 slightly above the estimate).
 
 **Decision rule (fixed before the runs).**
 - Per-(k, distance) cells at fixed k (cells with fewer than 100 targets not read): flat → pointer
@@ -484,8 +554,15 @@ cos(s, e) after the last iteration, at init and at the end.
   in the saved config), no rotation (the forward pass equals the blocks with cos = 1, sin = 0),
   the same token at two positions gives different outputs; the grid's `L<d>_abs`;
 - the grid: the ladders' effective depths (three injection variants), the bound 2^(d−1) − 1, a
-  run's options (COMMON, the validation preset), the report over hand-written results (largest k
-  per seed, beyond-bound flags, the one-sided validation against Sanford et al.);
+  run's options (COMMON, the validation and a16 presets, `--preset` and `--validation` on the
+  command line, overrides after the preset), the report over hand-written results (largest k per
+  seed, beyond-bound flags, the one-sided validation against Sanford et al.), `compare` (largest
+  k per depth and alphabet);
+- mixed-k early stop: the stop value is the lowest accuracy over k, so one k at 0.98 holds a run
+  to the cap and every k at 0.995 stops it stop_extra steps after the third evaluation;
+- the probe: the skewed set skipped when the alphabet is not the number of weights; `--report`'s
+  reach (the first failing bin ends it, as does a bin with too few targets) and cells per k (the
+  smallest count over seeds, accuracy averaged over seeds);
 - Adafactor: the first step moves each element of a 1-D parameter by exactly lr
   (`adafactor_scale false`), by lr × RMS with `true`; the abort rule (aborts within the tolerance,
   not with 0, not at the cap; reason logged and in `result.json`); a smoke test writes `smoke.json`

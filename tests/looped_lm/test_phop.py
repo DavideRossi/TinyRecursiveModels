@@ -182,6 +182,18 @@ def test_summary_and_early_stop():
                                          "--stop_logs", "3", "--stop_extra", "20"])
             res = train_phop(cfg, mc)
         assert res["stopped_early"] and res["end_step"] == 50  # threshold met at 30 (evals 10, 20, 30), +20
+        # mixed k: the stop value is the lowest accuracy over k; one k at 0.98 holds the run to the cap
+        for low, stops in ((0.98, False), (0.995, True)):
+            tp.evaluate = lambda *a, low=low, **k: {"eval/acc_all": 1.0, "eval/acc_last": 1.0, "eval/loss_all": 0.0,
+                                                    "eval/loss_last": 0.0, "eval/n_all": 1, "eval/n_last": 1,
+                                                    **{f"eval/acc_k{j}": (low if j == 2 else 1.0) for j in range(4)}}
+            with tempfile.TemporaryDirectory() as d:
+                cfg, mc = parse_args(TINY + ["--run_name", "e", "--out_dir", d, "--k_max", "3", "--steps", "100",
+                                             "--stop_logs", "3", "--stop_extra", "20"])
+                res = train_phop(cfg, mc)
+            assert res["stopped_early"] == stops and res["end_step"] == (50 if stops else 100)
+            assert res["steps_to_stop_threshold"] == (10 if stops else None)
+            assert tp.stop_value({f"eval/acc_k{j}": (low if j == 2 else 1.0) for j in range(4)}, cfg) == low
     finally:
         tp.evaluate = real
 
@@ -362,6 +374,13 @@ def test_mixed_k_training_and_per_k_metrics():
         assert len(seen) == 2 and stats["max_rms_ratio"] == max(seen)  # evaluations at steps 10 and 20
         assert all("train/loss_max" in r for r in rows if "train/loss" in r)
         ck = torch.load(os.path.join(d, "m", "ckpt_latest.pt"), weights_only=False)
+        # the probe's CLI: the skewed set needs one weight per symbol, skipped otherwise
+        from looped_lm.phop import probe
+        path = os.path.join(d, "m", "ckpt_latest.pt")
+        for freqs, skipped in ((["0.5", "0.5"], True), (["0.4", "0.4", "0.1", "0.1"], False)):
+            probe.main([path, "--samples", "32", "--bin", "5", "--freqs"] + freqs)
+            out = json.load(open(os.path.join(d, "m", "probe_ckpt_latest.json")))
+            assert (out["skewed"] is None) == skipped and out["in"]["bin_width"] == 5
     model = LoopedLM(ModelConfig.from_dict(ck["model_config"]))
     model.load_state_dict(ck["model"])
     x, y = batch(cfg.data(), "eval", 1, range(64))
@@ -408,6 +427,19 @@ def test_grid_models_options_and_report():
     assert not mc.input_injection
     cfg, _ = parse_args(grid.options("L4", 0, "/tmp/x") + grid.VALIDATION)
     assert (cfg.k_max, cfg.length, cfg.steps) == (16, 98, 50000)
+    cfg, mc = parse_args(grid.options("loop1x3_noinj", 1, "/tmp/x") + grid.PRESETS["a16"])
+    assert (cfg.alphabet, cfg.length, cfg.k_max, cfg.steps, cfg.stop_logs, cfg.stop_threshold, cfg.stop_extra,
+            cfg.num_workers, cfg.lr) == (16, 512, 16, 50000, 3, 0.99, 2000, 7, 3e-4)
+    assert grid.PRESETS["validation"] == grid.VALIDATION
+    import looped_lm.phop.grid as g
+    seen = []
+    real_run, g.run = g.run, lambda model, seeds, out_dir, extra=(): seen.append((model, list(seeds), out_dir, list(extra)))
+    try:  # the CLI: --preset a16, --validation = --preset validation, overrides after the preset
+        g.main(["run", "L2", "--seeds", "0", "--out_dir", "o", "--preset", "a16", "--steps", "100"])
+        g.main(["run", "L2", "--seeds", "1", "--validation"])
+        assert seen[0] == ("L2", [0], "o", grid.A16 + ["--steps", "100"]) and seen[1][3] == grid.VALIDATION
+    finally:
+        g.run = real_run
     assert grid.SANFORD[4][4] == 0.985 and grid.SANFORD[6][16] == 0.938
     with tempfile.TemporaryDirectory() as d:
         def put(model, s, accs):
@@ -433,6 +465,37 @@ def test_grid_models_options_and_report():
         val = grid.validation(grid.collect(d))
         assert val["L4"]["pass"] and not val["L5"]["pass"] and val["L5"]["below"] == [12] and "L6" not in val
         assert summary["L4"]["largest_k_solved"] == [7, 7, 7] and summary["L2"]["largest_k_solved"] == [2]
+        with tempfile.TemporaryDirectory() as d16:  # compare: largest k per (depth, alphabet)
+            d4 = d
+            d = d16
+            put("L2", 0, [1.0, 0.95, 0.5] + [0.3] * 14)
+            put("loop1x6_noinj", 2, [1.0] * 3 + [0.5] * 14)
+            by = grid.compare(d4, d16, "_noinj")
+            assert by["A4"][2] == {"fixed": [2], "looped": []} and by["A16"][2] == {"fixed": [1], "looped": []}
+            assert by["A4"][6] == {"fixed": [], "looped": [5, 5, 5]} and by["A16"][6]["looped"] == [2]
+
+
+def test_probe_summary():
+    """probe --report: the reach is the last pooled bin at >= the threshold in every seed (every
+    earlier bin too, and >= min_n targets); per k, the cells with >= min_n targets in every seed,
+    averaged over seeds."""
+    from looped_lm.phop import probe
+    assert probe.reach([1.0, 0.95, 0.85, 0.99], [500] * 4, 0.9, 100) == 1  # stops at the first failing bin
+    assert probe.reach([1.0, 0.95, 0.95], [500, 500, 50], 0.9, 100) == 1  # too few targets
+    assert probe.reach([0.5, 1.0], [500, 500], 0.9, 100) is None
+    bins = ["0-9", "10-19", "20-29"]
+    with tempfile.TemporaryDirectory() as d:
+        for s, (pooled, k1) in enumerate([([1.0, 0.95, 0.5], [0.9, 0.8, None]), ([1.0, 0.85, 0.5], [1.0, 0.6, None])]):
+            os.makedirs(os.path.join(d, f"L2_s{s}"))
+            os.makedirs(os.path.join(d, f"L3_s{s}"))
+            p = {"in": {"bins": bins, "acc_per_bin": pooled, "n_per_bin": [1000, 1000, 1000],
+                        "acc_per_k": [1.0, 0.9], "acc_per_k_bin": [[1.0, None, None], k1],
+                        "n_per_k_bin": [[100, 0, 0], [500, 100 + 50 * s, 0]]}}
+            json.dump(p, open(os.path.join(d, f"L2_s{s}", "probe_ckpt_latest.json"), "w"))
+        s = probe.summary(d)
+        assert list(s) == ["L2"]  # L3 has no probe files
+        assert s["L2"]["reach_per_seed"] == ["10-19", "0-9"] and s["L2"]["reach"] == "0-9"
+        assert [(b, round(a, 9), n) for b, a, n in s["L2"]["cells"][1]] == [("0-9", 0.95, 500), ("10-19", 0.7, 100)]
 
 
 if __name__ == "__main__":

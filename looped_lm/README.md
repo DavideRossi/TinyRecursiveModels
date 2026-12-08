@@ -1118,7 +1118,7 @@ python tests/looped_lm/test_curriculum.py  # 9 tests
 python tests/looped_lm/test_mqar.py        # 5 tests
 python tests/looped_lm/test_induction.py   # 11 tests
 python tests/looped_lm/test_pipeline.py    # 7 tests
-python tests/looped_lm/test_phop.py        # 12 tests (p-hop induction, injection, positions; phop/README.md)
+python tests/looped_lm/test_phop.py        # 13 tests (p-hop induction, injection, positions; phop/README.md)
 ```
 
 - **Pipeline:** from scratch, the plan has the four stages in order with the baseline's

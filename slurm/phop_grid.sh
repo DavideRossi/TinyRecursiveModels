@@ -5,9 +5,11 @@
 #   slurm/phop_grid.sh L1 L2 ... loop1x8            # the grid, 5 seeds, into checkpoints/phop
 #   VALIDATION=1 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_sanford \
 #       slurm/phop_grid.sh L4 L5 L6 loop1x6 loop1x6_noinj loop1x6_lin
+#   PRESET=a16 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_a16 TIME_PHOP=01:15:00 slurm/phop_grid.sh L1 L2 ...
 #
 # Settings (environment): SEEDS (default "0 1 2 3 4"), OUT_DIR (default checkpoints/phop),
-# VALIDATION=1 (Sanford et al.'s setting: N = 98, k <= 16, 50,000 steps), TIME_PHOP (default 06:00:00),
+# PRESET (grid.PRESETS: "validation", Sanford et al.'s setting: N = 98, k <= 16, 50,000 steps; "a16",
+# alphabet 16, N = 512, early stop), VALIDATION=1 (the same as PRESET=validation), TIME_PHOP (default 06:00:00),
 # EXTRA (more train_phop options, e.g. "--steps 80000"). Submitting again is safe: a run with
 # result.json is not redone, and an interrupted one resumes from its checkpoint.
 set -euo pipefail
@@ -21,6 +23,7 @@ OUT_DIR="${OUT_DIR:-checkpoints/phop}"
 TIME="${TIME_PHOP:-06:00:00}"
 FLAGS=(--out_dir "${OUT_DIR}")
 [[ "${VALIDATION:-0}" == 1 ]] && FLAGS+=(--validation)
+[[ -n "${PRESET:-}" ]] && FLAGS+=(--preset "${PRESET}")
 read -r -a EXTRA_ARGS <<< "${EXTRA:-}"
 
 for m in "$@"; do

@@ -17,8 +17,9 @@ the model reads the symbols and predicts hop_p at each position with its (tied) 
 alphabet. This is classification per position, not next-token prediction. Evaluation on a fixed
 held-out set (the same for every run): accuracy over the positions with a defined hop (acc_all)
 and at the last position (acc_last); the run's metric is acc_last for target "last", acc_all
-otherwise. Early stop (stop_logs > 0): stop_extra steps after the metric has been >= stop_threshold
-for stop_logs consecutive evaluations. Writes metrics.jsonl, ckpt_latest.pt (resumed when the run
+otherwise. Early stop (stop_logs > 0): stop_extra steps after the stop value has been >=
+stop_threshold for stop_logs consecutive evaluations; the stop value is the run's metric, or with
+mixed k the lowest accuracy over k (every k at >= stop_threshold). Writes metrics.jsonl, ckpt_latest.pt (resumed when the run
 is started again) and, at the end, result.json; a run with result.json is done and not restarted.
 """
 import argparse
@@ -220,6 +221,14 @@ def loss_spikes(rows: list, after: int = 1000) -> list:
             and b["train/loss"] - a["train/loss"] > SPIKE_FLOOR]
 
 
+def stop_value(ev: dict, cfg: PhopTrainConfig) -> float:
+    """What the early stop compares with stop_threshold: the run's metric, or with mixed k the lowest
+    accuracy over k = 0 ... k_max."""
+    if cfg.k_max >= 0:
+        return min(per_k(ev, cfg.k_max))
+    return ev["eval/acc_last" if cfg.target == "last" else "eval/acc_all"]
+
+
 def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) -> dict:
     """result.json from the logged rows: the final evaluation, the first steps at which the run's
     metric reached success_threshold and stop_threshold, its maximum, and whether the training loss
@@ -248,6 +257,8 @@ def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) ->
         res.update({"p": None, "k_max": cfg.k_max, "acc_per_k": accs, "loss_spikes": loss_spikes(rows),
                     "largest_k_solved": largest_k_solved(accs, cfg.success_threshold),
                     "success": largest_k_solved(accs, cfg.success_threshold) == cfg.k_max,
+                    "steps_to_stop_threshold": next((r["step"] for r in evals
+                                                     if stop_value(r, cfg) >= cfg.stop_threshold), None),
                     "first_step_solved_k": [next((r["step"] for r in evals
                                                   if largest_k_solved(per_k(r, cfg.k_max), cfg.success_threshold) >= k),
                                                  None) for k in range(cfg.k_max + 1)]})
@@ -353,7 +364,7 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
                   + (f" largest k solved {largest_k_solved(per_k(r, cfg.k_max), cfg.success_threshold)}"
                      if cfg.k_max >= 0 else ""), flush=True)
             if cfg.stop_logs > 0 and stop["met_step"] is None:
-                stop["run"] = stop["run"] + 1 if r[metric] >= cfg.stop_threshold else 0
+                stop["run"] = stop["run"] + 1 if stop_value(r, cfg) >= cfg.stop_threshold else 0
                 if stop["run"] >= cfg.stop_logs:
                     stop["met_step"] = step
             if stop["met_step"] is not None and step >= stop["met_step"] + cfg.stop_extra and step < cap:
