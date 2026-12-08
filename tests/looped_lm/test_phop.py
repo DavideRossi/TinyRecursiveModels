@@ -194,6 +194,45 @@ def test_summary_and_early_stop():
             assert res["stopped_early"] == stops and res["end_step"] == (50 if stops else 100)
             assert res["steps_to_stop_threshold"] == (10 if stops else None)
             assert tp.stop_value({f"eval/acc_k{j}": (low if j == 2 else 1.0) for j in range(4)}, cfg) == low
+        # the plateau stop: progress = largest k changes, or some k's accuracy moves by > delta from the anchor
+        seq = {10: [1, .5, .1, .1], 20: [1, .53, .1, .1], 30: [1, .56, .1, .1], 40: [1, .57, .1, .1],
+               50: [1, .58, .1, .1], 60: [1, .95, .1, .1], 70: [1, .95, .1, .1]}
+        hist = sorted(seq.items())
+        assert tp.last_progress(hist[:2], 0.9, 0.05) == 10  # 0.03: not progress
+        assert tp.last_progress(hist[:3], 0.9, 0.05) == 30  # 0.06 from the anchor (10): progress
+        assert tp.last_progress(hist, 0.9, 0.05) == 60 and tp.last_progress([], 0.9, 0.05) is None
+        rows = [{"step": s, **{f"eval/acc_k{j}": a for j, a in enumerate(v)}} for s, v in hist]
+        assert tp.eval_history(rows + [{"step": 20, **{f"eval/acc_k{j}": 0.0 for j in range(4)}}], 3, 40)[1] == (20, [0.0] * 4)
+        calls = {"n": 0}
+
+        def stand_in(*a, **k):  # step 10 * n: seq above, then flat
+            calls["n"] += 1
+            v = seq.get(10 * calls["n"], seq[70])
+            return {"eval/acc_all": 1.0, "eval/acc_last": 1.0, "eval/loss_all": 0.0, "eval/loss_last": 0.0,
+                    "eval/n_all": 1, "eval/n_last": 1, **{f"eval/acc_k{j}": a for j, a in enumerate(v)}}
+        tp.evaluate = stand_in
+        with tempfile.TemporaryDirectory() as d:
+            cfg, mc = parse_args(TINY + ["--run_name", "pl", "--out_dir", d, "--k_max", "3", "--steps", "200",
+                                         "--plateau_window", "40", "--min_lr_ratio", "1.0"])
+            res = train_phop(cfg, mc)
+            assert (res["stop_reason"], res["end_step"], res["last_progress_step"], res["flat_steps"]) == \
+                ("plateau", 100, 60, 40)
+            assert tp.stop_reason({"stopped_early": True}) == "all_solved" and tp.stop_reason({}) == "cap"
+            # extension: a run that ended at its cap goes on with a larger --steps (constant lr only)
+            calls["n"] = 0
+            base = TINY + ["--out_dir", d, "--k_max", "3", "--min_lr_ratio", "1.0"]
+            cfg, mc = parse_args(base + ["--run_name", "x", "--steps", "30"])
+            assert train_phop(cfg, mc)["stop_reason"] == "cap"
+            cfg, mc = parse_args(base + ["--run_name", "x", "--steps", "50"])
+            res = train_phop(cfg, mc)
+            assert (res["stop_reason"], res["end_step"]) == ("cap", 50)
+            assert json.load(open(os.path.join(d, "x", "config.json")))["train"]["steps"] == 50
+            steps = [r["step"] for r in map(json.loads, open(os.path.join(d, "x", "metrics.jsonl"))) if "eval/acc_k0" in r]
+            assert steps == [10, 20, 30, 40, 50]
+            cfg, mc = parse_args(base + ["--run_name", "x", "--steps", "70", "--min_lr_ratio", "0.1"])
+            assert train_phop(cfg, mc)["end_step"] == 50  # the schedule depends on --steps: not extended
+            cfg, mc = parse_args(base + ["--run_name", "pl", "--steps", "400", "--plateau_window", "40"])
+            assert train_phop(cfg, mc)["end_step"] == 100  # ended by the plateau stop: not extended
     finally:
         tp.evaluate = real
 
@@ -431,6 +470,9 @@ def test_grid_models_options_and_report():
     assert (cfg.alphabet, cfg.length, cfg.k_max, cfg.steps, cfg.stop_logs, cfg.stop_threshold, cfg.stop_extra,
             cfg.num_workers, cfg.lr) == (16, 512, 16, 50000, 3, 0.99, 2000, 7, 3e-4)
     assert grid.PRESETS["validation"] == grid.VALIDATION
+    cfg, _ = parse_args(grid.options("L5", 0, "/tmp/x") + grid.PRESETS["a16_long"])
+    assert (cfg.alphabet, cfg.length, cfg.min_lr_ratio, cfg.steps, cfg.plateau_window, cfg.plateau_delta,
+            cfg.stop_logs, cfg.stop_threshold) == (16, 512, 1.0, 200000, 40000, 0.05, 3, 0.99)
     import looped_lm.phop.grid as g
     seen = []
     real_run, g.run = g.run, lambda model, seeds, out_dir, extra=(): seen.append((model, list(seeds), out_dir, list(extra)))

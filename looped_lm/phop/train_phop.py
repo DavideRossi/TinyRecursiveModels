@@ -19,7 +19,13 @@ held-out set (the same for every run): accuracy over the positions with a define
 and at the last position (acc_last); the run's metric is acc_last for target "last", acc_all
 otherwise. Early stop (stop_logs > 0): stop_extra steps after the stop value has been >=
 stop_threshold for stop_logs consecutive evaluations; the stop value is the run's metric, or with
-mixed k the lowest accuracy over k (every k at >= stop_threshold). Writes metrics.jsonl, ckpt_latest.pt (resumed when the run
+mixed k the lowest accuracy over k (every k at >= stop_threshold). Plateau stop (mixed k,
+plateau_window > 0): the run ends once plateau_window steps have passed since its last progress,
+an evaluation whose largest k solved differs from the anchor's or where some k's accuracy differs
+from the anchor's by more than plateau_delta (the anchor: the first evaluation, then each progress
+evaluation). result.json records stop_reason (all_solved, plateau, cap, aborted), the last progress
+step and the steps flat since. A run that ended at its cap with a constant lr after warm-up
+(min_lr_ratio 1) is extended when started again with a larger --steps. Writes metrics.jsonl, ckpt_latest.pt (resumed when the run
 is started again) and, at the end, result.json; a run with result.json is done and not restarted.
 """
 import argparse
@@ -76,6 +82,8 @@ class PhopTrainConfig:
     stop_threshold: float = 0.99
     stop_logs: int = 3                   # 0: no early stop
     stop_extra: int = 2000
+    plateau_window: int = 0              # mixed k, > 0: stop after this many steps without progress
+    plateau_delta: float = 0.05          # progress: largest k solved changes, or some k's accuracy by > this
     success_threshold: float = 0.9
     abort_step: int = 20000              # long runs: abort here if the training loss is still at chance
     abort_tolerance: float = 0.02        # ... within this fraction of ln(alphabet) (mean over the last 1,000 steps)
@@ -229,6 +237,35 @@ def stop_value(ev: dict, cfg: PhopTrainConfig) -> float:
     return ev["eval/acc_last" if cfg.target == "last" else "eval/acc_all"]
 
 
+def stop_reason(res: dict) -> str:
+    """How a finished run ended: its stop_reason, or for results written before it existed,
+    aborted / all_solved (the early stop) / cap."""
+    if res.get("stop_reason"):
+        return res["stop_reason"]
+    return "aborted" if res.get("abort_reason") else "all_solved" if res.get("stopped_early") else "cap"
+
+
+def eval_history(rows: list, k_max: int, upto: int = None) -> list:
+    """[(step, accuracy per k)] of the logged evaluations in step order, one per step (the last
+    logged: a resumed run logs again the steps after its checkpoint), up to step `upto`."""
+    by = {r["step"]: per_k(r, k_max) for r in rows if "eval/acc_k0" in r and (upto is None or r["step"] <= upto)}
+    return sorted(by.items())
+
+
+def last_progress(history: list, threshold: float, delta: float):
+    """The step of the last progress evaluation (None without evaluations): one whose largest k
+    solved (at threshold) differs from the anchor's, or where some k's accuracy differs from the
+    anchor's by more than delta. The anchor is the first evaluation, then each progress one."""
+    if not history:
+        return None
+    anchor = history[0]
+    for step, accs in history[1:]:
+        if (largest_k_solved(accs, threshold) != largest_k_solved(anchor[1], threshold)
+                or max(abs(a - b) for a, b in zip(accs, anchor[1])) > delta):
+            anchor = (step, accs)
+    return anchor[0]
+
+
 def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) -> dict:
     """result.json from the logged rows: the final evaluation, the first steps at which the run's
     metric reached success_threshold and stop_threshold, its maximum, and whether the training loss
@@ -254,7 +291,9 @@ def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) ->
         # mixed k: per-k accuracy, the largest k solved (every k' <= k at >= success_threshold), and
         # for each k the first evaluation step at which the largest k solved was >= k
         accs = per_k(final, cfg.k_max)
+        lp = last_progress(eval_history(rows, cfg.k_max, end_step), cfg.success_threshold, cfg.plateau_delta)
         res.update({"p": None, "k_max": cfg.k_max, "acc_per_k": accs, "loss_spikes": loss_spikes(rows),
+                    "last_progress_step": lp, "flat_steps": end_step - lp if lp is not None else None,
                     "largest_k_solved": largest_k_solved(accs, cfg.success_threshold),
                     "success": largest_k_solved(accs, cfg.success_threshold) == cfg.k_max,
                     "steps_to_stop_threshold": next((r["step"] for r in evals
@@ -277,17 +316,26 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     classes = cfg.alphabet
     bench = cfg.bench_steps > 0
     result_path = os.path.join(cfg.run_dir, "result.json")
+    ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
+    extending = False
     if not bench and os.path.exists(result_path):
-        print(f"{cfg.run_dir}: done ({result_path})", flush=True)
         with open(result_path) as f:
-            return json.load(f)
+            done = json.load(f)
+        if not (stop_reason(done) == "cap" and cfg.steps > done["end_step"] and os.path.exists(ckpt_path)):
+            print(f"{cfg.run_dir}: done ({result_path})", flush=True)
+            return done
+        if cfg.min_lr_ratio != 1.0:
+            print(f"{cfg.run_dir}: ended at its cap ({done['end_step']}); not extended to {cfg.steps}: the lr "
+                  f"schedule depends on --steps (extension needs a constant lr, --min_lr_ratio 1)", flush=True)
+            return done
+        extending = True
     device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
     amp = device.type == "cuda"
     torch.manual_seed(cfg.seed)
     model = LoopedLM(model_cfg).to(device)
     opt = make_optimizer(model, cfg)
     step, stop = 0, {"run": 0, "met_step": None}
-    ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
+    history = []  # [(step, accuracy per k)]: the plateau stop
     if not bench:
         os.makedirs(cfg.run_dir, exist_ok=True)
         if os.path.exists(ckpt_path):
@@ -295,7 +343,14 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
             model.load_state_dict(ck["model"])
             opt.load_state_dict(ck["optimizer"])
             step, stop = ck["step"], ck["stop"]
-            print(f"resumed {cfg.run_dir} at step {step}", flush=True)
+            print(f"{'extending' if extending else 'resumed'} {cfg.run_dir} at step {step}"
+                  + (f" to {cfg.steps}" if extending else ""), flush=True)
+            if extending:  # the training config now holds the new cap
+                with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
+                    json.dump({"train": dataclasses.asdict(cfg), "model": model_cfg.to_dict()}, f, indent=1)
+            if cfg.k_max >= 0:
+                with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
+                    history = eval_history([json.loads(line) for line in f], cfg.k_max, step)
         else:
             with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
                 json.dump({"train": dataclasses.asdict(cfg), "model": model_cfg.to_dict()}, f, indent=1)
@@ -329,7 +384,7 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     cap = cfg.bench_steps if bench else cfg.steps
     stop_after = stop_after or cfg.stop_after or None
     chance = math.log(cfg.alphabet)
-    losses, times, stopped, abort = [], [], False, None
+    losses, times, stopped, abort, plateau = [], [], False, None, False
     recent = collections.deque(maxlen=1000)  # the last 1,000 training losses (abort rule, smoke test)
     model.train()
     while step < cap:
@@ -370,6 +425,13 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
             if stop["met_step"] is not None and step >= stop["met_step"] + cfg.stop_extra and step < cap:
                 stopped = True  # at an evaluation step: the last evaluation is this step's
                 break
+            if cfg.k_max >= 0:
+                history.append((step, per_k(r, cfg.k_max)))
+                lp = last_progress(history, cfg.success_threshold, cfg.plateau_delta)
+                if cfg.plateau_window > 0 and step - lp >= cfg.plateau_window and step < cap:
+                    plateau = True
+                    print(f"plateau: no progress since step {lp} ({step - lp} steps)", flush=True)
+                    break
         if cfg.abort_step and step == cfg.abort_step and step < cap:  # long runs only
             m = statistics.mean(recent)
             if abs(m - chance) / chance < cfg.abort_tolerance:
@@ -406,6 +468,7 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
         rows = [json.loads(line) for line in f]
     res = summarize(rows, cfg, step, stopped)
     res["abort_reason"] = abort
+    res["stop_reason"] = ("aborted" if abort else "all_solved" if stopped else "plateau" if plateau else "cap")
     res["status"] = ("aborted: inconclusive, investigate (the loss never left chance; not a failed run)" if abort
                      else "completed")
     if looped:  # and at the end, with the largest RMS ratio seen at any evaluation
@@ -426,7 +489,8 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)
     print(f"{cfg.run_name}: final {res['final']:.4f}, success {res['success']}, end step {step}"
-          f"{' (early stop)' if stopped else ''}{' (aborted)' if abort else ''}", flush=True)
+          f"{' (early stop)' if stopped else ''}{' (plateau)' if plateau else ''}{' (aborted)' if abort else ''}",
+          flush=True)
     return res
 
 

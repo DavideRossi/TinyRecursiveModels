@@ -440,7 +440,7 @@ python -m looped_lm.phop.probe --report checkpoints/phop_sanford
    0.869 (50–59), 0.725 (60–69), 0.569 (70–79, n 256), where RoPE L4 has 0.999, 0.998, 0.992, 0.962,
    0.874; at k = 12, 0.995, 0.986, 0.943, 0.792 (30–39 … 60–69) against 1.000, 1.000, 0.997, 0.972.
    Learned positions shorten the window; they do not replace it.
-3. *At Sanford et al.'s budget: the gap is not mostly budget.* 3.2M sequences (their 100,001 steps
+3. *At Sanford et al.'s budget: budget explains only part of the gap.* 3.2M sequences (their 100,001 steps
    of 32) is step 12,500 at batch 256; from `metrics.jsonl`, the mean of the evaluations at 12,000
    and 13,000, mean over 3 seeds; largest k from the mean curve:
 
@@ -455,9 +455,10 @@ python -m looped_lm.phop.probe --report checkpoints/phop_sanford
    At equal data L4_abs is 0.17–0.30 above their L4 at k ≥ 8, close to their L5: about one layer
    ahead. Of the gap at the end of our training, 50–80% (k = 16 … 8) is already there at equal data;
    the extra training accounts for the rest. The comparison favours them: at step 12,500 our lr is
-   still about 0.88 × the peak (cosine over 50,000 steps), theirs has decayed to 0. The rest of the
-   gap is open (their dropout 0.1, batch 32 at lr 1e-4, GELU MLP with about 2/3 of our MLP
-   parameters, no output head, one run). The budget does show one thing: L4_abs's largest k grows
+   still about 0.88 × the peak (cosine over 50,000 steps), theirs has decayed to 0. **Conclusion:
+   budget explains only part of the gap; at their 3.2M sequences L4_abs is still about a layer
+   ahead of their L4. The rest of the gap is unexplained** (the remaining differences are the
+   deviations listed under Protocol; none was tested on its own). The budget does show one thing: L4_abs's largest k grows
    from 10 at 3.2M sequences to 15–16 at 12.8M, so on our models the largest k solved at a fixed
    depth is a snapshot of training, not a limit. Whether theirs would also have kept improving is
    not known (they did not train longer), so their phase transitions may be snapshots too, but
@@ -538,9 +539,56 @@ next to A = 4 (`grid compare`):
   L5, L6 and the looped models 50,000 steps is a snapshot, not convergence. The loss-trend detector
   flags only 2 runs (L6 s1, loop1x5 s0): between steps the loss is flat, so it misses staircase
   learning.
+- **The plateaus before a step are silent.** Accuracy on the next k sits at about 0.11 for up to
+  36,000 steps (loop1x5 s0: k = 6 at chance from 11,000 to 47,000), and the eval loss moves 0.000–
+  0.010 nats per 10,000 steps there, no more than in finished runs (L4: about 0.012). A no-progress
+  rule (largest k, or some k's accuracy by > 0.05, over a window) applied to these runs stops 4
+  looped runs before a later step with a 10,000-step window (loop1x4 s1 at 20,000 with k = 3, later
+  5; loop1x4 s2 at 20,000, 3 → 7; loop1x5 s0 at 21,000, 5 → 7; loop1x5 s2 at 26,000, 7 → 9), 3 with
+  15,000 or 20,000, 1 with 30,000, none with 40,000. Step 3c uses 40,000.
 - **Looped below fixed** at equal effective depth from d = 3, with a wide spread across seeds
   (loop1x6: 3, 9, 13); at A = 4 loop1x6 solved every k ≤ 16. Given the late arrivals, this may be
   slower learning rather than a lower limit.
+
+## Step 3c: longer runs at alphabet 16
+
+To tell slow learning from a limit: L4, L5, L6, loop1x4, loop1x5 and loop1x6 (no injection), 3
+seeds, 18 runs (`grid run --preset a16_long`, `checkpoints/phop_a16_long`): the A = 16 setting with
+a **constant lr** after warm-up (3e-4, `--min_lr_ratio 1`), so that a run can be extended, and a
+cap of 200,000 steps. L4 is the bridge: it should still reach 7 (the schedule changes from cosine
+to constant).
+
+**Stops.** (1) *All solved:* every k ≤ 16 at ≥ 0.99 for 3 evaluations, then 2,000 steps. (2) *No
+progress for 40,000 steps* (`--plateau_window 40000 --plateau_delta 0.05`): progress is an
+evaluation whose largest k solved differs from the anchor's or where some k's accuracy differs
+from the anchor's by more than 0.05; the anchor is the first evaluation, then each progress
+evaluation (a slow drift counts once it adds up to 0.05). The window is the shortest with no
+false stop on the 50,000-step runs (Step 3b; with this anchored rule as with the window comparison:
+4 false stops at 10,000, 3 at 20,000, 1 at 30,000, none at 40,000); those plateaus were measured under a cosine
+schedule and over at most 50,000 steps, so longer ones are possible. (3) *The cap.* **L4 and L5
+cannot meet the all-solved stop** (bounds 7 and 15 < 16): unless they solve beyond their bound
+(the report flags it, `*`), they end by the plateau stop or the cap. A run that ended at its cap is
+extended by submitting it again with a larger `--steps` (`EXTRA="--steps 300000"`); with a
+decaying lr this is refused, since the schedule depends on `--steps`.
+
+**Report** (`grid report`), per run: how it ended (`all_solved`, `plateau`, `cap`, `aborted`), the
+step of its last progress and the steps flat since, recomputed from `metrics.jsonl` (so also for
+the runs of Step 3b), and the beyond-bound flag. On the Step 3b runs every run but loop1x6 s0
+(flat since 6,000) had progressed within the last 40,000 steps: at 50,000 steps the rule cannot yet
+call a run finished.
+
+**Cost.** Step times at N = 512 (L4 and L5 interpolated, loop1x4 and loop1x5 interpolated from
+loop1x6): L4 37.6, L5 45.9, L6 54.2, loop1x4 about 39.5, loop1x5 about 47.8, loop1x6 56.0 ms. At the
+cap, 3 seeds: 6.3, 7.7, 9.0, 6.6, 8.0, 9.3 GPU-h, about 48 with evaluation; likely 30–40 (L4 should
+stop near 50,000–70,000, the others run most of the way). The longest job (L6, loop1x6 to 200,000)
+about 3.3 h.
+
+```bash
+PRESET=a16_long SEEDS="0 1 2" OUT_DIR=checkpoints/phop_a16_long TIME_PHOP=04:00:00 \
+    slurm/phop_grid.sh L4 L5 L6 loop1x{4,5,6}_noinj
+python -m looped_lm.phop.grid report --out_dir checkpoints/phop_a16_long --looped _noinj
+python -m looped_lm.phop.grid compare checkpoints/phop_sanford checkpoints/phop_a16_long
+```
 
 ## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
 
@@ -594,6 +642,12 @@ cos(s, e) after the last iteration, at init and at the end.
   k per depth and alphabet);
 - mixed-k early stop: the stop value is the lowest accuracy over k, so one k at 0.98 holds a run
   to the cap and every k at 0.995 stops it stop_extra steps after the third evaluation;
+- the plateau stop: the anchored progress rule (0.03 from the anchor is not progress, 0.06 is, a
+  change of largest k is), the evaluation history one row per step (a resumed run's last), a run
+  stopping plateau_window steps after its last progress with stop_reason, last_progress_step and
+  flat_steps; stop_reason for older results; extension: a run that ended at its cap goes on to
+  a larger --steps (its config updated, the evaluations continuing), not with a decaying lr, not
+  after a plateau stop; the a16_long preset;
 - the probe: the skewed set skipped when the alphabet is not the number of weights; `--report`'s
   reach (the first failing bin ends it, as does a bin with too few targets) and cells per k (the
   smallest count over seeds, accuracy averaged over seeds);

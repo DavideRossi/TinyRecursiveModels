@@ -16,8 +16,11 @@ cosine to 10%, batch 256, evaluation every 1,000 steps on 8,192 held-out sequenc
 Presets (PRESETS, after COMMON): "validation" (`--validation`), Sanford et al.'s setting: N = 98,
 k <= 16, 50,000 steps; "a16", the redesign (README Step 3b): alphabet 16, N = 512, k <= 16, at most
 50,000 steps, early stop once every k is at >= 0.99 for 3 evaluations (then 2,000 more steps),
-7 loader workers. The grid's step budget (50,000 here) is to be set from where the validation
-curves flatten.
+7 loader workers; "a16_long", the longer runs (README Step 3c): a16 with a constant lr after
+warm-up (min_lr_ratio 1), a cap of 200,000 steps, and the plateau stop (no progress for 40,000
+steps, progress = largest k solved changing or some k's accuracy moving by > 0.05); a run that
+ended at its cap is extended by running it again with a larger --steps. The grid's step budget
+(50,000 here) is to be set from where the validation curves flatten.
 
 `compare`: the largest k solved per (effective depth, alphabet), from a run directory at each
 alphabet, fixed and looped, with the bound 2^(d-1) - 1.
@@ -26,7 +29,9 @@ alphabet, fixed and looped, with the bound 2^(d-1) - 1.
 and looped side by side (the looped ladder: loop1xN + SUFFIX), with the theoretical bound: depth d
 suffices for k <= 2^(d-1) - 1 (d >= floor(log2 k) + 2, Sanford et al. Theorem 4.2); the mean
 accuracy per k per model; runs solving beyond their bound (to investigate); runs whose loss was
-still decreasing at the end; the looped models' state statistics (loop_stats). --validation adds
+still decreasing at the end; per run, how it ended (all_solved, plateau, cap, aborted), its last
+progress step and the steps flat since (recomputed from metrics.jsonl, so also for runs from before
+the plateau stop); the looped models' state statistics (loop_stats). --validation adds
 the acceptance test against Sanford et al.: for every k <= 16, the mean over seeds >= their
 accuracy - 0.05 (L4, L5, L6); the three loop1x6 variants next to L6; their loop stats per
 iteration at the end, the largest RMS ratio seen and the loss spikes; and the injection rule,
@@ -42,7 +47,7 @@ import statistics
 import sys
 
 from ..model import ModelConfig
-from .train_phop import PhopTrainConfig, parse_args, summarize, train_phop
+from .train_phop import PhopTrainConfig, parse_args, stop_reason, summarize, train_phop
 
 SEEDS = (0, 1, 2, 3, 4)
 INJECTIONS = {"": [], "_noinj": ["--input_injection", "false"], "_lin": ["--injection", "linear"]}
@@ -58,7 +63,10 @@ COMMON = ["--width", "128", "--num_heads", "4", "--head_dim", "32", "--mlp_hidde
 VALIDATION = ["--length", "98", "--k_max", "16", "--steps", "50000"]
 A16 = ["--alphabet", "16", "--length", "512", "--k_max", "16", "--steps", "50000", "--stop_logs", "3",
        "--stop_threshold", "0.99", "--stop_extra", "2000", "--num_workers", "7"]
-PRESETS = {"validation": VALIDATION, "a16": A16}
+PLATEAU_WINDOW = 40000  # a16_long's plateau stop, and the report's "still improving" (flat for less)
+A16_LONG = A16 + ["--min_lr_ratio", "1.0", "--steps", "200000", "--plateau_window", str(PLATEAU_WINDOW),
+                  "--plateau_delta", "0.05"]
+PRESETS = {"validation": VALIDATION, "a16": A16, "a16_long": A16_LONG}
 SUCCESS = 0.9
 TOLERANCE = 0.05  # validation: our mean accuracy >= Sanford et al.'s - TOLERANCE, at every k <= 16
 # Sanford et al.'s token error per k = 0 ... 16 (their repo, local/errors.json: width 128, 4 heads,
@@ -124,7 +132,8 @@ def redetect(res: dict, run_dir: str) -> dict:
     names = {f.name for f in dataclasses.fields(PhopTrainConfig)}
     cfg = PhopTrainConfig(**{k: v for k, v in train.items() if k in names})
     s = summarize(rows, cfg, res.get("end_step", cfg.steps), res.get("stopped_early", False))
-    keys = ("loss_rel_drop", "loss_abs_drop", "loss_decreasing") + (("loss_spikes",) if "loss_spikes" in s else ())
+    keys = ("loss_rel_drop", "loss_abs_drop", "loss_decreasing") + tuple(
+        k for k in ("loss_spikes", "last_progress_step", "flat_steps") if k in s)
     return {**res, **{k: s[k] for k in keys}}
 
 
@@ -214,6 +223,15 @@ def report(out_dir: str, looped: str = "", json_out: str = None, check_validatio
           "> 0.01 nats):"
           + ("".join(f"\n  {run_name(m, s)}: drop {r['loss_rel_drop']:.3f}, largest k {r['largest_k_solved']}"
                      for m, s, r in still) or " none"))
+    print(f"\nPer run: how it ended, the last progress (largest k solved, or some k's accuracy by > 0.05, against "
+          f"the previous progress), steps flat since; still improving: flat < {PLATEAU_WINDOW}; * beyond its bound")
+    for m, recs in res.items():
+        for s, r in sorted(recs.items()):
+            lp, flat = r.get("last_progress_step"), r.get("flat_steps")
+            print(f"  {run_name(m, s):20s} {stop_reason(r):10s} end {r.get('end_step', '-')!s:>6s}  "
+                  f"largest k {r['largest_k_solved']:2d}{'*' if r['largest_k_solved'] > bound(effective_depth(m)) else ' '}"
+                  f"  last progress {lp if lp is not None else '-'!s:>6s}  flat {flat if flat is not None else '-'!s:>6s}"
+                  + ("  still improving" if flat is not None and flat < PLATEAU_WINDOW else ""))
     stats = {m: recs for m, recs in res.items() if any("loop_stats" in r for r in recs.values())}
     if stats:
         print("\nLooped models, state after the last iteration: RMS(s)/RMS(e) and cos(s, e), at init -> at the end")
@@ -298,7 +316,7 @@ def main(argv=None):
     args, extra = a.parse_known_args(argv)
     if args.cmd == "run":
         if args.validation and args.preset not in (None, "validation"):
-            a.error("--validation and --preset a16 exclude each other")
+            a.error(f"--validation and --preset {args.preset} exclude each other")
         preset = "validation" if args.validation else args.preset
         run(args.model, args.seeds, args.out_dir, (PRESETS[preset] if preset else []) + extra)
         return
