@@ -232,7 +232,27 @@ def test_summary_and_early_stop():
             cfg, mc = parse_args(base + ["--run_name", "x", "--steps", "70", "--min_lr_ratio", "0.1"])
             assert train_phop(cfg, mc)["end_step"] == 50  # the schedule depends on --steps: not extended
             cfg, mc = parse_args(base + ["--run_name", "pl", "--steps", "400", "--plateau_window", "40"])
-            assert train_phop(cfg, mc)["end_step"] == 100  # ended by the plateau stop: not extended
+            assert train_phop(cfg, mc)["end_step"] == 100  # ended by the plateau stop, same window: not extended
+            # ... with the window off it goes on to the cap, and records its earlier end
+            cfg, mc = parse_args(base + ["--run_name", "pl", "--steps", "140", "--plateau_window", "0"])
+            res = train_phop(cfg, mc)
+            assert (res["stop_reason"], res["end_step"], res["last_progress_step"], res["flat_steps"]) == \
+                ("cap", 140, 60, 80)
+            assert res["extended_from"] == [{"end_step": 100, "stop_reason": "plateau"}]
+            steps = [r["step"] for r in map(json.loads, open(os.path.join(d, "pl", "metrics.jsonl"))) if "eval/acc_k0" in r]
+            assert steps == list(range(10, 150, 10))
+            cfg, mc = parse_args(base + ["--run_name", "pl", "--steps", "160"])
+            assert train_phop(cfg, mc)["extended_from"] == [{"end_step": 100, "stop_reason": "plateau"},
+                                                            {"end_step": 140, "stop_reason": "cap"}]
+        # extendable: a larger --steps, and a cap, or a plateau stop the new window would not repeat at once
+        plat = {"stop_reason": "plateau", "end_step": 100, "last_progress_step": 60}
+        mk = lambda **o: tp.PhopTrainConfig(**{"steps": 200, **o})  # noqa: E731
+        assert tp.extendable(plat, mk(plateau_window=0)) and tp.extendable(plat, mk(plateau_window=50))
+        assert not tp.extendable(plat, mk(plateau_window=40)) and not tp.extendable(plat, mk(steps=100, plateau_window=0))
+        assert tp.extendable({"stop_reason": "cap", "end_step": 100}, mk())
+        assert not tp.extendable({"stop_reason": "all_solved", "end_step": 100}, mk())
+        assert tp.solved_ks([1, .95, .5, .92, .91, .1, .9], 0.9) == [0, 1, 3, 4, 6]
+        assert tp.k_ranges([0, 1, 3, 4, 6]) == "0-1,3-4,6" and tp.k_ranges([]) == "-" and tp.k_ranges([5]) == "5"
     finally:
         tp.evaluate = real
 
@@ -503,10 +523,16 @@ def test_grid_models_options_and_report():
         assert choice["means"] == {"": 8, "_noinj": 5, "_lin": 8} and choice["tie"] and choice["chosen"] == "_noinj"
         put("loop1x6_lin", 0, [1.0] * 10 + [0.5] * 7)                   # k = 9, 8, 8: mean 8.33
         assert grid.choose_injection(grid.collect(d))["chosen"] == "_lin"
-        summary = grid.report(d, check_validation=True)
+        put("loop1x4_noinj", 0, [1.0] * 8 + [0.3] + [1.0] * 3 + [0.3] * 5)  # a hole at k = 8; 9-11 beyond 7
+        summary = grid.report(d, check_validation=True, json_out=os.path.join(d, "r.json"))
         val = grid.validation(grid.collect(d))
         assert val["L4"]["pass"] and not val["L5"]["pass"] and val["L5"]["below"] == [12] and "L6" not in val
         assert summary["L4"]["largest_k_solved"] == [7, 7, 7] and summary["L2"]["largest_k_solved"] == [2]
+        assert summary["loop1x4_noinj"]["largest_k_solved"] == [7]
+        assert summary["loop1x4_noinj"]["solved_k"] == [list(range(8)) + [9, 10, 11]]
+        rj = json.load(open(os.path.join(d, "r.json")))
+        assert ["loop1x4_noinj", 0, [9, 10, 11]] in rj["beyond_bound"] and ["L2", 0, [2]] in rj["beyond_bound"]
+        assert rj["holes"] == [["loop1x4_noinj", 0, list(range(8)) + [9, 10, 11]]]
         with tempfile.TemporaryDirectory() as d16:  # compare: largest k per (depth, alphabet)
             d4 = d
             d = d16

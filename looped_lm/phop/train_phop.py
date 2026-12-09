@@ -24,8 +24,11 @@ plateau_window > 0): the run ends once plateau_window steps have passed since it
 an evaluation whose largest k solved differs from the anchor's or where some k's accuracy differs
 from the anchor's by more than plateau_delta (the anchor: the first evaluation, then each progress
 evaluation). result.json records stop_reason (all_solved, plateau, cap, aborted), the last progress
-step and the steps flat since. A run that ended at its cap with a constant lr after warm-up
-(min_lr_ratio 1) is extended when started again with a larger --steps. Writes metrics.jsonl, ckpt_latest.pt (resumed when the run
+step and the steps flat since, and solved_k, every k at >= success_threshold (holes included).
+A run with a constant lr after warm-up (min_lr_ratio 1) is extended when started again with a
+larger --steps, if it ended at its cap, or on the plateau stop and the new window would not stop it
+at once (--plateau_window 0: off; or longer than the steps it had been flat); result.json then
+lists the earlier ends (extended_from). Writes metrics.jsonl, ckpt_latest.pt (resumed when the run
 is started again) and, at the end, result.json; a run with result.json is done and not restarted.
 """
 import argparse
@@ -245,6 +248,36 @@ def stop_reason(res: dict) -> str:
     return "aborted" if res.get("abort_reason") else "all_solved" if res.get("stopped_early") else "cap"
 
 
+def extendable(res: dict, cfg: PhopTrainConfig) -> bool:
+    """Whether a finished run continues under cfg: a larger --steps than its end, and it ended at its
+    cap, or on the plateau stop and cfg's window would not stop it at once (window off, or longer
+    than the steps it had been flat). The lr condition is checked by the caller."""
+    if cfg.steps <= res.get("end_step", cfg.steps):
+        return False
+    reason = stop_reason(res)
+    if reason == "plateau":
+        lp = res.get("last_progress_step")
+        return cfg.plateau_window == 0 or (lp is not None and res["end_step"] - lp < cfg.plateau_window)
+    return reason == "cap"
+
+
+def solved_ks(accs: list, threshold: float) -> list:
+    """Every k with accuracy >= threshold (holes included, unlike largest_k_solved)."""
+    return [k for k, a in enumerate(accs) if a >= threshold]
+
+
+def k_ranges(ks: list) -> str:
+    """[0, 1, 2, 3, 5, 6, 9] -> "0-3,5-6,9"; "-" for none."""
+    out, start = [], None
+    for i, k in enumerate(ks):
+        if start is None:
+            start = k
+        if i + 1 == len(ks) or ks[i + 1] != k + 1:
+            out.append(f"{start}" if start == k else f"{start}-{k}")
+            start = None
+    return ",".join(out) or "-"
+
+
 def eval_history(rows: list, k_max: int, upto: int = None) -> list:
     """[(step, accuracy per k)] of the logged evaluations in step order, one per step (the last
     logged: a resumed run logs again the steps after its checkpoint), up to step `upto`."""
@@ -295,6 +328,7 @@ def summarize(rows: list, cfg: PhopTrainConfig, end_step: int, stopped: bool) ->
         res.update({"p": None, "k_max": cfg.k_max, "acc_per_k": accs, "loss_spikes": loss_spikes(rows),
                     "last_progress_step": lp, "flat_steps": end_step - lp if lp is not None else None,
                     "largest_k_solved": largest_k_solved(accs, cfg.success_threshold),
+                    "solved_k": solved_ks(accs, cfg.success_threshold),
                     "success": largest_k_solved(accs, cfg.success_threshold) == cfg.k_max,
                     "steps_to_stop_threshold": next((r["step"] for r in evals
                                                      if stop_value(r, cfg) >= cfg.stop_threshold), None),
@@ -317,16 +351,17 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     bench = cfg.bench_steps > 0
     result_path = os.path.join(cfg.run_dir, "result.json")
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
-    extending = False
+    extending, done = False, None
     if not bench and os.path.exists(result_path):
         with open(result_path) as f:
             done = json.load(f)
-        if not (stop_reason(done) == "cap" and cfg.steps > done["end_step"] and os.path.exists(ckpt_path)):
+        if not (extendable(done, cfg) and os.path.exists(ckpt_path)):
             print(f"{cfg.run_dir}: done ({result_path})", flush=True)
             return done
         if cfg.min_lr_ratio != 1.0:
-            print(f"{cfg.run_dir}: ended at its cap ({done['end_step']}); not extended to {cfg.steps}: the lr "
-                  f"schedule depends on --steps (extension needs a constant lr, --min_lr_ratio 1)", flush=True)
+            print(f"{cfg.run_dir}: ended at step {done['end_step']} ({stop_reason(done)}); not extended to "
+                  f"{cfg.steps}: the lr schedule depends on --steps (extension needs a constant lr, "
+                  f"--min_lr_ratio 1)", flush=True)
             return done
         extending = True
     device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
@@ -344,7 +379,9 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
             opt.load_state_dict(ck["optimizer"])
             step, stop = ck["step"], ck["stop"]
             print(f"{'extending' if extending else 'resumed'} {cfg.run_dir} at step {step}"
-                  + (f" to {cfg.steps}" if extending else ""), flush=True)
+                  + (f" to {cfg.steps} (it ended: {stop_reason(done)}"
+                     + (f", plateau window now {cfg.plateau_window or 'off'}" if stop_reason(done) == "plateau"
+                        else "") + ")" if extending else ""), flush=True)
             if extending:  # the training config now holds the new cap
                 with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
                     json.dump({"train": dataclasses.asdict(cfg), "model": model_cfg.to_dict()}, f, indent=1)
@@ -469,6 +506,9 @@ def train_phop(cfg: PhopTrainConfig, model_cfg: ModelConfig, stop_after: int = N
     res = summarize(rows, cfg, step, stopped)
     res["abort_reason"] = abort
     res["stop_reason"] = ("aborted" if abort else "all_solved" if stopped else "plateau" if plateau else "cap")
+    if extending:  # the earlier ends, oldest first
+        res["extended_from"] = done.get("extended_from", []) + [{"end_step": done["end_step"],
+                                                                 "stop_reason": stop_reason(done)}]
     res["status"] = ("aborted: inconclusive, investigate (the loss never left chance; not a failed run)" if abort
                      else "completed")
     if looped:  # and at the end, with the largest RMS ratio seen at any evaluation

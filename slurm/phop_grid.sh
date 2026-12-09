@@ -7,14 +7,16 @@
 #       slurm/phop_grid.sh L4 L5 L6 loop1x6 loop1x6_noinj loop1x6_lin
 #   PRESET=a16 SEEDS="0 1 2" OUT_DIR=checkpoints/phop_a16 TIME_PHOP=01:15:00 slurm/phop_grid.sh L1 L2 ...
 #   PRESET=a16_long SEEDS="0 1 2" OUT_DIR=checkpoints/phop_a16_long TIME_PHOP=04:00:00 slurm/phop_grid.sh L4 ...
-#   (extend runs that ended at their cap: the same command with EXTRA="--steps 300000")
+#   (extend runs that ended at their cap: the same command with EXTRA="--steps 300000"; runs that
+#   ended on the plateau stop: EXTRA="--plateau_window 0", with the cap or a larger --steps)
 #
 # Settings (environment): SEEDS (default "0 1 2 3 4"), OUT_DIR (default checkpoints/phop),
 # PRESET (grid.PRESETS: "validation", Sanford et al.'s setting: N = 98, k <= 16, 50,000 steps; "a16",
 # alphabet 16, N = 512, early stop; "a16_long", constant lr, 200,000 steps, plateau stop),
 # VALIDATION=1 (the same as PRESET=validation), TIME_PHOP (default 06:00:00), EXTRA (more train_phop
 # options, e.g. "--steps 80000"). Submitting again is safe: a run with result.json is not redone
-# (except one that ended at its cap, with a constant lr and a larger --steps: it is extended), and
+# (except one with a constant lr and a larger --steps that ended at its cap, or on the plateau stop
+# with the window now off: it is extended), and
 # an interrupted one resumes from its checkpoint.
 set -euo pipefail
 

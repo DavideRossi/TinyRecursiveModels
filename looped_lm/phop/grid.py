@@ -19,7 +19,8 @@ k <= 16, 50,000 steps; "a16", the redesign (README Step 3b): alphabet 16, N = 51
 7 loader workers; "a16_long", the longer runs (README Step 3c): a16 with a constant lr after
 warm-up (min_lr_ratio 1), a cap of 200,000 steps, and the plateau stop (no progress for 40,000
 steps, progress = largest k solved changing or some k's accuracy moving by > 0.05); a run that
-ended at its cap is extended by running it again with a larger --steps. The grid's step budget
+ended at its cap is extended by running it again with a larger --steps, one that ended on the
+plateau stop by running it again with a larger --steps and --plateau_window 0 (off). The grid's step budget
 (50,000 here) is to be set from where the validation curves flatten.
 
 `compare`: the largest k solved per (effective depth, alphabet), from a run directory at each
@@ -28,10 +29,12 @@ alphabet, fixed and looped, with the bound 2^(d-1) - 1.
 `report`: the largest k solved (every k' <= k at accuracy >= 0.9) per (effective depth, seed), fixed
 and looped side by side (the looped ladder: loop1xN + SUFFIX), with the theoretical bound: depth d
 suffices for k <= 2^(d-1) - 1 (d >= floor(log2 k) + 2, Sanford et al. Theorem 4.2); the mean
-accuracy per k per model; runs solving beyond their bound (to investigate); runs whose loss was
-still decreasing at the end; per run, how it ended (all_solved, plateau, cap, aborted), its last
-progress step and the steps flat since (recomputed from metrics.jsonl, so also for runs from before
-the plateau stop); the looped models' state statistics (loop_stats). --validation adds
+accuracy per k per model; runs solving some k beyond their bound (to investigate); runs with holes
+(some k solved above an unsolved one, so the largest k understates them); runs whose loss was
+still decreasing at the end; per run, how it ended (all_solved, plateau, cap, aborted; the earlier
+ends of an extended run), the set of k solved (accuracy >= 0.9), its last progress step and the
+steps flat since (recomputed from metrics.jsonl, so also for runs from before the plateau stop);
+the looped models' state statistics (loop_stats). --validation adds
 the acceptance test against Sanford et al.: for every k <= 16, the mean over seeds >= their
 accuracy - 0.05 (L4, L5, L6); the three loop1x6 variants next to L6; their loop stats per
 iteration at the end, the largest RMS ratio seen and the loss spikes; and the injection rule,
@@ -47,7 +50,7 @@ import statistics
 import sys
 
 from ..model import ModelConfig
-from .train_phop import PhopTrainConfig, parse_args, stop_reason, summarize, train_phop
+from .train_phop import PhopTrainConfig, k_ranges, parse_args, solved_ks, stop_reason, summarize, train_phop
 
 SEEDS = (0, 1, 2, 3, 4)
 INJECTIONS = {"": [], "_noinj": ["--input_injection", "false"], "_lin": ["--injection", "linear"]}
@@ -211,25 +214,34 @@ def report(out_dir: str, looped: str = "", json_out: str = None, check_validatio
         mk = mean_per_k(recs)
         ks = [r["largest_k_solved"] for r in recs.values()]
         summary[model] = {"effective_depth": effective_depth(model), "seeds": sorted(recs), "largest_k_solved": ks,
+                          "solved_k": [solved_ks(r["acc_per_k"], SUCCESS) for _, r in sorted(recs.items())],
                           "median_largest_k": statistics.median(ks), "mean_acc_per_k": mk}
         print(f"  {model:14s} " + " ".join(f"{a:.2f}" for a in mk))
-    flagged = [(m, s, r["largest_k_solved"]) for m, recs in res.items() for s, r in recs.items()
-               if r["largest_k_solved"] > bound(effective_depth(m))]
-    print("\nRuns solving beyond their theoretical bound (investigate before the grid):"
-          + ("".join(f"\n  {run_name(m, s)}: k <= {k}, bound {bound(effective_depth(m))}" for m, s, k in flagged)
-             or " none"))
+    solved = {(m, s): solved_ks(r["acc_per_k"], SUCCESS) for m, recs in res.items() for s, r in recs.items()}
+    flagged = [(m, s, [k for k in ks if k > bound(effective_depth(m))]) for (m, s), ks in solved.items()
+               if ks and ks[-1] > bound(effective_depth(m))]
+    print("\nRuns solving some k beyond their theoretical bound (investigate before the grid):"
+          + ("".join(f"\n  {run_name(m, s)}: k = {k_ranges(ks)}, bound {bound(effective_depth(m))}"
+                     for m, s, ks in flagged) or " none"))
+    holes = [(m, s, ks) for (m, s), ks in solved.items() if ks and ks[-1] > res[m][s]["largest_k_solved"]]
+    print("Runs with holes (some k solved above an unsolved one; largest k understates them):"
+          + ("".join(f"\n  {run_name(m, s)}: solved {k_ranges(ks)}, largest k {res[m][s]['largest_k_solved']}"
+                     for m, s, ks in holes) or " none"))
     still = [(m, s, r) for m, recs in res.items() for s, r in recs.items() if r.get("loss_decreasing")]
     print("Runs whose training loss was still decreasing at the end (drop over the last 2,000 steps > 1% and "
           "> 0.01 nats):"
           + ("".join(f"\n  {run_name(m, s)}: drop {r['loss_rel_drop']:.3f}, largest k {r['largest_k_solved']}"
                      for m, s, r in still) or " none"))
-    print(f"\nPer run: how it ended, the last progress (largest k solved, or some k's accuracy by > 0.05, against "
-          f"the previous progress), steps flat since; still improving: flat < {PLATEAU_WINDOW}; * beyond its bound")
+    print(f"\nPer run: how it ended (earlier ends of an extended run in brackets), the k solved (accuracy >= "
+          f"{SUCCESS}), the last progress (largest k solved, or some k's accuracy by > 0.05, against the previous "
+          f"progress), steps flat since; still improving: flat < {PLATEAU_WINDOW}; * some k beyond its bound")
     for m, recs in res.items():
         for s, r in sorted(recs.items()):
             lp, flat = r.get("last_progress_step"), r.get("flat_steps")
-            print(f"  {run_name(m, s):20s} {stop_reason(r):10s} end {r.get('end_step', '-')!s:>6s}  "
-                  f"largest k {r['largest_k_solved']:2d}{'*' if r['largest_k_solved'] > bound(effective_depth(m)) else ' '}"
+            ks = solved[(m, s)]
+            earlier = "".join(f" [{e['stop_reason']} {e['end_step']}]" for e in r.get("extended_from", []))
+            print(f"  {run_name(m, s):20s} {stop_reason(r):10s} end {r.get('end_step', '-')!s:>6s}{earlier}  "
+                  f"solved {k_ranges(ks):9s}{'*' if ks and ks[-1] > bound(effective_depth(m)) else ' '}"
                   f"  last progress {lp if lp is not None else '-'!s:>6s}  flat {flat if flat is not None else '-'!s:>6s}"
                   + ("  still improving" if flat is not None and flat < PLATEAU_WINDOW else ""))
     stats = {m: recs for m, recs in res.items() if any("loop_stats" in r for r in recs.values())}
@@ -259,7 +271,7 @@ def report(out_dir: str, looped: str = "", json_out: str = None, check_validatio
               + (" (tie)" if choice["tie"] else ""))
     if json_out:
         with open(json_out, "w") as f:
-            json.dump({"summary": summary, "validation": val, "beyond_bound": flagged,
+            json.dump({"summary": summary, "validation": val, "beyond_bound": flagged, "holes": holes,
                        "runs": {run_name(m, s): r for m, recs in res.items() for s, r in recs.items()}}, f, indent=1)
     return summary
 

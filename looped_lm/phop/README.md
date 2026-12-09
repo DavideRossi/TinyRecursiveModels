@@ -548,7 +548,8 @@ next to A = 4 (`grid compare`):
   15,000 or 20,000, 1 with 30,000, none with 40,000. Step 3c uses 40,000.
 - **Looped below fixed** at equal effective depth from d = 3, with a wide spread across seeds
   (loop1x6: 3, 9, 13); at A = 4 loop1x6 solved every k ≤ 16. Given the late arrivals, this may be
-  slower learning rather than a lower limit.
+  slower learning rather than a lower limit. (Step 3c: with up to 200,000 steps the looped models
+  mostly catch up.)
 
 ## Step 3c: longer runs at alphabet 16
 
@@ -568,12 +569,18 @@ false stop on the 50,000-step runs (Step 3b; with this anchored rule as with the
 schedule and over at most 50,000 steps, so longer ones are possible. (3) *The cap.* **L4 and L5
 cannot meet the all-solved stop** (bounds 7 and 15 < 16): unless they solve beyond their bound
 (the report flags it, `*`), they end by the plateau stop or the cap. A run that ended at its cap is
-extended by submitting it again with a larger `--steps` (`EXTRA="--steps 300000"`); with a
-decaying lr this is refused, since the schedule depends on `--steps`.
+extended by submitting it again with a larger `--steps` (`EXTRA="--steps 300000"`); one that ended
+on the plateau stop, with a larger `--steps` and the window off (`EXTRA="--plateau_window 0"`; a
+window longer than the steps it had been flat also works, the same window is refused, since it
+would stop again at once). With a decaying lr extension is refused, since the schedule depends on
+`--steps`. `result.json` lists the earlier ends (`extended_from`).
 
-**Report** (`grid report`), per run: how it ended (`all_solved`, `plateau`, `cap`, `aborted`), the
-step of its last progress and the steps flat since, recomputed from `metrics.jsonl` (so also for
-the runs of Step 3b), and the beyond-bound flag. On the Step 3b runs every run but loop1x6 s0
+**Report** (`grid report`), per run: how it ended (`all_solved`, `plateau`, `cap`, `aborted`; the
+earlier ends of an extended run in brackets), the **set of k solved** (accuracy ≥ 0.9, as ranges,
+e.g. `0-8,10-15`: holes exist, so the largest k can understate a run), the step of its last
+progress and the steps flat since, recomputed from `metrics.jsonl` (so also for the runs of Step
+3b), and the beyond-bound flag (`*`: any solved k above the bound). Two lists before it: runs
+solving some k beyond their bound, and runs with holes. On the Step 3b runs every run but loop1x6 s0
 (flat since 6,000) had progressed within the last 40,000 steps: at 50,000 steps the rule cannot yet
 call a run finished.
 
@@ -588,6 +595,49 @@ PRESET=a16_long SEEDS="0 1 2" OUT_DIR=checkpoints/phop_a16_long TIME_PHOP=04:00:
     slurm/phop_grid.sh L4 L5 L6 loop1x{4,5,6}_noinj
 python -m looped_lm.phop.grid report --out_dir checkpoints/phop_a16_long --looped _noinj
 python -m looped_lm.phop.grid compare checkpoints/phop_sanford checkpoints/phop_a16_long
+```
+
+**Result (`checkpoints/phop_a16_long`; the verdict waits for the probe).** 32.4 GPU-h of training
+(the longest job 3.0 h). Ends: 2 all solved (L6 s1, s2), 5 at the cap, 11 on the window. These
+are new runs from scratch (the same seeds, a constant lr), not continuations of Step 3b's. The k
+solved (accuracy ≥ 0.9) per seed, next to Step 3b's 50,000 steps:
+
+| depth (bound) | fixed, 50k | fixed, long | looped, 50k | looped, long |
+|---|---|---|---|---|
+| 4 (7) | 0–7, 0–7, 0–7 | 0–7, 0–7, 0–8 | 0–4, 0–5, 0–7 | 0–7, 0–7, 0–7 |
+| 5 (15) | 0–11, 0–13, 0–11 | 0–11, 0–14, 0–13 | 0–7, 0–3, 0–9 | 0–13, 0–13, 0–8 |
+| 6 (31) | 0–14, 0–9, 0–10 | 0–15, 0–16, 0–16 | 0–3, 0–9, 0–13 | 0–16, 0–8 and 10–15, 0–16 |
+
+- **The looped models catch up with budget.** At 50,000 steps they were below the fixed ones from
+  depth 3 (Step 3b); here loop1x4 reaches the bound in every seed, as L4 does, and two loop1x6
+  seeds solve every k ≤ 16 (s0 by 27,000 steps, s2 by 126,000), as two L6 seeds do (by 70,000 and
+  63,000). Step 3b's "looped below fixed" was mostly slower learning. Depth 5 reaches its bound (15)
+  in no run, fixed (11–14) or looped (8–13); three of the six ended on the window and are being
+  extended (below).
+- **Depth 4: at the bound, and one k past it partly.** All six runs solve k ≤ 7; k = 8 is at 0.95
+  in L4 s2 (flagged beyond its bound, solved at 63,000 steps), 0.85–0.87 in L4 s0, s1 and loop1x4
+  s0, 0.45–0.46 in loop1x4 s1, s2; k = 9 at 0.35–0.74. For L4 the same shape as at 50,000 steps
+  (k = 8: 0.69–0.84), higher. Whether k = 8 comes
+  from targets with short landings is for the probe.
+- **Holes: ks are not learned in order.** L5 s1 solved k = 10 at 17,000 steps and k = 12 at
+  22,000, before k = 9 (27,000) and k = 11 (108,000); loop1x5 s1 k = 8 at 56,000 before k = 7 at
+  66,000; loop1x6 s1 ends with k = 10–15 at ≥ 0.98 and k = 9 at 0.36, so its largest k solved (8)
+  understates it. The report now shows the set of k solved per run.
+- **The 40,000-step window is borderline.** The longest flat stretches that were followed by
+  progress: 39,000 steps twice (loop1x4 s2, k = 8 from 0.37 to 0.43; loop1x6 s2, k = 16 from 0.12
+  to 0.17 at 85,000, the start of a step completed by 126,000), 35,000 twice (L4 s2, L5 s2). So
+  the window would have cut loop1x6 s2 before it solved k = 16 had the step come 1,000 steps later.
+  loop1x5 s2 ended on the window with every k ≥ 9 at chance (0.10–0.11) from 22,000 to 62,000
+  steps, one of the silent plateaus. **The results of window-stopped runs are lower bounds**, not
+  limits: a run that ended on the window had not learned more in 40,000 steps, which the silent
+  plateaus show is no evidence that it would not. Of the 11 window-stopped runs, those at or
+  above their bound (L4, loop1x4 s1, s2, loop1x6 s0, s2) are read as reaching it; the four below
+  it, L5 s0 (0–11), L5 s2 (0–13), loop1x5 s0 (0–13) and loop1x5 s2 (0–8), are extended to 200,000
+  steps with the window off (about 4.0 GPU-h, the longest job 1.7 h).
+
+```bash
+PRESET=a16_long SEEDS="0 2" OUT_DIR=checkpoints/phop_a16_long TIME_PHOP=03:00:00 \
+    EXTRA="--plateau_window 0" slurm/phop_grid.sh L5 loop1x5_noinj
 ```
 
 ## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
@@ -638,7 +688,8 @@ cos(s, e) after the last iteration, at init and at the end.
 - the grid: the ladders' effective depths (three injection variants), the bound 2^(d−1) − 1, a
   run's options (COMMON, the validation and a16 presets, `--preset` and `--validation` on the
   command line, overrides after the preset), the report over hand-written results (largest k per
-  seed, beyond-bound flags, the one-sided validation against Sanford et al.), `compare` (largest
+  seed, the solved sets, beyond-bound flags from any solved k, holes, the one-sided validation
+  against Sanford et al.), `compare` (largest
   k per depth and alphabet);
 - mixed-k early stop: the stop value is the lowest accuracy over k, so one k at 0.98 holds a run
   to the cap and every k at 0.995 stops it stop_extra steps after the third evaluation;
@@ -646,8 +697,11 @@ cos(s, e) after the last iteration, at init and at the end.
   change of largest k is), the evaluation history one row per step (a resumed run's last), a run
   stopping plateau_window steps after its last progress with stop_reason, last_progress_step and
   flat_steps; stop_reason for older results; extension: a run that ended at its cap goes on to
-  a larger --steps (its config updated, the evaluations continuing), not with a decaying lr, not
-  after a plateau stop; the a16_long preset;
+  a larger --steps (its config updated, the evaluations continuing), not with a decaying lr; a
+  run that ended on the plateau stop not with the same window, but with the window off (to the
+  cap, its last progress and steps flat carried over), `extended_from` listing each earlier end;
+  `extendable` (a window longer than the steps flat also continues; a --steps not above the end
+  does not); the solved set (holes included) and its ranges; the a16_long preset;
 - the probe: the skewed set skipped when the alphabet is not the number of weights; `--report`'s
   reach (the first failing bin ends it, as does a bin with too few targets) and cells per k (the
   smallest count over seeds, accuracy averaged over seeds);
