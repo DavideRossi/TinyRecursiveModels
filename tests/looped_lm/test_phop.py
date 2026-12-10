@@ -440,6 +440,28 @@ def test_mixed_k_training_and_per_k_metrics():
             probe.main([path, "--samples", "32", "--bin", "5", "--freqs"] + freqs)
             out = json.load(open(os.path.join(d, "m", "probe_ckpt_latest.json")))
             assert (out["skewed"] is None) == skipped and out["in"]["bin_width"] == 5
+        # --loops: counts relative to the trained n (2), repeats dropped; n reproduces the probe
+        assert [probe.loops_value(s, 4) for s in ("n", "n+1", "n+2", "2n", "2n-1", "7")] == [4, 5, 6, 8, 7, 7]
+        probe.main([path, "--loops", "n", "n+1", "2n", "n+2", "--samples", "32", "--bin", "5"])
+        lp = json.load(open(os.path.join(d, "m", "probe_ckpt_latest_loops.json")))
+        assert lp["n_loops"] == 2 and list(lp["by_loops"]) == ["2", "3", "4"]  # 2n = n+2 = 4
+        assert lp["by_loops"]["2"]["acc_per_k"] == out["in"]["acc_per_k"]
+        m3 = probe.load(path, 3)[0]  # the same weights, the core applied three times
+        xs = torch.from_numpy(batch(cfg.data(), "eval", 1, range(4))[0])
+        with torch.no_grad():
+            e, cos, sin = m3.inputs(xs)
+            s = e
+            for i in range(3):
+                s = m3.inject_input(s, e) if i else s
+                for blk in m3.core:
+                    s = blk(s, cos, sin, None)
+            assert torch.allclose(m3(xs), m3.final_norm(s), atol=1e-6) and m3.config.n_loops == 3
+        rep = probe.loops_report(d)["m"]
+        base = set(k for k, a in enumerate(lp["by_loops"]["2"]["acc_per_k"]) if a >= 0.9)
+        for N in (3, 4):
+            S = set(rep["by_loops"][N]["solved"])
+            assert rep["by_loops"][N]["lost"] == sorted(base - S) and rep["by_loops"][N]["gained"] == sorted(S - base)
+        probe.print_loops(probe.loops_report(d))
     model = LoopedLM(ModelConfig.from_dict(ck["model_config"]))
     model.load_state_dict(ck["model"])
     x, y = batch(cfg.data(), "eval", 1, range(64))

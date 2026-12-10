@@ -4,6 +4,8 @@ Step 3), on the run's own distribution and on a long-hop OOD one. CPU, no traini
     python -m looped_lm.phop.probe CKPT [CKPT ...] [--samples 8192] [--bin 10] [--freqs 0.45 0.45 0.05 0.05]
     python -m looped_lm.phop.probe --report RUN_DIR [--models L2 L3 ...] [--min_n 100] [--threshold 0.9]
     python -m looped_lm.phop.probe --rows RUN_DIR [--min_n 50] [--threshold 0.9]
+    python -m looped_lm.phop.probe --loops n n+1 n+2 2n CKPT [CKPT ...] [--bin 30]
+    python -m looped_lm.phop.probe --loops_report RUN_DIR
 
 The landing distance of a target at symbol position i is i - find^k(i): how far back its k-th hop
 lands. A model that reads a bounded window of recent symbols loses accuracy beyond the window,
@@ -29,6 +31,12 @@ accuracy at the 10th's bin - at the 90th's, the reach at >= threshold, and the s
 solved within the bound: flat -> pointer composition (k = 1: no window, but a single lookup),
 falling -> falling (a window only if the run has stopped improving: a k still being learned
 falls too, README Step 3d); a k solved beyond the bound is read separately.
+
+--loops: a looped checkpoint run with other iteration counts than it was trained with (the same
+weights; counts relative to the trained n: n, n+1, 2n, ...), on the in-distribution set: per
+count the accuracy per k and per (k, distance bin); writes probe_<checkpoint>_loops.json.
+--loops_report: per run, the k solved at each count, the accuracy per k, and the ks lost and
+gained against n.
 """
 import argparse
 import dataclasses
@@ -43,7 +51,7 @@ import torch
 from ..model import LoopedLM, ModelConfig
 from .data import batch, find_mixed
 from .grid import bound, effective_depth
-from .train_phop import EVAL_SEED, PhopTrainConfig, largest_k_solved, solved_ks
+from .train_phop import EVAL_SEED, PhopTrainConfig, k_ranges, largest_k_solved, solved_ks
 
 FLAT_DROP = 0.05  # --rows: a profile is flat when its accuracy falls by at most this over the bulk
 CHANCE_MAX = 0.2  # --rows: a profile is at chance when no bulk cell reaches this
@@ -52,9 +60,14 @@ FALLING = "falling (a window only if the run has stopped improving)"
 SKEWED_SEED = 54321  # the OOD set: split "eval", this seed
 
 
-def load(path: str):
+def load(path: str, n_loops: int = None):
+    """(model, train config, step); n_loops: run the core that many times instead of the trained
+    count (the same weights: the core is shared across iterations)."""
     ck = torch.load(path, map_location="cpu", weights_only=False)
-    model = LoopedLM(ModelConfig.from_dict(ck["model_config"]))
+    mc = ModelConfig.from_dict(ck["model_config"])
+    if n_loops is not None:
+        mc = dataclasses.replace(mc, n_loops=n_loops)
+    model = LoopedLM(mc)
     model.load_state_dict(ck["model"])
     names = {f.name for f in dataclasses.fields(PhopTrainConfig)}
     cfg = PhopTrainConfig(**{k: v for k, v in ck["train_config"].items() if k in names})
@@ -64,9 +77,10 @@ def load(path: str):
 
 
 @torch.no_grad()
-def probe_set(model, data, seed: int, samples: int, width: int, bs: int = 256) -> dict:
-    """Accuracy per k, per (k, distance bin) and per distance bin (k >= 1), with counts."""
-    x, y = batch(data, "eval", seed, range(samples))
+def probe_set(model, data, seed: int, samples: int, width: int, bs: int = 256, xy=None) -> dict:
+    """Accuracy per k, per (k, distance bin) and per distance bin (k >= 1), with counts. xy: the
+    batch (data, "eval", seed, samples) when already made."""
+    x, y = xy if xy is not None else batch(data, "eval", seed, range(samples))
     ks = x[:, 0] - data.alphabet
     ptr, _ = find_mixed(x[:, 1:], ks)
     dist = np.arange(data.length)[None, :] - ptr  # symbol coordinates; valid where ptr >= 0
@@ -258,6 +272,75 @@ def print_rows(r: dict, min_n: int) -> None:
             print(f"| {row['k']} | {', '.join(row['labels'])} | {row['acc']:.2f} | " + " | ".join(cells + extra) + " |")
 
 
+def loops_value(spec: str, n: int) -> int:
+    """An iteration count relative to the trained n: "n", "n+2", "2n", "2n-1", or a number."""
+    m = re.fullmatch(r"(\d*)n([+-]\d+)?", spec.replace(" ", ""))
+    if m:
+        return (int(m.group(1)) if m.group(1) else 1) * n + (int(m.group(2)) if m.group(2) else 0)
+    return int(spec)
+
+
+def probe_loops(path: str, specs: list, samples: int, width: int) -> dict:
+    """The in-distribution set at each iteration count (specs, relative to the trained n, in
+    order, repeats dropped); written to probe_<checkpoint>_loops.json."""
+    trained, cfg, step = load(path)
+    n = trained.config.n_loops
+    if n == 1:
+        print(f"{path}: not looped (n_loops 1), skipped", flush=True)
+        return None
+    data = dataclasses.replace(cfg.data(), target="all")
+    xy = batch(data, "eval", EVAL_SEED, range(samples))
+    counts = list(dict.fromkeys(loops_value(s, n) for s in specs))
+    out = {"checkpoint": path, "step": step, "n_loops": n, "by_loops": {}}
+    print(f"{path} (step {step}, trained with n = {n} iterations)")
+    for N in counts:
+        model, _, _ = load(path, N)
+        r = probe_set(model, data, EVAL_SEED, samples, width, xy=xy)
+        out["by_loops"][str(N)] = r
+        print(f"  {N:2d} iterations: solved {k_ranges(solved_ks(r['acc_per_k'], 0.9)):10s} accuracy per k: "
+              + " ".join(f"{a:.3f}" for a in r["acc_per_k"]), flush=True)
+    dest = os.path.join(os.path.dirname(path), "probe_" + os.path.splitext(os.path.basename(path))[0] + "_loops.json")
+    with open(dest, "w") as f:
+        json.dump(out, f, indent=1)
+    print(f"wrote {dest}", flush=True)
+    return out
+
+
+def loops_report(run_dir: str, threshold: float = 0.9) -> dict:
+    """Per run with probe_ckpt_latest_loops.json: per iteration count the k solved and the accuracy
+    per k, and against the trained n the ks lost (solved at n, not at N) and gained."""
+    out = {}
+    for d in sorted(os.listdir(run_dir)):
+        path = os.path.join(run_dir, d, "probe_ckpt_latest_loops.json")
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            p = json.load(f)
+        base = set(solved_ks(p["by_loops"][str(p["n_loops"])]["acc_per_k"], threshold)) \
+            if str(p["n_loops"]) in p["by_loops"] else None
+        rows = {}
+        for N, r in sorted(p["by_loops"].items(), key=lambda kv: int(kv[0])):
+            S = solved_ks(r["acc_per_k"], threshold)
+            rows[int(N)] = {"solved": S, "acc_per_k": r["acc_per_k"],
+                            "lost": sorted(base - set(S)) if base is not None else None,
+                            "gained": sorted(set(S) - base) if base is not None else None}
+        out[d] = {"step": p["step"], "n_loops": p["n_loops"], "by_loops": rows}
+    return out
+
+
+def print_loops(r: dict) -> None:
+    print("Per run: the k solved (accuracy >= 0.9) and the accuracy per k at each iteration count; lost / "
+          "gained: against the trained n")
+    for run, v in r.items():
+        print(f"\n{run} (step {v['step']}, trained n = {v['n_loops']})")
+        for N, x in v["by_loops"].items():
+            tag = "n" if N == v["n_loops"] else f"n{N - v['n_loops']:+d}"
+            ch = ("" if x["lost"] is None or N == v["n_loops"] else
+                  f"  lost {k_ranges(x['lost'])}, gained {k_ranges(x['gained'])}")
+            print(f"  {N:2d} ({tag:4s}) solved {k_ranges(x['solved']):10s}{ch}")
+            print("       " + " ".join(f"{a:.2f}" for a in x["acc_per_k"]))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python -m looped_lm.phop.probe", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -272,7 +355,15 @@ def main(argv=None):
     p.add_argument("--min_n", type=int, default=None, help="cells with fewer targets are not read "
                    "(default: 100 for --report, 50 for --rows)")
     p.add_argument("--threshold", type=float, default=0.9)
+    p.add_argument("--loops", nargs="+", default=None, metavar="SPEC",
+                   help="evaluate looped checkpoints at these iteration counts, relative to the trained n "
+                        "(e.g. n n+1 n+2 2n); in-distribution set only")
+    p.add_argument("--loops_report", default=None, metavar="RUN_DIR",
+                   help="summarize the --loops probes under RUN_DIR")
     a = p.parse_args(argv)
+    if a.loops_report:
+        print_loops(loops_report(a.loops_report, a.threshold))
+        return
     if a.report:
         min_n = 100 if a.min_n is None else a.min_n
         print_summary(summary(a.report, a.models, min_n, a.threshold), a.threshold, min_n)
@@ -284,6 +375,10 @@ def main(argv=None):
     if not a.checkpoints:
         p.error("give checkpoints, or --report RUN_DIR")
     torch.set_num_threads(max(1, os.cpu_count() or 1))
+    if a.loops:
+        for path in a.checkpoints:
+            probe_loops(path, a.loops, a.samples, a.bin)
+        return
     for path in a.checkpoints:
         model, cfg, step = load(path)
         data = dataclasses.replace(cfg.data(), target="all")

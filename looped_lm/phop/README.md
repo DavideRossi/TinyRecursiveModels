@@ -15,7 +15,9 @@ phop/grid.py        validation and grid: python -m looped_lm.phop.grid run MODEL
 phop/loop_stats.py  the core's states of a checkpoint (injection): python -m looped_lm.phop.loop_stats CKPT
 phop/probe.py       accuracy per k and landing distance, in distribution and long-hop OOD: python -m looped_lm.phop.probe CKPT ...
                     (--report RUN_DIR: the reach and the cells per k, over seeds;
-                     --rows RUN_DIR: per run, the rows of the decision rule and the verdict)
+                     --rows RUN_DIR: per run, the rows of the decision rule and the verdict;
+                     --loops n n+1 2n CKPT ...: a looped checkpoint at other iteration counts;
+                     --loops_report RUN_DIR)
 slurm/phop.sbatch, slurm/phop_grid.sh
 tests/looped_lm/test_phop.py
 ```
@@ -868,7 +870,9 @@ cos(s, e) after the last iteration, at init and at the end.
   bulk cells only, unread), the reach starting at the first readable bin, the rows (largest
   solved, within the bound when beyond it, first unsolved, top solved at a hole, bound + 1), the
   verdict from the largest solved k within the bound (k = 1 flat: no window, one lookup; falling
-  not called a window);
+  not called a window); `--loops`: counts relative to the trained n (`n+1`, `2n`, ...; repeats
+  dropped), n reproduces the probe's accuracy per k, a count N applies the same core N times (the
+  forward pass equals the loop written out), `--loops_report`'s ks lost and gained against n;
 - Adafactor: the first step moves each element of a 1-D parameter by exactly lr
   (`adafactor_scale false`), by lr × RMS with `true`; the abort rule (aborts within the tolerance,
   not with 0, not at the cap; reason logged and in `result.json`); a smoke test writes `smoke.json`
