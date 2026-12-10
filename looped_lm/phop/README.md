@@ -14,7 +14,8 @@ phop/train_phop.py  training and evaluation of one run: python -m looped_lm.phop
 phop/grid.py        validation and grid: python -m looped_lm.phop.grid run MODEL | report | compare
 phop/loop_stats.py  the core's states of a checkpoint (injection): python -m looped_lm.phop.loop_stats CKPT
 phop/probe.py       accuracy per k and landing distance, in distribution and long-hop OOD: python -m looped_lm.phop.probe CKPT ...
-                    (--report RUN_DIR: the reach and the cells per k, over seeds)
+                    (--report RUN_DIR: the reach and the cells per k, over seeds;
+                     --rows RUN_DIR: per run, the rows of the decision rule and the verdict)
 slurm/phop.sbatch, slurm/phop_grid.sh
 tests/looped_lm/test_phop.py
 ```
@@ -464,6 +465,30 @@ python -m looped_lm.phop.probe --report checkpoints/phop_sanford
    not known (they did not train longer), so their phase transitions may be snapshots too, but
    that is not shown.
 
+**Caveat on the A = 4 window reading (added after Step 3d): not established.** At A = 16 a k just
+past 0.9 and still improving falls with distance and later turns flat (Step 3d, "falling, not
+converged"). Whether the A = 4 reach had stopped growing cannot be told from what exists:
+- only the final checkpoints (step 50,000) were probed, at the end of a cosine schedule (lr at
+  0.19 of the peak at 40,000, 0.10 at the end);
+- the ks the reading rests on were still rising at the end and are ks just past 0.9. Over the
+  last 10,000 (20,000) steps: L2 k = 6 at 0.875–0.914, +0.004–0.006 (+0.014–0.018); L3 k = 12 at
+  0.944–0.953, +0.004–0.009 (+0.022–0.029); L4_abs k = 16 at 0.895–0.932, +0.014–0.021
+  (+0.045–0.065). `grid report` calls all nine runs still improving (last progress 33,000–50,000);
+- read as at A = 16 (`probe --rows`, over the bulk) they fall: L2 k = 6 0.97 / 0.97 / 0.82 (drop
+  0.14), L3 k = 12 0.99 / 0.97 / 0.90 (0.09), L4_abs k = 16 0.95 / 0.93 / 0.86 (0.08), the same
+  shape as the unconverged A = 16 cases;
+- L4 (RoPE) had converged (k = 16 at 0.99, +0.003–0.005 over the last 10,000 steps, last
+  progress 18,000–23,000), but its fall is beyond 60 positions, past the 90th percentile of k =
+  16's landing distances; over the bulk (30–59) it is flat (1.00 / 1.00 / 0.99, drop 0.01). At
+  A = 16 converged, flat ks also decline past their 90th percentile (L4 s0 of Step 3c, ended on
+  the window: k = 7 at 0.88 at 240–269, n 280, and 0.78 at 270–299, n 76), so a decline in the
+  tail does not separate the two strategies either.
+
+So the A = 4 reaches (about 20, 40, 70) are what the 50,000-step checkpoints show, not shown
+limits, and the "window" reading of L2, L3 and L4_abs may be ks still being learned, as at
+A = 16. The conclusion that A = 4, N = 98 cannot test the depth law stands: there the chains are
+too short to separate the strategies (L4's bulk ends at 59 positions).
+
 ## Step 3b: the redesign at alphabet 16
 
 A = 16, N = 512, k = 0 … 16 mixed, dense targets, no repeated neighbours; the model and recipe of
@@ -513,7 +538,7 @@ positions, they give largest k about 1, 2–3, 4–5, ≥ 5 (L4 slightly above t
   a reach of at least about 230 positions).
 - Largest k alone is not used to decide for L2 … L4, where the two predictions overlap.
 
-**Result (`checkpoints/phop_a16`; the verdict waits for the probe).** All 33 runs reached the cap
+**Result (`checkpoints/phop_a16`; the verdict: Step 3d).** All 33 runs reached the cap
 (no run had every k at ≥ 0.99; 17.0 GPU-h, the longest job 50 minutes). Largest k solved per seed,
 next to A = 4 (`grid compare`):
 
@@ -597,23 +622,25 @@ python -m looped_lm.phop.grid report --out_dir checkpoints/phop_a16_long --loope
 python -m looped_lm.phop.grid compare checkpoints/phop_sanford checkpoints/phop_a16_long
 ```
 
-**Result (`checkpoints/phop_a16_long`; the verdict waits for the probe).** 32.4 GPU-h of training
+**Result (`checkpoints/phop_a16_long`; the verdict: Step 3d).** 32.4 GPU-h of training
 (the longest job 3.0 h). Ends: 2 all solved (L6 s1, s2), 5 at the cap, 11 on the window. These
 are new runs from scratch (the same seeds, a constant lr), not continuations of Step 3b's. The k
-solved (accuracy ≥ 0.9) per seed, next to Step 3b's 50,000 steps:
+solved (accuracy ≥ 0.9) per seed, next to Step 3b's 50,000 steps (long: as the runs ended, at most
+200,000 steps; depth 5 then extended to 300,000, below):
 
 | depth (bound) | fixed, 50k | fixed, long | looped, 50k | looped, long |
 |---|---|---|---|---|
 | 4 (7) | 0–7, 0–7, 0–7 | 0–7, 0–7, 0–8 | 0–4, 0–5, 0–7 | 0–7, 0–7, 0–7 |
 | 5 (15) | 0–11, 0–13, 0–11 | 0–11, 0–14, 0–13 | 0–7, 0–3, 0–9 | 0–13, 0–13, 0–8 |
+| 5 (15), 300k | | 0–11, 0–14, 0–15 | | 0–15, 0–13, 0–10 |
 | 6 (31) | 0–14, 0–9, 0–10 | 0–15, 0–16, 0–16 | 0–3, 0–9, 0–13 | 0–16, 0–8 and 10–15, 0–16 |
 
 - **The looped models catch up with budget.** At 50,000 steps they were below the fixed ones from
   depth 3 (Step 3b); here loop1x4 reaches the bound in every seed, as L4 does, and two loop1x6
   seeds solve every k ≤ 16 (s0 by 27,000 steps, s2 by 126,000), as two L6 seeds do (by 70,000 and
-  63,000). Step 3b's "looped below fixed" was mostly slower learning. Depth 5 reaches its bound (15)
-  in no run, fixed (11–14) or looped (8–13); three of the six ended on the window and are being
-  extended (below).
+  63,000). Step 3b's "looped below fixed" was mostly slower learning. Depth 5 reached its bound
+  (15) in no run by 200,000 steps, fixed (11–14) or looped (8–13); by 300,000, in one fixed and
+  one looped run (below).
 - **Depth 4: at the bound, and one k past it partly.** All six runs solve k ≤ 7; k = 8 is at 0.95
   in L4 s2 (flagged beyond its bound, solved at 63,000 steps), 0.85–0.87 in L4 s0, s1 and loop1x4
   s0, 0.45–0.46 in loop1x4 s1, s2; k = 9 at 0.35–0.74. For L4 the same shape as at 50,000 steps
@@ -632,13 +659,145 @@ solved (accuracy ≥ 0.9) per seed, next to Step 3b's 50,000 steps:
   limits: a run that ended on the window had not learned more in 40,000 steps, which the silent
   plateaus show is no evidence that it would not. Of the 11 window-stopped runs, those at or
   above their bound (L4, loop1x4 s1, s2, loop1x6 s0, s2) are read as reaching it; the four below
-  it, L5 s0 (0–11), L5 s2 (0–13), loop1x5 s0 (0–13) and loop1x5 s2 (0–8), are extended to 200,000
-  steps with the window off (about 4.0 GPU-h, the longest job 1.7 h).
+  it are all at depth 5, which was extended (below).
+
+**Depth 5 at 300,000 steps (the final budget: no further extensions).** All six depth-5 runs
+(L5 and loop1x5, seeds 0–2) were continued to 300,000 steps with the window off, from the cap
+(s1) or from their window stop (s0, s2); 11.6 GPU-h, the longest job 3.0 h. Reached by 300k, with
+the change over the last 40,000 steps (260,000 → 300,000; "none": no k moved by more than 0.05):
+
+| run | by 200k (or its window stop) | reached by 300k | k = 16 (bound + 1) | last 40k |
+|---|---|---|---|---|
+| L5 s0 | 0–11 (178k) | 0–11 | 0.13 | none (k = 12 at 0.65) |
+| L5 s1 | 0–14 | 0–14 | 0.44 | k = 15 0.80 → 0.86, k = 16 0.38 → 0.44 |
+| L5 s2 | 0–13 (140k) | **0–15** (k = 14, 15 at 143k) | 0.82 | none |
+| loop1x5 s0 | 0–13 (103k) | **0–15** (k = 14, 15 at 288k) | 0.20 | k = 14, 15 0.12 → 0.99 |
+| loop1x5 s1 | 0–13 | 0–13 | 0.12 | none (k = 14 at 0.54) |
+| loop1x5 s2 | 0–8 (62k) | 0–10 (k = 9, 10 at 83k, 87k) | 0.11 | none (k = 11 at 0.16) |
+
+- **Depth 5 reaches its bound in 2 of 6 runs by 300k**, one fixed and one looped; L5 s1 is one k
+  short and still rising. The other three sit at 0–10 … 0–13 with no movement in the last 40,000
+  steps, which, given the next point, does not make them limits.
+- **The silent plateaus are much longer than 40,000 steps.** loop1x5 s0 had k = 14 and 15 at
+  chance (0.10–0.13) from 60,000 to 286,000 steps, then solved both within 2,000 steps
+  (0.13 → 0.97). L5 s2 had k = 14 at 0.83–0.84 from 120,000 to its window stop at 140,000, and
+  solved k = 14 and 15 between 142,000 and 143,000, 3,000 steps after the resume (the training
+  loss and the accuracies run on unchanged across the resume, 0.187–0.189 at 139,000–142,000, so
+  the resume did not cause it). Both were window stops: the window cost L5 s2 its last two ks by
+  3,000 steps.
+- **One k past the bound is partly solved, as at depth 4:** k = 16 at 0.82 in L5 s2, 0.44 in L5
+  s1, 0.20 in loop1x5 s0, chance elsewhere.
 
 ```bash
-PRESET=a16_long SEEDS="0 2" OUT_DIR=checkpoints/phop_a16_long TIME_PHOP=03:00:00 \
-    EXTRA="--plateau_window 0" slurm/phop_grid.sh L5 loop1x5_noinj
+PRESET=a16_long SEEDS="0 1 2" OUT_DIR=checkpoints/phop_a16_long TIME_PHOP=04:00:00 \
+    EXTRA="--steps 300000 --plateau_window 0" slurm/phop_grid.sh L5 loop1x5_noinj
 ```
+
+## Step 3d: the verdict at alphabet 16 (window or pointers?)
+
+The probe (`--bin 30`) of every final checkpoint: the 33 runs of Step 3b (50,000 steps) and the
+18 of Step 3c (depth 5 at 300,000), read by the decision rule of Step 3b.
+
+**How the rule is read** (`probe --rows`; the tolerance and the bulk were fixed here, the rule
+itself said only flat or falling). Per run, the rows k = its largest k solved, the first unsolved
+k, the top solved k at a hole, and bound + 1 = 2^(d−1); cells accuracy (n) per 30-position bin,
+those with n < 50 not read. A row's **bulk** is the bins holding the 10th, 50th and 90th
+percentiles of that k's landing distances (80% of its targets); **drop** = accuracy at the 10th
+percentile's bin − at the 90th's: **flat** if ≤ 0.05, **falling** if more, **chance** if no bulk
+cell reaches 0.2. In the solved rows every bulk cell has at least 11,924 targets (standard error
+≤ 0.003), so 0.05 is far above noise. The **verdict** comes from the run's largest k solved
+within its bound (2^(d−1) − 1): flat → pointer composition (at k = 1, a single lookup: no
+window, but not composition), falling → window only if the run has converged (below); a k
+solved beyond the bound is read separately. Reach: the last bin's upper edge with every readable
+bin up to it at ≥ 0.9.
+
+```bash
+python -m looped_lm.phop.probe --rows checkpoints/phop_a16
+python -m looped_lm.phop.probe --rows checkpoints/phop_a16_long
+```
+
+**Verdict: composition up to the bound, short landings beyond it.** Pointer composition at
+depths 3, 4, 5 and 6, fixed and looped (no injection), in every run whose largest k within the
+bound is solved at ≥ 0.97. At depth 2 the solved k = 1 is flat, which rules out a window, but
+one hop is a single content lookup, not composition. Depth 1 has nothing to read. **No A = 16
+run is a window:** the runs whose largest k falls are all ks just past 0.9 at 50,000 steps, not
+converged ("falling, not converged" below). Beyond the bound (k = 8 at depth 4, k = 16 at depth
+5) the accuracy comes from the shorter landings (below).
+
+| depth | runs | k read | accuracy at the bulk bins (p10 / p50 / p90) | drop | reach | verdict |
+|---|---|---|---|---|---|---|
+| 1 | L1 s0–s2 (50k) | k = 0 only solved (every target at distance 0) | – | – | – | none |
+| 2 | L2 s0–s2, loop1x2 s0 (50k) | 1 | 1.00 / 1.00 / 1.00 | 0.00 | 89–119 | flat: no window (one lookup, not composition) |
+| 2 | loop1x2 s2 (50k) | 1 (0.94) | 1.00 / 1.00 / 0.59 | 0.40 | 29 | falling, not converged |
+| 3 | L3 s0–s2, loop1x3 s1, s2 (50k) | 3 | 1.00 / 1.00 / 0.99–1.00 | 0.00 | 119–179 | pointer composition |
+| 3 | loop1x3 s0 (50k) | 2 (0.92) | 1.00 / 1.00 / 0.93 | 0.07 | 59 | falling, not converged |
+| 4 | L4 s0–s2, loop1x4 s0–s2 (long) | 7 | 1.00 / 1.00 / 0.98–1.00 | 0.00–0.02 | 209–299 | pointer composition |
+| 5 | L5 s2, loop1x5 s0 (300k) | 15 | 0.99–1.00 / 0.99 / 0.98–0.99 | 0.01–0.02 | 389–419 | pointer composition |
+| 5 | L5 s0, s1, loop1x5 s1, s2 (300k) | 11, 14, 13, 10 | 0.99–1.00 / 0.98–1.00 / 0.94–1.00 | 0.00–0.05 | 299–389 | pointer composition |
+| 6 | L6 s1, s2, loop1x6 s0, s2 (long) | 16 | 0.99–1.00 / 0.98–1.00 / 0.95–1.00 | 0.00–0.04 | 359–449 | pointer composition |
+| 6 | L6 s0 (long) | 15 | 1.00 / 1.00 / 0.99 | 0.00 | 419 | pointer composition |
+| 6 | loop1x6 s1 (long) | 8; top solved 15 | 1.00 / 1.00 / 1.00; 0.99 / 0.99 / 0.97 | 0.00; 0.03 | 299; 359 | pointer composition |
+
+L5 s1's k = 14 is at the threshold (drop 0.05: 0.99 / 0.98 / 0.94).
+
+- **Depth 6 meets the second rule:** four runs (L6 s1, s2, loop1x6 s0, s2) solve k = 16 with a
+  flat profile, 0.95–1.00 at the bin of the 90th percentile (270–299 positions) and ≥ 0.9 out to
+  359–449 positions. A window would have needed a reach of at least about 230.
+- **Depths 2–4: flat far beyond the A = 4 reaches.** At A = 4 the reach was about 20, 40 and 70
+  positions for L2, L3, L4 (Step 3, follow-up 1); here the solved ks hold ≥ 0.9 out to 89,
+  149–179 and 239–299. At A = 4 the same depths were read as windows (see the caveat there).
+- **Depth 1** (bound 0) solves no k ≥ 1: k = 1 is at 0.50–0.52 in the first bin (0–29) and 0.08–0.09
+  in the next, a single hop over short distances only.
+- **Falling, not converged.** Five runs have a falling largest k, all at 50,000 steps and all
+  with that k just past 0.9: the two in the table (loop1x2 s2, k = 1 at 0.94; loop1x3 s0, k = 2 at
+  0.92) and three superseded by Step 3c (L6 s1, k = 9 at 0.96, drop 0.07; loop1x4 s1, k = 5 at
+  0.92, drop 0.09; loop1x5 s0, k = 7 at 0.97, drop 0.07). The three superseded ones are flat in
+  Step 3c's runs of the same seeds (L6 s1 up to k = 16, loop1x4 s1 k = 7, loop1x5 s0 k = 15). The
+  two in the table have no longer run; their last progress was 11,000 and 13,000 steps before
+  the end (still improving by Step 3c's 40,000-step rule). Every partially solved k falls with
+  distance (first-unsolved rows: drop 0.15–0.70), and every k at chance stays at chance at every
+  distance. So ks are learned from short landings outward, and a falling profile at one
+  checkpoint marks a k still being learned; read as a window only in a run that has stopped
+  improving, and no A = 16 run's largest k is such a case.
+- **Holes are composition too:** loop1x6 s1's top solved k (15, beyond its hole at 9) is flat; the
+  hole is falling (0.46 / 0.34 / 0.26), like any partially learned k.
+
+**Bound + 1: the accuracy comes from the shorter landings.** Depth 4 at k = 8 and depth 5 at
+k = 16. Most of these runs have stopped improving: L4 s0–s2 and loop1x4 s1, s2 ended on the
+40,000-step window, and L5 s2 moved no k by more than 0.05 over its last 40,000 steps. Three
+were still moving at their end: loop1x4 s0 (cap, last progress at 194,000), L5 s1 (k = 16 from
+0.38 to 0.44 over the last 40,000 steps) and loop1x5 s0 (k = 16 from 0.11 to 0.20, after k = 14
+and 15 arrived at 288,000). In all six depth-4 runs of Step 3c, k = 8 falls with distance while
+k = 7, in the same runs, is flat to 209–299 positions:
+
+| run | k = 7 at its bulk (30–59 / 90–119 / 150–179) | k = 8 at its bulk (60–89 / 90–119 / 150–179) | k = 8 overall | k = 8 reach (k = 7) |
+|---|---|---|---|---|
+| L4 s0 | 1.00 / 1.00 / 1.00 | 0.95 / 0.90 / 0.77 | 0.87 | 119 (239) |
+| L4 s1 | 1.00 / 1.00 / 1.00 | 0.94 / 0.89 / 0.76 | 0.86 | 89 (269) |
+| L4 s2 | 1.00 / 1.00 / 1.00 | 0.99 / 0.97 / 0.90 | 0.95 | 149 (299) |
+| loop1x4 s0 | 1.00 / 1.00 / 0.99 | 0.94 / 0.88 / 0.74 | 0.85 | 89 (239) |
+| loop1x4 s1 | 1.00 / 1.00 / 0.98 | 0.56 / 0.50 / 0.35 | 0.47 | – (209) |
+| loop1x4 s2 | 1.00 / 1.00 / 0.99 | 0.57 / 0.46 / 0.31 | 0.45 | 29 (239) |
+
+L4 s2's k = 8 solved "beyond the bound" (0.95 overall) is this distance-limited accuracy at its
+best: ≥ 0.9 out to 149 positions, then 0.85 at 180–209, 0.79 at 210–239, 0.60 at 270–299, while
+its k = 7 holds ≥ 0.9 to 299. It passes 0.9 overall because 90% of k = 8 targets land within 180
+positions. k = 8 at depth 4 is distance-limited, not composition past the bound: **the bound
+holds.** The same at 50,000 steps (L4 k = 8: drop 0.20–0.28).
+
+Depth 5 at k = 16 (300,000 steps), next to its bound k = 15; bins 150–179 / 210–239 / 270–299 for
+both:
+
+| run | k = 15 at its bulk | k = 16 at its bulk | k = 16 overall | k = 16 reach (k = 15) |
+|---|---|---|---|---|
+| L5 s2 | 1.00 / 0.99 / 0.99 | 0.89 / 0.82 / 0.74 | 0.82 | 149 (419) |
+| loop1x5 s0 | 0.99 / 0.99 / 0.98 | 0.26 / 0.19 / 0.15 | 0.20 | – (389) |
+| L5 s1 | 0.96 / 0.87 / 0.71 (unsolved) | 0.60 / 0.45 / 0.30 | 0.44 | – (209) |
+
+In the other three depth-5 runs k = 16 is at chance (0.10–0.14 in every bulk bin). Where the
+bound is reached (L5 s2, loop1x5 s0) k = 15 is flat and k = 16 falls, as k = 7 and k = 8 at
+depth 4. What sets the reach beyond the bound (89–149 positions) is not known: the probe bins
+the total landing distance, not the length of each hop.
 
 ## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
 
@@ -704,7 +863,12 @@ cos(s, e) after the last iteration, at init and at the end.
   does not); the solved set (holes included) and its ranges; the a16_long preset;
 - the probe: the skewed set skipped when the alphabet is not the number of weights; `--report`'s
   reach (the first failing bin ends it, as does a bin with too few targets) and cells per k (the
-  smallest count over seeds, accuracy averaged over seeds);
+  smallest count over seeds, accuracy averaged over seeds); `--rows`: the bulk (the bins of the
+  10th / 50th / 90th percentiles), the drop over it, the shapes (flat, falling, chance from the
+  bulk cells only, unread), the reach starting at the first readable bin, the rows (largest
+  solved, within the bound when beyond it, first unsolved, top solved at a hole, bound + 1), the
+  verdict from the largest solved k within the bound (k = 1 flat: no window, one lookup; falling
+  not called a window);
 - Adafactor: the first step moves each element of a 1-D parameter by exactly lr
   (`adafactor_scale false`), by lr × RMS with `true`; the abort rule (aborts within the tolerance,
   not with 0, not at the cap; reason logged and in `result.json`); a smoke test writes `smoke.json`

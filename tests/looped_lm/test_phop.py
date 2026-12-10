@@ -564,6 +564,39 @@ def test_probe_summary():
         assert list(s) == ["L2"]  # L3 has no probe files
         assert s["L2"]["reach_per_seed"] == ["10-19", "0-9"] and s["L2"]["reach"] == "0-9"
         assert [(b, round(a, 9), n) for b, a, n in s["L2"]["cells"][1]] == [("0-9", 0.95, 500), ("10-19", 0.7, 100)]
+    # --rows: the bulk is the bins of the 10th / 50th / 90th percentiles; drop over it; the shape
+    pf = probe.profile([1.0, 0.99, 0.98, 0.97, 0.3], [100, 400, 400, 100, 10])
+    assert pf["bulk"] == [1, 2, 3] and pf["acc_bulk"] == [0.99, 0.98, 0.97] and abs(pf["drop"] - 0.02) < 1e-9
+    assert pf["shape"] == "flat" and pf["reach"] == 3  # the 0.3 cell has 10 targets: not read, the reach ends
+    assert probe.profile([0.9, 0.8, 0.5, 0.4], [100, 400, 400, 100])["shape"] == "falling"
+    assert probe.profile([0.15, 0.12, 0.11, 0.6], [100, 400, 400, 60])["shape"] == "chance"  # the tail cell is not bulk
+    assert probe.profile([0.95, 0.8], [10, 1000])["reach"] is None  # the first readable bin fails
+    assert probe.profile([0.95, 0.99, 0.95], [10, 1000, 1000])["reach"] == 2  # starts at the first readable bin
+    assert probe.profile([0.9, 0.8], [10, 20], min_n=50)["shape"] is None  # the bulk is not readable
+    # rows: largest solved (and within the bound if beyond), first unsolved, top solved (a hole), bound + 1
+    accs = [1.0] * 9 + [0.3] + [1.0] * 6 + [0.4]  # depth 6: solved 0-8, 10-15
+    assert probe.run_rows({"acc_per_k": accs}, 6) == {8: ["largest solved"], 9: ["first unsolved"], 15: ["top solved"]}
+    assert probe.run_rows({"acc_per_k": [1.0] * 9 + [0.5] * 8}, 4) == \
+        {7: ["largest solved within the bound"], 8: ["largest solved", "bound + 1"], 9: ["first unsolved"]}
+    with tempfile.TemporaryDirectory() as d:  # the verdict comes from the largest solved k within the bound
+        bins = ["0-9", "10-19", "20-29"]
+        flat, fall = [1.0, 1.0, 0.99], [0.99, 0.9, 0.6]
+        for run, k_rows in (("L4_s0", {7: flat, 8: fall}), ("L2_s0", {1: fall})):
+            os.makedirs(os.path.join(d, run))
+            acc_k = [1.0] * 9 + [0.2] * 8 if run == "L4_s0" else [1.0, 0.92] + [0.2] * 15
+            akb = [k_rows.get(k, [a] * 3) for k, a in enumerate(acc_k)]
+            json.dump({"step": 5, "in": {"bins": bins, "acc_per_k": acc_k, "acc_per_k_bin": akb,
+                                         "n_per_k_bin": [[300, 400, 300]] * 17}},
+                      open(os.path.join(d, run, "probe_ckpt_latest.json"), "w"))
+        r = probe.rows_report(d)
+        assert r["L4_s0"]["verdict"] == f"pointer composition (at k = 7); beyond the bound, k = 8: {probe.FALLING}"
+        assert r["L2_s0"]["verdict"] == probe.FALLING and [x["k"] for x in r["L2_s0"]["rows"]] == [1, 2]
+        os.remove(os.path.join(d, "L4_s0", "probe_ckpt_latest.json"))
+        p = json.load(open(os.path.join(d, "L2_s0", "probe_ckpt_latest.json")))
+        p["in"]["acc_per_k_bin"][1] = flat
+        json.dump(p, open(os.path.join(d, "L2_s0", "probe_ckpt_latest.json"), "w"))
+        assert probe.rows_report(d)["L2_s0"]["verdict"] == "flat: no window (k = 1, one lookup)"  # not composition
+        probe.print_rows(r, 50)
 
 
 if __name__ == "__main__":
