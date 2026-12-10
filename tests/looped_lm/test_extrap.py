@@ -14,13 +14,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from looped_lm.dataset_generation.checker import CheckError, check_sample, parse  # noqa: E402
 from looped_lm.dataset_generation.config import TaskConfig  # noqa: E402
 from looped_lm.dataset_generation.generate import make_sample  # noqa: E402
-from looped_lm.dataset_generation.vocab import ASK, VOCAB  # noqa: E402
+from looped_lm.dataset_generation.vocab import ASK, TARGETS, VOCAB  # noqa: E402
 from looped_lm.extrap import audit as ex_audit  # noqa: E402
 from looped_lm.extrap import edge_order as ex_order  # noqa: E402
 from looped_lm.extrap import grid as ex_grid  # noqa: E402
-from looped_lm.extrap.data import ExtrapData, encode, eval_set, n_for_step, n_range, train_batch  # noqa: E402
-from looped_lm.extrap.train_extrap import (ExtrapTrainConfig, after_check, parse_args, stage_entry,  # noqa: E402
-                                           train)
+from looped_lm.extrap.data import (ExtrapData, attention_mask, encode, eval_set, n_for_step, n_range,  # noqa: E402
+                                   train_batch)
+from looped_lm.extrap.train_extrap import (ExtrapTrainConfig, after_check, answer_loss, parse_args,  # noqa: E402
+                                           stage_entry, train)
 from looped_lm.model import LoopedLM, ModelConfig  # noqa: E402
 
 BASE = dict(name="u", targets_mode="fixed", num_queries=4, num_targets=8, branching=1, total_edges=128,
@@ -116,6 +117,54 @@ def test_target_self_loops():
         except ValueError:
             pass
     assert "target_self_loops" not in TaskConfig.from_dict(dict(BASE, depth=2)).to_dict()
+
+
+def test_edge_isolation_mask():
+    """The edge-isolation mask on this task's samples (self-loops included): an edge-list position
+    attends only to BOS and the earlier tokens of its own edge, every position from "T:" on to
+    everything before it. In the model, at every iteration, changing one edge's tokens leaves the
+    other edges' hidden states unchanged and changes the target list's and the queries'; the
+    readout with the mask equals forward with it; the loss sees the mask; a tiny run with it
+    trains, checks and writes its grid, and its config records it."""
+    data = ExtrapData(edges=40, self_loops=True)
+    b = train_batch(data, 3, seed=0, stage=2, j=0, batch_size=4)
+    tok = b["tokens"]
+    m = attention_mask(tok, True)
+    assert attention_mask(tok, False) is None
+    S = tok.shape[1]
+    t_pos = int((tok[0] == TARGETS).nonzero()[0])
+    assert t_pos == 1 + 3 * 40
+    for q in range(S):
+        for k in range(S):
+            if k > q:
+                ok = False
+            elif 1 <= q < t_pos:
+                ok = k == 0 or (k >= 1 and (k - 1) // 3 == (q - 1) // 3)
+            else:
+                ok = True
+            assert bool(m[0, 0, q, k]) == ok, (q, k)
+    model = LoopedLM(tiny_cfg()).eval()
+    changed = tok.clone()
+    changed[0, 3] = changed[0, 1]  # edge 0's destination renamed (to its source: a self-loop now)
+    with torch.no_grad():
+        for n in (1, 3):
+            h0 = model(tok, attn_mask=m, n_loops=n)
+            h1 = model(changed, attn_mask=attention_mask(changed, True), n_loops=n)
+            assert torch.allclose(h0[0, 4:t_pos], h1[0, 4:t_pos], atol=1e-6)  # the other edges
+            assert not torch.allclose(h0[0, t_pos:], h1[0, t_pos:])  # target list and queries
+            assert not torch.allclose(model(tok, n_loops=n)[0, 4:t_pos], model(changed, n_loops=n)[0, 4:t_pos])
+        seen = {}
+        model.readout_states(tok, 3, lambda i, h: seen.__setitem__(i, h), m)
+        assert torch.allclose(seen[3], model(tok, attn_mask=m, n_loops=3), atol=1e-5)
+        l0, l1 = answer_loss(model, b, 3), answer_loss(model, b, 3, isolate=True)
+        assert l0[0].item() != l1[0].item()  # (a small difference at initialization)
+    with tempfile.TemporaryDirectory() as d:
+        res = train(run_cfg(d, run_name="iso", edge_isolation=True, self_loops=True, n_offset=1, grid_n_max=4),
+                    tiny_cfg())
+        assert res["status"] == "completed" and "grid_summary" in res
+        assert json.load(open(os.path.join(d, "iso", "config.json")))["train"]["edge_isolation"] is True
+        r = ex_order.analyze(os.path.join(d, "iso"), "latest", 0, 16, 0, torch.device("cpu"))
+        assert r["depth"] == 2
 
 
 def test_audit_with_self_loops_and_reverse_order():

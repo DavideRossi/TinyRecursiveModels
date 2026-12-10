@@ -5,7 +5,7 @@
     python -m looped_lm.extrap.grid report RUN_DIR [RUN_DIR ...] [--threshold 0.9] [--cells]
 
 One held-out set per depth d (data.eval_set), run once to the largest count with the coda and
-head applied after every iteration: first-query accuracy (and over all queries) at every
+head applied after every iteration (with the edge-isolation mask if the run was trained with it): first-query accuracy (and over all queries) at every
 n = 1 ... n_max. The summary, per d: where the solved region starts (n_start, the smallest n at
 accuracy >= threshold), whether it stays solved (every larger n at >= threshold; else the first n
 where it drops and the lowest accuracy after the start), and the slope of n_start against d in
@@ -23,12 +23,13 @@ import numpy as np
 import torch
 
 from ..model import LoopedLM, ModelConfig
-from .data import ExtrapData, eval_set, n_range
+from .data import ExtrapData, attention_mask, eval_set, n_range
 
 
 @torch.no_grad()
-def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256) -> dict:
-    """{"first": [accuracy of query 0 at n = 1 ... n_max], "all": [over every query], "samples": N}."""
+def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256, isolate: bool = False) -> dict:
+    """{"first": [accuracy of query 0 at n = 1 ... n_max], "all": [over every query], "samples": N}.
+    isolate: with the edge-isolation mask (data.attention_mask), as the run was trained."""
     was = model.training
     model.eval()
     ok_first = torch.zeros(n_max, dtype=torch.long, device=device)
@@ -43,15 +44,16 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
             ok_first[k - 1] += ok[:, 0].sum()
             ok_all[k - 1] += ok.sum()
         with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
-            model.readout_states(tok, n_max, readout)
+            model.readout_states(tok, n_max, readout, attention_mask(tok, isolate))
     model.train(was)
     return {"first": (ok_first.float() / N).tolist(), "all": (ok_all.float() / (N * Q)).tolist(), "samples": N}
 
 
-def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, amp: bool, bs: int = 256) -> dict:
+def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, amp: bool, bs: int = 256,
+             isolate: bool = False) -> dict:
     out = {"depths": list(depths), "n_max": n_max, "samples": samples, "first": {}, "all": {}}
     for d in depths:
-        r = accuracy_by_n(model, eval_set(data, d, samples), n_max, device, amp, bs)
+        r = accuracy_by_n(model, eval_set(data, d, samples), n_max, device, amp, bs, isolate)
         out["first"][str(d)], out["all"][str(d)] = r["first"], r["all"]
         print(f"grid d = {d}: " + " ".join(f"{a:.2f}" for a in r["first"]), flush=True)
     return out
@@ -114,7 +116,8 @@ def write_grid(run_dir: str, model, train: dict, data: ExtrapData, device, amp: 
     d_max, n_def, d_train = grid_defaults(train, data)
     depth_max, n_max = depth_max or d_max, n_max or n_def
     samples = samples or train.get("grid_samples", 1000)
-    g = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp)
+    g = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp,
+                 isolate=train.get("edge_isolation", False))
     g.update(checkpoint=ckpt, step=step, d_train=d_train,
              summary=summarize_grid(g["first"], train.get("threshold", 0.9), d_train))
     name = "grid.json" if ckpt == "latest" else f"grid_{ckpt}.json"

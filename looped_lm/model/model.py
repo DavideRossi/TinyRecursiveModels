@@ -62,7 +62,7 @@ class LoopedLM(nn.Module):
                 grad_last: int = None) -> torch.Tensor:
         """tokens [B, S] -> final hidden states [B, S, d] (after the final norm). Use head() for logits.
         attn_mask: None (causal attention), or a boolean mask [B, 1, S, S] used by every attention
-        layer instead (True: may attend; diagnostics). n_loops: the number of core iterations
+        layer instead (True: may attend; diagnostics, and extrap's edge isolation). n_loops: the number of core iterations
         (default: the config's). grad_last: None (gradients through every iteration), or k >= 1:
         only the last k iterations are differentiated (truncated backpropagation; the earlier ones
         run without gradients)."""
@@ -105,10 +105,10 @@ class LoopedLM(nn.Module):
             x = block(x, cos, sin, attn_mask)
         return self.final_norm(x)
 
-    def readout_states(self, tokens: torch.Tensor, n_loops: int, readout) -> None:
+    def readout_states(self, tokens: torch.Tensor, n_loops: int, readout, attn_mask: torch.Tensor = None) -> None:
         """Run n_loops iterations and call readout(i, hidden states) after each (see _run): the
-        answer at every iteration count 1 ... n_loops in one pass."""
-        self._run(tokens, n_loops=n_loops, readout=readout)
+        answer at every iteration count 1 ... n_loops in one pass. attn_mask: as forward's."""
+        self._run(tokens, attn_mask, n_loops=n_loops, readout=readout)
 
     def inputs(self, tokens: torch.Tensor):
         """(the embedded tokens, cos, sin): with positions "rope" the token embedding and the rotary

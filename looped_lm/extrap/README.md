@@ -267,24 +267,38 @@ steps 3,400–3,650; the runs ended at 5,500–5,750 (about 8 minutes each), at 
 
 ## Pilot 3 (prepared, not run)
 
-From the same phase 1 weights, with three changes to pilot 2:
+From the same phase 1 weights, in random edge order, with these changes to pilot 2:
 - **Counts D_s + 1 … 2 D_s + 1** (`--n_offset 1`), for training and for the stage check (stage 1:
   n ∈ {2, 3}; stage 4: 5 … 9). The model's `n_loops` (initialization scale only) is 9.
 - **A self-loop `t > t` on each of the 8 targets** (`--self_loops true`, the generator's
   `target_self_loops`). They count in E = 128, so the padding has 8 edges fewer and the length is
   still 414. The edge budget then holds depths up to 15 (was 16); the test depths are 1–12 as
   before.
-- **Edge order:** to be decided after the edge-order diagnostic. `--edge_order random` (as
-  before) or `reverse`: each chain's edges listed after their successors, the chains randomly
-  interleaved. The self-loops are one-edge sequences placed among the chains like any other.
+- **The edge-isolation mask, if the edge-order diagnostic shows the n = d accuracy splitting by
+  pair order** (`--edge_isolation true`; otherwise no mask). Every attention layer (prelude, core
+  at every iteration, coda) lets a position of the edge list attend only to BOS and the earlier
+  tokens of its own edge. The target list and the queries keep causal attention to everything
+  before them, and the self-loops are edges like any other.
+  - **Why a mask, not an edge order:** under causal attention the later-listed of two adjacent
+    edges always sees the earlier one. Reverse order doesn't remove that: it makes it systematic
+    forward (the root edge sees its whole chain). Only a mask does.
+  - **What survives:** the binding of u to v inside an edge (its v position sees u), so one
+    lookup at the query still works. Nothing is composed across edges, at any iteration.
+  - **The same mask** is used by the stage check, the grid and the edge-order diagnostic (read
+    from the run's config). It is the mask of `../diagnostics/edge_isolation.py`, mode `edges`.
 
 **Audit** (2,000 samples per set, 16 sets, 12 heuristics with the new `self_loop` and
-`loop_proximity`; flag above z = 3.47):
+`loop_proximity`; flag above z = 3.47). The audit reads the tokens, so the mask doesn't change it.
 - **random order:** nothing flagged, largest z +2.2. `self_loop` and `loop_proximity` at
   0.116–0.131.
-- **reverse order:** `proximity` flagged at d = 2 (0.188, z +17.1) and in the training stages
-  that contain d = 2 (0.182, 0.163, 0.154 for stages 2–4). It is at chance from d = 3 on
-  (largest z +1.9). Everything else is at chance, largest z +2.5.
+
+**Reverse order, a later separate experiment** (not part of pilot 3): each chain's edges listed
+after their successors, the chains randomly interleaved (`--edge_order reverse`, the self-loops
+placed among the chains like any other edge). The root edge can then see its whole chain and
+jump to the chain's end, which predicts about log d iterations. The audit with self-loops flags
+`proximity` at d = 2 (0.188, z +17.1) and in the training stages that contain d = 2 (0.182,
+0.163, 0.154 for stages 2–4); at chance from d = 3 on (largest z +1.9), everything else at chance
+(largest z +2.5).
 
 ## Commands
 
@@ -339,13 +353,16 @@ sbatch -J extrap_edge_order --time=00:20:00 slurm/extrap.sbatch edge_order \
     checkpoints/extrap/pilot_p1_s0 checkpoints/extrap/pilot_p1_s1 checkpoints/extrap/pilot_p1_s2
 ```
 
-Pilot 3 (not submitted; `ORDER` is random or reverse):
+Pilot 3 (not submitted; `ISO` is true or false, after the edge-order diagnostic). The bench
+times a step of the last stage (n 5–9) with the mask, which the attention kernel may run slower:
 
 ```bash
-python -m looped_lm.extrap.audit --preset pilot --self_loops true --edge_order $ORDER
+python -m looped_lm.extrap.audit --preset pilot --self_loops true
+sbatch -J extrap_bench_iso --time=00:20:00 slurm/extrap.sbatch train_extrap --preset pilot --bench_steps 200 \
+    --n_offset 1 --self_loops true --edge_isolation true
 for s in 0 1 2; do
     sbatch -J extrap_pilot3_s$s --time=06:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
-        --run_name pilot3_s$s --seed $s --n_offset 1 --self_loops true --edge_order $ORDER \
+        --run_name pilot3_s$s --seed $s --n_offset 1 --self_loops true --edge_isolation $ISO \
         --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
 done
 ```
@@ -362,6 +379,11 @@ done
 - **The audit at chance** on a small preset; with self-loops, the loop heuristics too.
 - **`target_self_loops`:** one self-loop on each target and none elsewhere, the same length,
   accepted by the checker in random and reverse order, refused configs.
+- **The edge-isolation mask** on this task's samples, self-loops included: edge positions see only
+  BOS and their own edge, the rest is causal; changing one edge leaves the other edges' hidden
+  states unchanged at every iteration and changes the target list's and the queries'; the
+  readout with the mask equals forward with it; a tiny run with it trains, checks, writes its
+  grid and runs the diagnostic.
 - **Batches:** `pos` at the `?` before each answer, targets are names, held-out sets fixed,
   iteration counts a pure function of (seed, step) covering D_s … 2 D_s.
 - **The model:**

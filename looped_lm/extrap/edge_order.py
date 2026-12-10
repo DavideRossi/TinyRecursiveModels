@@ -24,7 +24,7 @@ import torch
 
 from ..dataset_generation.generate import make_sample
 from ..dataset_generation.vocab import ARROW, BOS, TARGETS
-from .data import EVAL_SEED, encode, n_range
+from .data import EVAL_SEED, attention_mask, encode, n_range
 from .grid import load_run
 
 
@@ -51,8 +51,10 @@ def chain_pattern(sample) -> str:
 
 
 @torch.no_grad()
-def correct_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256) -> np.ndarray:
-    """[N, n_max] bool: first query answered correctly after n = 1 ... n_max iterations."""
+def correct_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256,
+                 isolate: bool = False) -> np.ndarray:
+    """[N, n_max] bool: first query answered correctly after n = 1 ... n_max iterations (isolate:
+    with the edge-isolation mask, as the run was trained)."""
     model.eval()
     N = len(batch["tokens"])
     out = np.zeros((N, n_max), dtype=bool)
@@ -63,7 +65,7 @@ def correct_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 25
         def readout(k, h):
             out[i:i + len(tok), k - 1] = (model.head(h[rows, pos[:, 0]]).argmax(-1) == tgt[:, 0]).cpu().numpy()
         with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
-            model.readout_states(tok, n_max, readout)
+            model.readout_states(tok, n_max, readout, attention_mask(tok, isolate))
     return out
 
 
@@ -95,7 +97,8 @@ def analyze(run_dir: str, ckpt: str, depth: int, samples: int, n_max: int, devic
     task = data.task(d)
     ss = [make_sample(task, EVAL_SEED, i, "eval", stream=d) for i in range(samples)]
     patterns = [chain_pattern(s) for s in ss]
-    ok = correct_by_n(model, encode(ss), n_max, device, device.type == "cuda")
+    ok = correct_by_n(model, encode(ss), n_max, device, device.type == "cuda",
+                      isolate=train.get("edge_isolation", False))
     cols = ok[:, [d - 1, d]]  # n = d, n = d + 1
     unsolved = ~ok.any(1)
     res = {"run": run_dir, "ckpt": ckpt, "step": ck.get("step"), "depth": d, "samples": samples, "n_max": n_max,

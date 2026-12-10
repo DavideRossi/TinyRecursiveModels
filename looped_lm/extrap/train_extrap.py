@@ -5,8 +5,8 @@
     python -m looped_lm.extrap.train_extrap --preset pilot --bench_steps 200     (step time only, nothing written)
     python -m looped_lm.extrap.train_extrap --preset pilot --run_name pilot_p1_s0 --seed 0 \
         --init_from checkpoints/looped_lm/extrap_p1_s0/ckpt_latest.pt   (model weights of a phase 1 run)
-    ... --n_offset 1 --self_loops true --edge_order reverse    (counts D_s + 1 ... 2 D_s + 1; "t > t" on
-        every target; each chain's edges listed after their successors, chains interleaved)
+    ... --n_offset 1 --self_loops true --edge_isolation true    (counts D_s + 1 ... 2 D_s + 1; "t > t" on
+        every target; edge-list positions attend only within their own edge, in training and evaluation)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -17,7 +17,10 @@ when every depth is at >= threshold at every training count of the stage (the lo
 and counts). A stage that hasn't passed after stage_steps steps fails the run. The model is the
 looped LM with linear injection (prelude 1, core 2, coda 1 by default), its n_loops set to the
 largest training count. --bptt full: gradients through every iteration; truncated:k: through the
-last k only.
+last k only. --edge_isolation true: every attention layer (prelude, core at every iteration, coda)
+lets an edge-list position attend only to BOS and the earlier tokens of its own edge, so nothing
+is composed across edges; the target list and the queries attend to everything before them. The
+check, the grid and the diagnostics use the same mask.
 
 Each check row of metrics.jsonl (and the job's log) holds the first-query accuracy of every depth
 at every readout count n = 1 ... the stage's largest training count, below its training counts too
@@ -43,7 +46,7 @@ from torch.utils.data import DataLoader
 from ..model import LoopedLM, ModelConfig
 from ..model.layers import Block
 from ..train import _add_fields, param_groups
-from .data import ExtrapData, StageStream, eval_set, n_for_step, n_range
+from .data import ExtrapData, StageStream, attention_mask, eval_set, n_for_step, n_range
 from .grid import accuracy_by_n, write_grid
 
 PRESETS = {
@@ -67,6 +70,7 @@ class ExtrapTrainConfig:
     self_loops: bool = False             # an edge "t > t" on every target, counted in the edges
     n_ratio: float = 2.0                 # training counts D_s + n_offset ... round(n_ratio * D_s) + n_offset
     n_offset: int = 0
+    edge_isolation: bool = False         # edge-list positions attend only within their own edge (data.attention_mask)
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -126,20 +130,23 @@ def lr_at(step: int, cfg: ExtrapTrainConfig) -> float:
     return cfg.lr * min(1.0, (step + 1) / cfg.warmup_steps)
 
 
-def answer_loss(model, batch: dict, n: int, grad_last=None):
-    """(mean cross-entropy over every query's answer, first-query correct [B]) after n iterations."""
-    hidden = model(batch["tokens"], n_loops=n, grad_last=grad_last)
+def answer_loss(model, batch: dict, n: int, grad_last=None, isolate: bool = False):
+    """(mean cross-entropy over every query's answer, first-query correct [B]) after n iterations;
+    isolate: with the edge-isolation mask."""
+    tok = batch["tokens"]
+    hidden = model(tok, attn_mask=attention_mask(tok, isolate), n_loops=n, grad_last=grad_last)
     rows = torch.arange(len(hidden), device=hidden.device)[:, None]
     logits = model.head(hidden[rows, batch["pos"]]).float()  # [B, Q, V]
     loss = F.cross_entropy(logits.flatten(0, 1), batch["target"].flatten())
     return loss, logits[:, 0].argmax(-1) == batch["target"][:, 0]
 
 
-def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, n_offset: int = 0) -> dict:
+def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, n_offset: int = 0,
+          isolate: bool = False) -> dict:
     """The stage check: accuracy (first query) at every depth 1 ... max_depth and count 1 ... hi; value:
     the lowest over depths and the training counts lo ... hi."""
     lo, hi = n_range(max_depth, n_ratio, n_offset)
-    acc = {d: accuracy_by_n(model, sets[d], hi, device, amp)["first"] for d in range(1, max_depth + 1)}
+    acc = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate)["first"] for d in range(1, max_depth + 1)}
     per_depth = {d: min(a[lo - 1:hi]) for d, a in acc.items()}
     return {"value": min(per_depth.values()), "per_depth": per_depth, "acc": acc, "n_lo": lo, "n_hi": hi}
 
@@ -268,7 +275,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
         for g in opt.param_groups:
             g["lr"] = lr_at(step, cfg)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-            loss, ok = answer_loss(model, batch, n, grad_last)
+            loss, ok = answer_loss(model, batch, n, grad_last, cfg.edge_isolation)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -293,7 +300,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                  "time/step_ms": 1000 * statistics.median(times)})
             losses, accs, ns, times = [], [], [], []
         if (step - state["stage_start"]) % cfg.check_interval == 0:
-            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset)
+            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.edge_isolation)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
                  "check/acc": {str(d): v for d, v in c["acc"].items()}})

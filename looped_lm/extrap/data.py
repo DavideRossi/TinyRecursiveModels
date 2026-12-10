@@ -15,6 +15,7 @@ from torch.utils.data import IterableDataset, get_worker_info
 from ..dataset_generation.config import TaskConfig
 from ..dataset_generation.generate import make_batch, make_sample
 from ..dataset_generation.vocab import NODE_POOL
+from ..diagnostics.edge_isolation import edge_mask
 
 EVAL_SEED = 12345        # held-out sets: split "eval", this seed, stream = the depth, indices 0 ... N - 1
 N_NAMESPACE = 7001       # first word of the seed of each step's iteration count
@@ -88,6 +89,14 @@ class StageStream(IterableDataset):
         while True:
             yield train_batch(self.data, self.max_depth, self.seed, self.stage, j, self.batch_size)
             j += nw
+
+
+def attention_mask(tokens: torch.Tensor, edge_isolation: bool):
+    """None (causal attention), or with edge_isolation the mask of diagnostics/edge_isolation.py,
+    mode edges: each position of the edge list attends only to BOS and the earlier tokens of its
+    own edge (a target self-loop is an edge like any other); the target list and the queries keep
+    causal attention to everything before them. [B, 1, S, S] boolean, True: may attend."""
+    return edge_mask(tokens) if edge_isolation else None
 
 
 def n_range(max_depth: int, ratio: float = 2.0, offset: int = 0) -> tuple:
