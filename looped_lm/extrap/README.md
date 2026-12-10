@@ -5,7 +5,8 @@ iterations. Does it solve deeper reachability problems than it was trained on by
 
 The p-hop study (`../phop/README.md`, Step 3e) found that fixed-n models without injection
 don't extend their reach when given more iterations at inference. Those models were never
-trained for that; this experiment trains for it. Status: **code and audit done, pilot not run.**
+trained for that; this experiment trains for it. Status: **pilot 1 (from scratch) failed at
+depth 1; pilot 2 (from phase 1 induction weights) not run.**
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -191,34 +192,79 @@ tokens, compiled) scaled to the token counts and the mean effective depth.
 - The checks and the grid add minutes.
 - `--bench_steps 200` measures the last stage's step time without writing anything.
 - The fixed-n ablation comes only if the result is positive: about the main's cost again.
+- **Measured (L40S):** 92 ms per step at the pilot's last stage (`--bench_steps 200`), against
+  the 130 ms estimated; about 38 ms per step in stage 1 (30,000 steps in about 19 minutes,
+  checks included).
 
 **Pilot criterion:** at least 2 of 3 seeds pass every stage up to depth 4.
 
-**Learnability risk.** Earlier graph runs started from induction-pretrained weights (`../README.md`,
-two-phase diagnostic and depth curriculum). There, the direct format gave no signal at depth 2.
-This pilot trains from scratch, with b = 1, short fixed-length sequences and a depth curriculum.
-- A CPU check (width 128, batch 32, 3,000 steps, not the pilot's settings) learned to answer
-  with a target name, but not which one: depth 1 stayed at chance.
-- That is the usual lookup plateau or a real obstacle. Stage 1 of the pilot (depth 1, cheap at
-  n = 1–2) will tell.
+## Pilot 1: from scratch (failed)
 
-**Fallbacks if the pilot doesn't learn,** each a separate decision:
+Runs `pilot_s0` … `pilot_s2`, the settings above.
+- **Result:** the depth-1 lookup was not learned in 30,000 steps in any of the 3 seeds, so every
+  run failed at stage 1.
+  - The per-n readout stayed at chance at n = 1 (0.11–0.15; chance 1/8), and n = 2 was the same.
+  - The training loss was stuck just above ln 8 = 2.08 (2.30 at step 30,000).
+- **Consistent with the earlier graph runs,** which all started from phase 1 (induction
+  pretraining) weights (`../README.md`, two-phase diagnostic).
+
+## Pilot 2: from phase 1 weights
+
+**Phase 1:** the induction pretraining of the earlier graph work, the pipeline's `p1` stage
+(`../README.md`, Pipeline), on this experiment's model.
+- **Data:** `induction_long.json`, copying in the graph task's vocabulary, 100–1,600 tokens per
+  batch.
+- **Settings:** batch 64, lr 3e-4 constant after 1,000 warm-up steps, compiled.
+- **End:** 2,000 steps after supervised-token accuracy has been above 0.95 for 3 consecutive
+  logs. The cap is 15,000 steps; a run that reaches it without that fails (exit status 6).
+- **The model:** prelude 1, core 2, coda 1, linear injection, MLP 1,024.
+- **The loop at n ∈ {1, 2},** as in stage 1. `train.py --n_loops_min 1 --n_loops_max 2` draws
+  each step's count from (seed, step). The end criterion then reads the training accuracy over
+  both counts.
+- **The task fits a random count as it is.** It is per-position next-token prediction, which
+  any count can be trained on.
+
+**The pilot** then reruns from the phase 1 checkpoint of the same seed
+(`--init_from …/ckpt_latest.pt`: the model weights only, with a fresh optimizer, warm-up and
+data). Everything else is unchanged. The model configs must match except in `n_loops`, which
+only sets the initialization scale.
+
+**Fallbacks not taken,** each a separate decision:
 - T = 4;
 - self-loops on targets, with the extra shortcut check;
-- a 2-layer prelude;
-- starting from induction-pretrained weights.
+- a 2-layer prelude.
 
 ## Commands
 
-From the repo root on the cluster:
+From the repo root on the cluster. Pilot 1 (from scratch):
 
 ```bash
 # optional: the step time of the last stage (writes nothing)
 sbatch -J extrap_bench --time=00:20:00 slurm/extrap.sbatch train_extrap --preset pilot --bench_steps 200
-# the pilot: 3 seeds
 for s in 0 1 2; do
     sbatch -J extrap_pilot_s$s --time=06:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
         --run_name pilot_s$s --seed $s
+done
+```
+
+Pilot 2. First phase 1, into `checkpoints/looped_lm/extrap_p1_s<seed>`:
+
+```bash
+for s in 0 1 2; do
+    RUN_NAME=extrap_p1_s$s DEPTH=2 WIDTH=256 SEED=$s sbatch -J looped_lm_extrap_p1_s$s --time=01:00:00 \
+        slurm/train_looped_lm.sbatch --prelude_layers 1 --coda_layers 1 --mlp_hidden 1024 \
+        --n_loops 2 --injection linear --n_loops_min 1 --n_loops_max 2 \
+        --data_config looped_lm/diagnostics/configs/induction_long.json --steps 15000 --lr 3e-4 \
+        --min_lr_ratio 1.0 --compile true --end_logs 3 --end_threshold 0.95 --end_extra 2000
+done
+```
+
+Then, once those have ended (`end.json` with status `completed`), the pilot from them:
+
+```bash
+for s in 0 1 2; do
+    sbatch -J extrap_pilot_p1_s$s --time=04:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
+        --run_name pilot_p1_s$s --seed $s --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
 done
 ```
 
@@ -226,8 +272,8 @@ Submitting a run again resumes it from its checkpoint, or does nothing if `resul
 Locally, after fetching:
 
 ```bash
-python -m looped_lm.extrap.grid report checkpoints/extrap/pilot_s0 checkpoints/extrap/pilot_s1 \
-    checkpoints/extrap/pilot_s2 --cells
+python -m looped_lm.extrap.grid report checkpoints/extrap/pilot_p1_s0 checkpoints/extrap/pilot_p1_s1 \
+    checkpoints/extrap/pilot_p1_s2 --cells
 ```
 
 `metrics.jsonl` and `result.json` give each stage's start and end step and its last check.
@@ -260,3 +306,6 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/pilot_s0 checkpoints/e
   - an interrupted run resumed from its checkpoint ends with the same weights and losses as an
     uninterrupted one;
   - a stage that never passes fails the run at its limit.
+- **Phase 1 with random counts:** `train.py`'s count per step is a pure function of (seed, step),
+  both counts occur, and it reaches the loss. The phase 1 checkpoint initializes an extrap run
+  with its exact weights, and a different model config is refused.

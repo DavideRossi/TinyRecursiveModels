@@ -19,7 +19,9 @@ FILE (looped_lm/curriculum.py), the data go through the file's stages, each a se
 --data_config, advancing when a held-out check passes; the run ends when the last stage passes,
 or with exit status 4 when a stage reaches its step limit (curriculum.json in the run directory). SIGUSR1 or SIGTERM (Slurm's time limit, see slurm/train_looped_lm.sbatch) saves a
 checkpoint and stops, with exit status 5 if the run hadn't ended, so that a Slurm job chained
-with --dependency=afterok doesn't start from an unfinished run.
+with --dependency=afterok doesn't start from an unfinished run. With --n_loops_min a > 0, each
+step runs the core a random number of times, uniform over a ... --n_loops_max (step_loops; the
+logged training metrics then mix the counts); the evaluation uses the model's n_loops.
 """
 import argparse
 import dataclasses
@@ -32,6 +34,7 @@ import sys
 import time
 from typing import List, Optional
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
@@ -94,6 +97,8 @@ class TrainConfig:
     wandb: str = "auto"                              # auto (if installed) | off
     wandb_project: str = "looped_lm"
     benchmark: bool = False                          # time the steps only: no evaluation, checkpoints or logs
+    n_loops_min: int = 0                             # > 0: each step's iteration count uniform over
+    n_loops_max: int = 0                             # n_loops_min ... n_loops_max (a pure function of (seed, step))
 
     @property
     def run_dir(self) -> str:
@@ -102,6 +107,19 @@ class TrainConfig:
     @property
     def stream_seed(self) -> int:
         return self.seed if self.data_seed < 0 else self.data_seed
+
+
+LOOPS_NAMESPACE = 7001  # first word of the seed of each step's iteration count (as looped_lm/extrap)
+
+
+def step_loops(step: int, cfg: TrainConfig) -> Optional[int]:
+    """The iteration count of update number `step` (0-based): None (the model's n_loops) unless
+    n_loops_min > 0, then uniform over n_loops_min ... n_loops_max, a pure function of (seed,
+    step), so a resumed run draws the same counts."""
+    if cfg.n_loops_min <= 0:
+        return None
+    rng = np.random.default_rng([LOOPS_NAMESPACE, int(cfg.seed), int(step)])
+    return int(rng.integers(cfg.n_loops_min, cfg.n_loops_max + 1))
 
 
 def lr_at(step: int, cfg: TrainConfig) -> float:
@@ -318,6 +336,8 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
     interrupted (tests). Returns {"step", "losses" (per step, with record_losses), "benchmark",
     "gate_failed", "curriculum" (its status, with a curriculum), "end" (the end criterion's status,
     with --end_logs), "interrupted"}."""
+    if cfg.n_loops_min > 0 and not (cfg.n_loops_max >= cfg.n_loops_min and model_cfg.core_layers > 0):
+        raise ValueError(f"--n_loops_min {cfg.n_loops_min} needs --n_loops_max >= it and core layers")
     task = task if task is not None else load_task(cfg)
     cur = Curriculum.load(cfg.curriculum) if cfg.curriculum else None
     stage_tasks = None
@@ -498,8 +518,10 @@ def train(cfg: TrainConfig, model_cfg: ModelConfig, task: Optional[TaskConfig] =
             batch = to_device(pad_to_multiple(batch, pad_multiple), device)
             for g in optimizer.param_groups:
                 g["lr"] = lr_at(step, cfg)
+            n_step = step_loops(step, cfg)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-                loss, stats = loss_and_stats(fwd, batch)
+                loss, stats = (loss_and_stats(fwd, batch) if n_step is None
+                               else loss_and_stats(fwd, batch, n_loops=n_step))
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()

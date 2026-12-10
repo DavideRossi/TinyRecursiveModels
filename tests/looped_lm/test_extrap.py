@@ -292,6 +292,58 @@ def test_answer_loss_overfits_one_batch():
     assert loss.item() < 0.05 and min(acc["first"][1:]) == 1.0 and min(acc["all"][1:]) == 1.0, (loss.item(), acc)
 
 
+INDUCTION_LONG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "looped_lm", "diagnostics",
+                              "configs", "induction_long.json")
+
+
+def test_phase1_random_counts_then_extrap_from_its_weights():
+    """train.py with --n_loops_min 1 --n_loops_max 2: each step's count is a pure function of
+    (seed, step), both counts occur, and loss_and_stats gets it; without them the model's own count
+    is used. The phase 1 checkpoint (n_loops 2) then initializes an extrap run (n_loops 4): the
+    weights are its own at step 1 with lr 0; a different model config is refused."""
+    import looped_lm.train as train_module
+    from looped_lm.train import TrainConfig, step_loops
+    off = TrainConfig()
+    assert step_loops(0, off) is None
+    on = TrainConfig(n_loops_min=1, n_loops_max=2)
+    ns = [step_loops(s, on) for s in range(200)]
+    assert set(ns) == {1, 2} and ns == [step_loops(s, on) for s in range(200)]
+    with tempfile.TemporaryDirectory() as d:
+        p1_model = tiny_cfg(n_loops=2)
+        p1 = TrainConfig(run_name="p1", out_dir=d, data_config=INDUCTION_LONG, steps=6, warmup_steps=2, batch_size=2,
+                         num_workers=0, log_interval=2, eval_interval=0, ckpt_interval=0, keep_interval=0,
+                         wandb="off", device="cpu", n_loops_min=1, n_loops_max=2)
+        real, seen = train_module.loss_and_stats, []
+
+        def recording(model, batch, n_loops=None):
+            seen.append(n_loops)
+            return real(model, batch, n_loops=n_loops)
+        train_module.loss_and_stats = recording
+        try:
+            train_module.train(p1, p1_model)
+        finally:
+            train_module.loss_and_stats = real
+        assert seen == [step_loops(s, p1) for s in range(6)]
+        ckpt = os.path.join(d, "p1", "ckpt_latest.pt")
+        w1 = torch.load(ckpt, weights_only=False)["model"]
+
+        cfg = run_cfg(d, run_name="x", init_from=ckpt, lr=0.0, grid=False)
+        assert train(cfg, tiny_cfg(), stop_after=1) == {"interrupted_at": 1}
+        w = torch.load(os.path.join(d, "x", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert all(torch.equal(w[k], w1[k]) for k in w1)
+        assert json.load(open(os.path.join(d, "x", "config.json")))["train"]["init_from"] == ckpt
+        try:
+            train(run_cfg(d, run_name="bad", init_from=ckpt), tiny_cfg(mlp_hidden=32))
+            raise AssertionError("a different model config was accepted")
+        except ValueError as e:
+            assert "mlp_hidden" in str(e)
+    try:
+        train_module.train(TrainConfig(n_loops_min=2, n_loops_max=1), tiny_cfg())
+        raise AssertionError("an empty count range was accepted")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

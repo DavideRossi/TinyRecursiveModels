@@ -3,6 +3,8 @@
     python -m looped_lm.extrap.train_extrap --preset pilot --run_name pilot_s0 --seed 0
     python -m looped_lm.extrap.train_extrap --preset main --run_name main_s0 --seed 0 [--bptt truncated:4]
     python -m looped_lm.extrap.train_extrap --preset pilot --bench_steps 200     (step time only, nothing written)
+    python -m looped_lm.extrap.train_extrap --preset pilot --run_name pilot_p1_s0 --seed 0 \
+        --init_from checkpoints/looped_lm/extrap_p1_s0/ckpt_latest.pt   (model weights of a phase 1 run)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s ... round(n_ratio *
@@ -83,6 +85,8 @@ class ExtrapTrainConfig:
     num_workers: int = 4
     device: str = "cuda"
     bench_steps: int = 0                 # > 0: time this many steps of the last stage, write nothing
+    init_from: str = ""                  # a checkpoint (train.py's or this one's): its model weights only, at
+    #                                      the start of a new run (fresh optimizer and schedule; ignored on resume)
 
     @property
     def run_dir(self) -> str:
@@ -157,6 +161,19 @@ def after_check(state: dict, value: float, step: int, cfg: ExtrapTrainConfig, nu
     return None
 
 
+def load_init(model: LoopedLM, path: str, model_cfg: ModelConfig) -> None:
+    """The model weights of a checkpoint with a "model" and a "model_config" entry (looped_lm.train's,
+    e.g. a phase 1 induction run, or this trainer's). The model configs must agree except in n_loops,
+    which only sets the initialization scale here (each call sets its own count)."""
+    saved = torch.load(path, map_location="cpu", weights_only=False)
+    theirs, ours = dict(saved["model_config"]), model_cfg.to_dict()
+    diff = sorted(k for k in set(theirs) | set(ours) if k != "n_loops" and theirs.get(k) != ours.get(k))
+    if diff:
+        raise ValueError(f"--init_from {path}: model config differs in " +
+                         ", ".join(f"{k} ({theirs.get(k)} there, {ours.get(k)} here)" for k in diff))
+    model.load_state_dict(saved["model"])
+
+
 def compile_blocks(model: LoopedLM) -> None:
     for m in model.modules():
         if isinstance(m, Block):
@@ -196,6 +213,9 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             step, state = ck["step"], ck["state"]
             print(f"resumed {cfg.run_dir} at step {step} (stage {state['stage']})", flush=True)
         else:
+            if cfg.init_from:
+                load_init(model, cfg.init_from, model_cfg)
+                print(f"{cfg.run_dir}: model weights from {cfg.init_from}", flush=True)
             with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
                 json.dump({"train": dataclasses.asdict(cfg), "model": model_cfg.to_dict(),
                            "num_params": model.num_params()}, f, indent=1)

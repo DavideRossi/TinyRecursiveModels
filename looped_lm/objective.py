@@ -77,7 +77,7 @@ def exact_match_counts(batch: dict, b, t, correct, final) -> Dict[str, torch.Ten
             "first_exact_correct_by_depth": bins.index_add(0, d, (first & ok).long())}
 
 
-def loss_and_stats(model, batch: dict) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+def loss_and_stats(model, batch: dict, n_loops: int = None) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """Mean cross-entropy over the loss tokens of the batch, and device-side counts for logging:
     final answers (role 1), the final answers of each sample's first query (query_index 0: no
     earlier answer in the context, so no elimination), and end tokens (role 5), each with the
@@ -88,9 +88,10 @@ def loss_and_stats(model, batch: dict) -> Tuple[torch.Tensor, Dict[str, torch.Te
     decoding reproduces the answer; in the direct format it is the final answer's accuracy.
     Counted over all queries (exact_n, exact_correct) and first queries (first_exact_correct;
     their number is first_n), and both by depth. Batches with an after_special field (the induction diagnostic) also
-    count the final answers that follow a special token, and the other final answers."""
+    count the final answers that follow a special token, and the other final answers. n_loops:
+    the model's iteration count for this batch (None: its config's)."""
     tokens = batch["tokens"]
-    hidden = model(tokens)
+    hidden = model(tokens) if n_loops is None else model(tokens, n_loops=n_loops)
     b, t = loss_positions(batch["loss_mask"])
     logits = model.head(hidden[b, t - 1]).float()
     target = tokens[b, t]

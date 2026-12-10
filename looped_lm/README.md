@@ -61,7 +61,9 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
   them. For the depth-extrapolation experiment (extrap/README.md), `forward` also takes
   `n_loops` (the iteration count of this call, instead of the config's) and `grad_last=k`
   (backpropagation through the last k iterations only), and `readout_states(tokens, n, fn)`
-  calls `fn(i, hidden)` with the coda's output after every iteration i = 1 … n.
+  calls `fn(i, hidden)` with the coda's output after every iteration i = 1 … n. `train.py
+  --n_loops_min a --n_loops_max b` trains with a count drawn per step, uniform over a … b
+  (phase 1 for that experiment).
 - **Head:** tied to the input embedding (`logits = h @ E^T`). Training applies it only at the
   positions that predict loss tokens; `model.logits(tokens)` gives the full logits.
 - **Initialization:** the embedding normal with std 1/√d (`embed_init_std`; 0.0625 at width 256,
