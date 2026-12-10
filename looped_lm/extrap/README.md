@@ -1,0 +1,262 @@
+# Depth extrapolation on graph reachability
+
+**Question.** A looped transformer is trained with input injection and a random number of
+iterations. Does it solve deeper reachability problems than it was trained on by iterating more?
+
+The p-hop study (`../phop/README.md`, Step 3e) found that fixed-n models without injection
+don't extend their reach when given more iterations at inference. Those models were never
+trained for that; this experiment trains for it. Status: **code and audit done, pilot not run.**
+
+```
+extrap/data.py          the task: configs, batches, held-out sets, iteration counts
+extrap/train_extrap.py  training of one run: python -m looped_lm.extrap.train_extrap
+extrap/grid.py          the (d, n) grid of a run, and its report: python -m looped_lm.extrap.grid eval | report
+extrap/audit.py         the shortcut audit of the data: python -m looped_lm.extrap.audit
+slurm/extrap.sbatch
+tests/looped_lm/test_extrap.py
+```
+
+## Task
+
+The generator of `../dataset_generation` in `fixed` targets mode, with the direct answer (no
+trace): `Q: x ?` is answered by the one target of the list `T: …` reachable from x.
+
+| | pilot | main |
+|---|---|---|
+| D_train (deepest training depth) | 4 | 8 |
+| curriculum stages (maximum depth) | 1, 2, 3, 4 | 1, 2, 4, 6, 8 |
+| test depths | 1–12 | 1–24 |
+| branching b | 1 | 1 |
+| targets T | 8 (4 queried + 4 distractors) | 8 |
+| queries per sample | 4, all in the loss; the metric is the first | 4 |
+| edges E (every sample, train and test) | 128 | 256 |
+| tokens per sample | 414 | 798 |
+| node names | the full pool of 2,048 | 2,048 |
+
+**Length doesn't depend on depth.** E is the same for every sample. A deeper sample spends more
+of it on the 8 target chains (8 × 12 = 96 of 128 edges at the pilot's deepest test depth) and
+less on padding, so every sample has the same length. The pool is the full 2,048 names, not the
+512 of the plan: the training stream refuses a smaller pool (generator README §10).
+
+**What makes the answer unpredictable without following edges:**
+- **One shape per sample** (`uniform_shape`, a new generator option). Every component has the
+  sample's depth d and branching b: the 4 queried chains, the 4 distractors and the target-less
+  padding. Only the filler, which takes the remainder, is shorter, and it has no target.
+  - Every target is therefore d hops from its root.
+  - That removes the depth_match shortcut: mixed depths gave 0.68 against chance 0.12
+    (generator README §15).
+  - It also removes branching_root.
+- **Random edge order:** the other orders have the proximity shortcut at short depths.
+- **The audit**, run before any training on every training stage and every test depth (2,000
+  samples per set): every heuristic at chance, none flagged.
+  - Heuristics: recent, first_listed, in_degree, depth_match, branching_root, proximity,
+    random, elimination, not_nearest, not_recent.
+  - Flag threshold: Bonferroni over all tests, z > 3.42 (pilot) and 3.58 (main).
+  - Largest z: +2.4 (pilot, 16 sets) and +2.8 (main, 29 sets).
+  - Command: `python -m looped_lm.extrap.audit --preset pilot|main`.
+- **The every-depth check:** a stage passes only when every depth up to its maximum is solved,
+  not only the deepest one.
+- **The metric is the first query.** Later queries can rule out the targets already answered
+  (elimination: chance 1/(T − q)).
+- **Self-loops on targets** are a fallback, not used. If they are ever added, they need a
+  shortcut check of their own: the answer must not be "the target with a self-loop".
+
+## What causal attention allows
+
+Every position attends only to positions before it, so information flows only forward in
+listing order.
+- **Edges can't see the query.** The query comes after every edge, so no edge position knows
+  which source is asked about.
+- **Edges can't compose a chain.** An edge position can read only the edges listed before it.
+  In random order, a chain's edges are rarely listed in sequence, so edge positions can't
+  compose a chain in parallel. That rules out flood fill or pointer doubling across positions.
+- **The walk happens after the edge list,** at positions that see every edge:
+  - forward from x at the query's position (`?`);
+  - or backward from each target at its position in the target list `T: t1 … t8`, which comes
+    after the edges but before the queries, so that walk doesn't depend on the query either.
+- **This tests a single-stream walk with a stationary step,** one or a few streams in parallel,
+  each advancing by the same step at every iteration. It does not test parallel flood fill
+  across positions.
+
+**Prediction:** about one hop per iteration (n ≈ d), or two with the two core layers
+(n ≈ d/2). n ≈ log2 d (pointer jumping) is unlikely here, for the reason above.
+
+## Model
+
+The looped LM of `../model`:
+- embedding → prelude (1 layer) → core (2 layers) × n → coda (1 layer) → head;
+- width 256, 4 heads × 64, SwiGLU 1,024, RoPE;
+- **linear injection,** `s_{i+1} = core(W [s_i ; e])` with W = [I, I] / 2 at init. Additive
+  injection accumulates copies of e with the iteration count, which would make the step
+  non-stationary;
+- 4.8 M parameters, 0.5 M of them the embedding of the 2,048 names.
+
+What each part is for:
+- **The prelude binds edges.** In `u > v`, v's position learns u, two tokens back. That depends
+  only on the input, so it is done once.
+- **One hop is then one attention step:** the current node, at the walking position, matches a
+  bound source and reads its successor.
+- **Two core layers leave slack.** The core can redo the binding if the prelude doesn't learn
+  it, or take two hops per iteration.
+- **n_loops in the saved config** is the largest training count (2 D_train). It sets only the
+  initialization scale; each call sets its own count.
+
+Model changes behind this:
+- `forward(tokens, n_loops=n)`: the iteration count per call;
+- `grad_last=k`: truncated backpropagation through the last k iterations;
+- `readout_states(tokens, n_max, fn)`: the coda and final norm after every iteration, so the
+  whole n axis comes from one pass.
+
+## Training
+
+- **Curriculum.** In a stage of maximum depth D_s, each sample's depth is uniform over
+  1 … D_s.
+  - **The check,** every 500 steps of the stage: first-query accuracy on 1,000 held-out samples
+    of every depth 1 … D_s, at every training count of the stage.
+  - **A stage passes** when the lowest of these is ≥ 0.9.
+  - **A stage fails the run** if it hasn't passed after **30,000 steps**. p-hop runs had
+    39k-step flat stretches before progress, and a false "not learnable" is the costly mistake.
+  - Each stage has its own data stream.
+  - **Every check also records first-query accuracy at every readout count n = 1 … 2 D_s,**
+    not only at the trained counts. It goes to `check/acc` in `metrics.jsonl` and is printed
+    in the job's log, one line per depth. If a stage stalls, this tells the two failures
+    apart, and each points to its own fallback (the decision stays with you; nothing is
+    applied automatically):
+    - **the lookup hasn't formed** (n = 1 at chance): starting from pretrained weights;
+    - **holding breaks it** (n = 1 up, n = 2 down): self-loops on targets.
+- **Iteration count per step:** uniform over D_s … 2 D_s. A pure function of (seed, step), so a
+  resumed run draws the same counts.
+  - Every depth of the stage is reachable at one hop per iteration even at the smallest count.
+  - The larger counts train the model to hold its answer once it reaches a target, which has
+    no outgoing edge.
+- **Loss:** cross-entropy of every query's answer, read once, after the last iteration.
+- **Backpropagation: full** (`--bptt full`). At these sizes it is affordable, and it gives the
+  exact gradient, so a failure can't be blamed on the gradient approximation.
+  - `--bptt truncated:k` backpropagates through the last k iterations only.
+  - Keep it for when memory or time becomes the limit (for example D_train = 16).
+- **Optimizer:** AdamW, lr 3e-4, warm-up of 1,000 steps then constant, betas (0.9, 0.95),
+  weight decay 0.1 on the matrices (not the embedding, norms or W), gradient clipping 1.0.
+  bf16 autocast.
+- **Compilation** per block: the iteration count varies from step to step, the blocks don't.
+- **Batch** 128 (pilot, 53k tokens) or 64 (main, 51k tokens).
+- **Run length:** the run ends when the last stage passes (status `completed`) or a stage fails
+  (`failed`).
+  - Caps: 4 × 30k = 120k steps for the pilot, 5 × 30k = 150k for the main runs.
+
+Files in the run directory:
+- `config.json`;
+- `metrics.jsonl`: training rows every 100 steps; check rows with the accuracy per depth and
+  count;
+- `ckpt_latest.pt`: resumed when the run is started again;
+- `ckpt_stage<k>.pt`: the weights when stage k passed;
+- at the end, `result.json` (status, the stage log) and `grid.json`.
+
+## Evaluation
+
+**The grid.** One fixed held-out set per depth, 1,000 samples (split `eval`, seed 12345,
+stream = d). The model runs once to the largest count, with the coda and head applied after
+every iteration.
+- Pilot: d = 1–12 × n = 1–32. Main: d = 1–24 × n = 1–64 (4 × the largest training count).
+- It runs at the end of training, and on any checkpoint with
+  `grid eval RUN_DIR --ckpt latest|stage<k>`.
+
+**`grid report RUN_DIR …`** gives, per d:
+- where the solved region starts: n_start, the smallest n with first-query accuracy ≥ 0.9;
+- whether it stays solved: every larger n at ≥ 0.9; if not, the first n where it drops and the
+  lowest accuracy after the start;
+- the slope of n_start against d, in three ranges:
+  - d ≤ D_train;
+  - D_train < d ≤ 2 D_train: deeper than trained, but n_start still inside the trained counts
+    if one hop per iteration;
+  - d > 2 D_train: beyond the trained counts as well.
+
+How to read the slope: about 1 is one hop per iteration, about 1/2 two, and n_start growing
+like log2 d would be pointer jumping. `--cells` prints the whole grid.
+
+**Caveat:** reading the answer at n below a stage's smallest count (D_s) was never trained. So
+n_start at small d, below the last stage's counts, is a probe, not a trained behaviour.
+
+## Cost
+
+These are estimates, not measurements: the looped_lm throughput (about 11 ms per layer at 70k
+tokens, compiled) scaled to the token counts and the mean effective depth.
+
+| | step (last stage) | cap per run | 3 seeds, at the cap |
+|---|---|---|---|
+| pilot (mean n = 6, effective depth 14) | about 130 ms | 120k steps, ≤ 4.3 h | ≤ 13 GPU-h, likely 4–6 |
+| main (mean n = 12, effective depth 26) | about 210 ms | 150k steps, ≤ 8.8 h | ≤ 26 GPU-h |
+
+- Earlier stages are cheaper (fewer iterations).
+- A run that passes its stages early ends early.
+- The checks and the grid add minutes.
+- `--bench_steps 200` measures the last stage's step time without writing anything.
+- The fixed-n ablation comes only if the result is positive: about the main's cost again.
+
+**Pilot criterion:** at least 2 of 3 seeds pass every stage up to depth 4.
+
+**Learnability risk.** Earlier graph runs started from induction-pretrained weights (`../README.md`,
+two-phase diagnostic and depth curriculum). There, the direct format gave no signal at depth 2.
+This pilot trains from scratch, with b = 1, short fixed-length sequences and a depth curriculum.
+- A CPU check (width 128, batch 32, 3,000 steps, not the pilot's settings) learned to answer
+  with a target name, but not which one: depth 1 stayed at chance.
+- That is the usual lookup plateau or a real obstacle. Stage 1 of the pilot (depth 1, cheap at
+  n = 1–2) will tell.
+
+**Fallbacks if the pilot doesn't learn,** each a separate decision:
+- T = 4;
+- self-loops on targets, with the extra shortcut check;
+- a 2-layer prelude;
+- starting from induction-pretrained weights.
+
+## Commands
+
+From the repo root on the cluster:
+
+```bash
+# optional: the step time of the last stage (writes nothing)
+sbatch -J extrap_bench --time=00:20:00 slurm/extrap.sbatch train_extrap --preset pilot --bench_steps 200
+# the pilot: 3 seeds
+for s in 0 1 2; do
+    sbatch -J extrap_pilot_s$s --time=06:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
+        --run_name pilot_s$s --seed $s
+done
+```
+
+Submitting a run again resumes it from its checkpoint, or does nothing if `result.json` exists.
+Locally, after fetching:
+
+```bash
+python -m looped_lm.extrap.grid report checkpoints/extrap/pilot_s0 checkpoints/extrap/pilot_s1 \
+    checkpoints/extrap/pilot_s2 --cells
+```
+
+`metrics.jsonl` and `result.json` give each stage's start and end step and its last check.
+
+## Tests
+
+`python tests/looped_lm/test_extrap.py` (CPU, about 30 seconds). It covers:
+- **`uniform_shape`:**
+  - every component at the sample's depth, and 414 tokens at every depth;
+  - the answer d hops from the queried source, no other target reachable from it, every target
+    d hops from its root;
+  - the refused configs;
+  - left out of the saved config when off.
+- **The audit at chance** on a small preset.
+- **Batches:** `pos` at the `?` before each answer, targets are names, held-out sets fixed,
+  iteration counts a pure function of (seed, step) covering D_s … 2 D_s.
+- **The model:**
+  - `forward(n_loops=n)` equals a model built with n iterations;
+  - the readout after iteration i equals `forward(n_loops=i)`;
+  - `grad_last ≥ n` gives the full gradient;
+  - `grad_last = 1` gives the gradient of the last iteration alone, checked against the loop
+    written out.
+- **Stage logic:** pass, completion, failure at the stage limit.
+- **The grid summary:** n_start, stays and first drop, slopes per range.
+- **Presets and options.**
+- **The loss** memorizes one fixed batch at random counts.
+- **A tiny run:**
+  - stage checkpoints, result and grid written;
+  - a finished run isn't redone;
+  - an interrupted run resumed from its checkpoint ends with the same weights and losses as an
+    uninterrupted one;
+  - a stage that never passes fails the run at its limit.

@@ -459,6 +459,7 @@ compare the argmax at `pred_pos[t]` with `tokens[t]` wherever `role == 1`.
 | `terminal_edges` | `false` | | every branch end gets an edge to `⊥` (dead end) or `★` (target), counted in the edge count (§6); left out of the saved config when false |
 | `absorbing_terminals` | `false` | | needs `terminal_edges`: one `⊥ > ⊥` and one `★ > ★` per sample, counted in the edge count; the sets use `STRIDE_VOCAB` (§6); left out when false |
 | `stride_mix` | `null` | per step | needs `absorbing_terminals`; used by `dfs_term` (ignored by the other formats): `{step: probability}` over `">"`, `">1"` … `">8"` (§7); left out when null |
+| `uniform_shape` | `false` | | `fixed` only: one (d, b) per sample, drawn from `depth` and `branching`, for every component (queried, distractors, padding; the filler takes the remainder, without a target). Every target is then d hops from its root, so `depth_match` and `branching_root` are at chance by construction (§15). Needs `distractor_depth` and `distractor_branching` unset, no `trim_edges`, and `total_edges` at least the untrimmed worst case (nothing is trimmed). Used by the depth-extrapolation experiment (`looped_lm/extrap`); left out when false |
 
 **Distributions** (`Dist`), for every field marked "sampled":
 - `4`: always 4;
@@ -1059,6 +1060,10 @@ heuristic should change. None does:
 python tests/looped_lm/test_checker.py      # the checker on hand-written graphs (20 tests)
 python tests/looped_lm/test_generator.py    # generator, datasets, storage, suites, audit (35 tests)
 ```
+
+`uniform_shape` is tested with the experiment that uses it (`tests/looped_lm/test_extrap.py`):
+every component at the sample's depth, the same length at every depth, the answer d hops from the
+queried source, the refused configs, and the audit at chance.
 
 `tests/looped_lm/per_component_reference.json` holds fingerprints of `per_component` samples
 written by the code before `fixed` mode existed (`per_component_reference.py write`); don't

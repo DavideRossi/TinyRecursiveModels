@@ -1,0 +1,99 @@
+"""The task (README.md, "Task"): graph reachability with the direct answer, on the generator of
+looped_lm/dataset_generation, with one depth and branching per sample (uniform_shape) and a fixed
+edge count, so that every sample has the same length at every depth.
+
+A batch is a dict of tensors: tokens [B, L], pos [B, Q] (the position predicting each query's
+answer: the "?" before it), target [B, Q] (the answer token, a target name) and depth [B]. Query 0
+is the first query of each sample, the metric's (no earlier answer to exclude).
+"""
+import dataclasses
+
+import numpy as np
+import torch
+from torch.utils.data import IterableDataset, get_worker_info
+
+from ..dataset_generation.config import TaskConfig
+from ..dataset_generation.generate import make_batch, make_sample
+from ..dataset_generation.vocab import NODE_POOL
+
+EVAL_SEED = 12345        # held-out sets: split "eval", this seed, stream = the depth, indices 0 ... N - 1
+N_NAMESPACE = 7001       # first word of the seed of each step's iteration count
+
+
+@dataclasses.dataclass
+class ExtrapData:
+    edges: int = 128          # E, every sample (train and test): deeper graphs replace padding
+    num_targets: int = 8      # T: queried components + distractors, all with the sample's depth
+    num_queries: int = 4
+    branching: int = 1
+    edge_order: str = "random"
+
+    def task(self, depth) -> TaskConfig:
+        """The generator config: depth an int (one depth) or (lo, hi) (uniform over lo ... hi per sample)."""
+        spec = int(depth) if isinstance(depth, (int, np.integer)) else {"range": [int(depth[0]), int(depth[1])]}
+        name = f"extrap_d{spec}" if isinstance(spec, int) else f"extrap_d{depth[0]}-{depth[1]}"
+        return TaskConfig.from_dict(dict(
+            name=name, targets_mode="fixed", num_queries=self.num_queries, num_targets=self.num_targets,
+            depth=spec, branching=self.branching, total_edges=self.edges, edge_order=self.edge_order,
+            answer_format="direct", pool_size=NODE_POOL, uniform_shape=True))
+
+    def max_depth(self) -> int:
+        """The deepest graphs the edge budget holds (T components of that depth)."""
+        return self.edges // (self.num_targets * self.branching)
+
+
+def encode(samples) -> dict:
+    """Samples (generate.Sample, direct answers) as a batch dict; they must have the same length."""
+    lengths = {len(s) for s in samples}
+    if len(lengths) != 1:
+        raise ValueError(f"samples of different lengths {sorted(lengths)}: the edge count must be fixed")
+    if len({len(s.queries) for s in samples}) != 1:
+        raise ValueError("samples with different numbers of queries")
+    tokens = np.stack([s.tokens for s in samples]).astype(np.int64)
+    pos = np.asarray([[q["answer_start"] - 1 for q in s.queries] for s in samples], dtype=np.int64)
+    target = np.take_along_axis(tokens, pos + 1, axis=1)
+    for s in samples:
+        for q in s.queries:
+            assert q["answer_end"] - q["answer_start"] == 1, "direct answers only"
+    depth = np.asarray([s.queries[0]["depth"] for s in samples], dtype=np.int64)
+    return {"tokens": torch.from_numpy(tokens), "pos": torch.from_numpy(pos), "target": torch.from_numpy(target),
+            "depth": torch.from_numpy(depth)}
+
+
+def eval_set(data: ExtrapData, depth: int, size: int) -> dict:
+    """The held-out set of one depth: the same for every run (split eval, EVAL_SEED, stream = depth)."""
+    task = data.task(depth)
+    return encode([make_sample(task, EVAL_SEED, i, "eval", stream=depth) for i in range(size)])
+
+
+def train_batch(data: ExtrapData, max_depth: int, seed: int, stage: int, j: int, batch_size: int) -> dict:
+    """Batch j of curriculum stage `stage` (0-based; stream stage + 1): depths uniform over 1 ... max_depth."""
+    return encode(make_batch(data.task((1, max_depth)), seed, j, batch_size, "train", stream=stage + 1))
+
+
+class StageStream(IterableDataset):
+    """Batches start, start + 1, ... of one stage; worker w of W makes batches w, w + W, ..., and the
+    DataLoader returns them in order, so the stream is the same for any number of workers."""
+
+    def __init__(self, data: ExtrapData, max_depth: int, seed: int, stage: int, batch_size: int, start: int):
+        self.data, self.max_depth, self.seed, self.stage = data, max_depth, seed, stage
+        self.batch_size, self.start = batch_size, start
+
+    def __iter__(self):
+        info = get_worker_info()
+        w, nw = (info.id, info.num_workers) if info is not None else (0, 1)
+        j = self.start + w
+        while True:
+            yield train_batch(self.data, self.max_depth, self.seed, self.stage, j, self.batch_size)
+            j += nw
+
+
+def n_range(max_depth: int, ratio: float = 2.0) -> tuple:
+    """The training iteration counts of a stage of maximum depth D: D ... round(ratio * D)."""
+    return max_depth, max(max_depth, int(round(ratio * max_depth)))
+
+
+def n_for_step(seed: int, step: int, lo: int, hi: int) -> int:
+    """The iteration count of training step `step` (0-based), uniform over lo ... hi: a pure function
+    of (seed, step), so a resumed run draws the same counts."""
+    return int(np.random.default_rng([N_NAMESPACE, int(seed), int(step)]).integers(lo, hi + 1))

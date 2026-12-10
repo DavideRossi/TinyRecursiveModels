@@ -1,0 +1,300 @@
+"""Tests of the depth-extrapolation code (looped_lm/extrap), the generator's uniform_shape and the
+model's iteration-count override, truncated backpropagation and per-iteration readout. CPU.
+
+    python tests/looped_lm/test_extrap.py
+"""
+import json
+import os
+import sys
+import tempfile
+
+import torch
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+from looped_lm.dataset_generation.checker import parse  # noqa: E402
+from looped_lm.dataset_generation.config import TaskConfig  # noqa: E402
+from looped_lm.dataset_generation.generate import make_sample  # noqa: E402
+from looped_lm.dataset_generation.vocab import ASK, VOCAB  # noqa: E402
+from looped_lm.extrap import audit as ex_audit  # noqa: E402
+from looped_lm.extrap import grid as ex_grid  # noqa: E402
+from looped_lm.extrap.data import ExtrapData, encode, eval_set, n_for_step, n_range, train_batch  # noqa: E402
+from looped_lm.extrap.train_extrap import (ExtrapTrainConfig, after_check, parse_args, stage_entry,  # noqa: E402
+                                           train)
+from looped_lm.model import LoopedLM, ModelConfig  # noqa: E402
+
+BASE = dict(name="u", targets_mode="fixed", num_queries=4, num_targets=8, branching=1, total_edges=128,
+            answer_format="direct", uniform_shape=True)
+
+
+def walk(edges, source, hops):
+    nxt = dict(edges)
+    u = source
+    for _ in range(hops):
+        u = nxt[u]
+    return u
+
+
+def test_uniform_shape_generator():
+    """Every component of a sample has the sample's depth (queried, distractors, padding; the filler
+    is shorter and has no target); the length is the same at every depth; the answer is d hops from
+    the queried source and no other target is reachable from it; every target is d hops from its
+    root. Configs that can't hold it are refused; off, it is left out of the saved config."""
+    lengths = set()
+    for spec in (1, 3, 5, 12, {"range": [1, 4]}):
+        task = TaskConfig.from_dict(dict(BASE, depth=spec))
+        for i in range(30):
+            s = make_sample(task, 0, i, "debug")
+            lengths.add(len(s))
+            d = s.queries[0]["depth"]
+            assert all(q["depth"] == d for q in s.queries) and all(x["depth"] == d for x in s.distractors)
+            assert s.num_targets == 8 and s.num_edges == 128 and not s.trimmed
+            p = parse(s.tokens)
+            nxt = dict(p.edges)
+            prev = {v: u for u, v in p.edges}
+            for q in s.queries:
+                assert walk(p.edges, q["source"], d) == q["target"] and q["target"] not in nxt
+                assert not ({walk(p.edges, q["source"], h) for h in range(d)} & set(p.targets))
+            for t in p.targets:  # d hops back to a source with no incoming edge
+                u = walk([(v, u) for u, v in p.edges], t, d)
+                assert u not in prev
+            # components: chains of depth d (all but at most one, the filler, shorter, without target)
+            roots = [u for u, _ in p.edges if u not in prev]
+            chain = {}
+            for r in roots:
+                n, u = 0, r
+                while u in nxt:
+                    u, n = nxt[u], n + 1
+                chain[r] = (n, u)
+            short = [n for n, end in chain.values() if n != d]
+            assert len(short) <= 1 and all(n < d for n in short)
+            assert all(end not in p.targets for n, end in chain.values() if n != d)
+    assert lengths == {414}
+    for bad in (dict(BASE, depth=2, targets_mode="per_component", num_targets=None),
+                dict(BASE, depth=2, distractor_depth=3),
+                dict(BASE, depth=17)):  # 8 x 17 > 128
+        try:
+            TaskConfig.from_dict(bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    plain = dict(BASE, depth=2)
+    del plain["uniform_shape"]
+    assert "uniform_shape" not in TaskConfig.from_dict(plain).to_dict()
+    assert TaskConfig.from_dict(dict(BASE, depth=2)).to_dict()["uniform_shape"] is True
+
+
+def test_audit_at_chance():
+    """No heuristic beats chance on a small preset (2 stages, test depths 1-4)."""
+    cfg = ExtrapTrainConfig(stages="1,2", edges=32)
+    out = ex_audit.run_audit(cfg, samples=300)
+    assert set(out["sets"]) == {"train stage 0 (d 1-1)", "train stage 1 (d 1-2)", "test d 1", "test d 2", "test d 3",
+                                "test d 4"}
+    assert out["flagged"] == [], out["flagged"]
+    ex_audit.print_audit(out)
+
+
+def test_batches_and_counts():
+    """A batch: pos is the "?" before each answer, target the answer (a target name), depth the
+    sample's; eval sets are fixed; the counts of a step are a pure function of (seed, step) and cover
+    lo ... hi."""
+    data = ExtrapData(edges=32)
+    b = train_batch(data, 3, seed=0, stage=2, j=5, batch_size=6)
+    assert b["tokens"].shape == (6, 1 + 3 * 32 + 9 + 4 * 5) and b["pos"].shape == (6, 4)
+    rows = torch.arange(6)[:, None]
+    assert (b["tokens"][rows, b["pos"]] == ASK).all()
+    assert all(VOCAB.is_node(int(t)) for t in b["target"].flatten())
+    assert set(b["depth"].tolist()) <= {1, 2, 3}
+    e1, e2 = eval_set(data, 2, 5), eval_set(data, 2, 5)
+    assert torch.equal(e1["tokens"], e2["tokens"]) and (e1["depth"] == 2).all()
+    assert not torch.equal(eval_set(data, 3, 5)["tokens"], e1["tokens"])
+    assert n_range(1) == (1, 2) and n_range(4) == (4, 8) and n_range(3, 1.5) == (3, 4)
+    ns = [n_for_step(0, s, 4, 8) for s in range(400)]
+    assert set(ns) == {4, 5, 6, 7, 8} and ns == [n_for_step(0, s, 4, 8) for s in range(400)]
+    assert ns != [n_for_step(1, s, 4, 8) for s in range(400)]
+    try:
+        encode([make_sample(data.task(2), 0, 0), make_sample(ExtrapData(edges=40).task(2), 0, 0)])
+        raise AssertionError("mixed lengths accepted")
+    except ValueError:
+        pass
+
+
+def tiny_cfg(**kw):
+    c = dict(width=32, num_heads=2, head_dim=16, mlp_hidden=64, prelude_layers=1, core_layers=2, coda_layers=1,
+             n_loops=4, injection="linear")
+    c.update(kw)
+    return ModelConfig(**c)
+
+
+def test_iteration_override_readout_and_truncation():
+    """forward(n_loops=n) equals a model built with n_loops = n (same weights); the readout after
+    iteration i equals forward(n_loops=i); grad_last >= n gives the full gradient, grad_last = 1
+    the gradient of the last iteration alone (the earlier ones as constants), with the same loss."""
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg())
+    tok = torch.randint(0, 200, (2, 24))
+    for n in (2, 5):  # (n_loops = 1 has no injection map W)
+        other = LoopedLM(tiny_cfg(n_loops=n))
+        other.load_state_dict(m.state_dict())
+        assert torch.allclose(m(tok, n_loops=n), other(tok), atol=1e-6)
+    seen = {}
+    m.readout_states(tok, 6, lambda i, h: seen.__setitem__(i, h))
+    assert sorted(seen) == list(range(1, 7))
+    for i, h in seen.items():
+        assert torch.allclose(h, m(tok, n_loops=i), atol=1e-6)
+
+    def grads(**kw):
+        m.zero_grad()
+        loss = m(tok, n_loops=4, **kw).square().mean()
+        loss.backward()
+        return loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+    lf, gf = grads()
+    l4, g4 = grads(grad_last=4)
+    l1, g1 = grads(grad_last=1)
+    assert lf == l4 == l1
+    assert all(torch.allclose(gf[k], g4[k]) for k in gf)
+    # reference for grad_last = 1: iterations 1-3 without gradients, then the last with them
+    m.zero_grad()
+    e, cos, sin = m.inputs(tok)
+    for blk in m.prelude:
+        e = blk(e, cos, sin)
+    with torch.no_grad():
+        x = e
+        for i in range(3):
+            if i:
+                x = m.inject_input(x, e)
+            for blk in m.core:
+                x = blk(x, cos, sin)
+    x = m.inject_input(x, e)
+    for blk in m.core:
+        x = blk(x, cos, sin)
+    m._coda(x, cos, sin).square().mean().backward()
+    assert set(g1) == {k for k, p in m.named_parameters() if p.grad is not None}
+    assert all(torch.allclose(g1[k], p.grad, atol=1e-6) for k, p in m.named_parameters() if p.grad is not None)
+    assert not torch.allclose(g1["core.0.attn.qkv_proj.weight"], gf["core.0.attn.qkv_proj.weight"])
+    for bad in (dict(n_loops=0), dict(grad_last=0)):
+        try:
+            m(tok, **bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+
+
+def test_stage_logic():
+    """A check at or above the threshold passes the stage (the next starts at that step); the last
+    stage's pass completes the run; a stage still below it after stage_steps fails it."""
+    cfg = ExtrapTrainConfig(stages="1,2,4", stage_steps=1000, threshold=0.9)
+    st = {"stage": 0, "stage_start": 0, "status": "running", "log": [stage_entry(0, 1, 0)]}
+    assert after_check(st, 0.5, 500, cfg, 3) is None
+    assert after_check(st, 0.95, 600, cfg, 3) == "passed" and st["stage"] == 1 and st["stage_start"] == 600
+    assert st["log"][0]["reason"] == "passed" and st["log"][1]["max_depth"] == 2
+    assert after_check(st, 0.89, 1500, cfg, 3) is None  # 900 steps into the stage
+    assert after_check(st, 0.92, 1600, cfg, 3) == "passed"
+    assert after_check(st, 0.5, 2600, cfg, 3) == "failed" and st["status"] == "failed"
+    assert st["log"][-1]["reason"] == "max_steps" and st["log"][-1]["end_step"] == 2600
+    st = {"stage": 2, "stage_start": 0, "status": "running", "log": [stage_entry(2, 4, 0)]}
+    assert after_check(st, 0.9, 100, cfg, 3) == "completed" and st["status"] == "completed"
+
+
+def test_summarize_grid():
+    """n_start, stays / first drop, and the slopes per range."""
+    first = {"1": [0.2, 0.95, 0.97, 0.99], "2": [0.1, 0.2, 0.95, 0.5], "3": [0.1, 0.1, 0.1, 0.92],
+             "4": [0.1] * 4, "5": [0.1, 0.1, 0.1, 0.1]}
+    s = ex_grid.summarize_grid(first, 0.9, d_train=2)
+    p = s["per_depth"]
+    assert p["1"]["n_start"] == 2 and p["1"]["stays"] and p["1"]["min_after_start"] == 0.95
+    assert p["2"]["n_start"] == 3 and not p["2"]["stays"] and p["2"]["first_drop"] == 4
+    assert p["2"]["min_after_start"] == 0.5 and p["4"]["n_start"] is None
+    assert abs(s["slopes"]["d<=D"]["slope"] - 1.0) < 1e-9
+    assert s["slopes"]["D<d<=2D"] == {"slope": None, "depths_solved": 1, "depths": 2}
+    assert s["slopes"]["d>2D"]["depths"] == 1
+
+
+def test_presets_and_options():
+    cfg, mc = parse_args(["--preset", "main", "--run_name", "x"])
+    assert (cfg.stages, cfg.edges, cfg.batch_size) == ("1,2,4,6,8", 256, 64)
+    assert (mc.prelude_layers, mc.core_layers, mc.coda_layers, mc.mlp_hidden, mc.injection) == (1, 2, 1, 1024, "linear")
+    cfg, _ = parse_args(["--preset", "pilot", "--batch_size", "32", "--bptt", "truncated:3"])
+    assert (cfg.stages, cfg.edges, cfg.batch_size, cfg.grad_last()) == ("1,2,3,4", 128, 32, 3)
+    assert ExtrapTrainConfig().grad_last() is None
+    for argv in (["--bptt", "truncated"], ["--stages", "2,1"], ["--preset", "nope"]):
+        try:
+            parse_args(argv)
+            raise AssertionError(f"accepted {argv}")
+        except (ValueError, SystemExit):
+            pass
+
+
+def run_cfg(d, **kw):
+    c = dict(out_dir=d, run_name="r", stages="1,2", edges=32, batch_size=8, stage_steps=4, check_interval=2,
+             check_samples=16, grid_samples=8, log_interval=1, ckpt_interval=100, num_workers=0, compile=False,
+             device="cpu", threshold=0.0, warmup_steps=2)
+    c.update(kw)
+    return ExtrapTrainConfig(**c)
+
+
+def test_training_runs_resumes_and_writes_the_grid():
+    """A tiny run: threshold 0 passes every stage at its first check (stage checkpoints, result,
+    grid of depths 1-4 by counts 1-16); an interrupted run resumed from its checkpoint ends with
+    the same weights and logs as the uninterrupted one; threshold > 1 fails at the stage limit."""
+    with tempfile.TemporaryDirectory() as d:
+        mc = tiny_cfg()
+        res = train(run_cfg(d), mc)
+        rd = os.path.join(d, "r")
+        assert res["status"] == "completed" and res["stages_passed"] == 2 and res["end_step"] == 4
+        assert [e["end_step"] for e in res["stages"]] == [2, 4]
+        for f in ("config.json", "metrics.jsonl", "ckpt_latest.pt", "ckpt_stage0.pt", "ckpt_stage1.pt", "grid.json"):
+            assert os.path.exists(os.path.join(rd, f)), f
+        g = json.load(open(os.path.join(rd, "grid.json")))
+        assert g["depths"] == [1, 2, 3, 4] and g["n_max"] == 16 and len(g["first"]["3"]) == 16
+        assert json.load(open(os.path.join(rd, "config.json")))["model"]["n_loops"] == 4  # 2 x D_train
+        checks = [json.loads(l) for l in open(os.path.join(rd, "metrics.jsonl")) if "check/value" in l]
+        assert [c["check/n_hi"] for c in checks] == [2, 4] and set(checks[1]["check/per_depth"]) == {"1", "2"}
+        # every readout count 1 ... 2 D_s at every depth, below the trained counts too
+        assert [len(a) for a in checks[1]["check/acc"].values()] == [4, 4]
+        assert all(len(a) == 2 for a in checks[0]["check/acc"].values())
+        ex_grid.print_report(rd, 0.9, cells=True)
+        assert train(run_cfg(d), mc) == json.load(open(os.path.join(rd, "result.json")))  # done: not redone
+
+        full = train(run_cfg(d, run_name="full", stages="1,2,3", stage_steps=8, grid=False, threshold=0.0), mc)
+        part = train(run_cfg(d, run_name="part", stages="1,2,3", stage_steps=8, grid=False, threshold=0.0), mc,
+                     stop_after=3)
+        assert part == {"interrupted_at": 3}
+        resumed = train(run_cfg(d, run_name="part", stages="1,2,3", stage_steps=8, grid=False, threshold=0.0), mc)
+        assert resumed["stages"] == full["stages"] and resumed["end_step"] == full["end_step"] == 6
+        a = torch.load(os.path.join(d, "full", "ckpt_latest.pt"), weights_only=False)["model"]
+        b = torch.load(os.path.join(d, "part", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert all(torch.equal(a[k], b[k]) for k in a)
+        losses = lambda r: [json.loads(l)["train/loss"] for l in open(os.path.join(d, r, "metrics.jsonl"))  # noqa: E731
+                            if "train/loss" in l]
+        assert losses("full") == losses("part")
+
+        res = train(run_cfg(d, run_name="fail", threshold=1.01, grid=False), mc)
+        assert res["status"] == "failed" and res["stages_passed"] == 0 and res["end_step"] == 4
+        assert res["stages"][0]["reason"] == "max_steps"
+
+
+def test_answer_loss_overfits_one_batch():
+    """The loss reads the answers where the model predicts them: a small model memorizes one fixed
+    batch (every answer, at a random count of the stage's range each step) and then gets every
+    first query right at each count, read with accuracy_by_n."""
+    torch.manual_seed(0)
+    from looped_lm.extrap.train_extrap import answer_loss
+    data = ExtrapData(edges=16, num_targets=4, num_queries=2)
+    b = train_batch(data, 2, seed=0, stage=1, j=0, batch_size=8)
+    m = LoopedLM(tiny_cfg(width=64, head_dim=32, mlp_hidden=128))
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    for step in range(300):
+        loss, _ = answer_loss(m, b, n_for_step(0, step, 2, 4))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    acc = ex_grid.accuracy_by_n(m, b, 4, "cpu", False)
+    assert loss.item() < 0.05 and min(acc["first"][1:]) == 1.0 and min(acc["all"][1:]) == 1.0, (loss.item(), acc)
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    for t in tests:
+        t()
+        print(f"PASS {t.__name__}")
+    print(f"{len(tests)} tests passed")

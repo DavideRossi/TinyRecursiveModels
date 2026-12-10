@@ -211,6 +211,8 @@ def _components_fixed(config: TaskConfig, rngs: dict, total_edges: Optional[int]
     (the companion pairs) share everything drawn before it."""
     rng = rngs["shapes"]
     t = config.term
+    if config.uniform_shape:
+        return _components_uniform(config, rngs, total_edges)
     comps = []
     for _ in range(config.num_queries.sample(rng)):
         d, b = config.depth.sample(rng), config.branching.sample(rng)
@@ -247,6 +249,35 @@ def _components_fixed(config: TaskConfig, rngs: dict, total_edges: Optional[int]
     comps += distractors
     if target is not None:
         _pad(comps, target - sum(c.num_edges for c in comps), config, rngs["pad"])
+    return comps
+
+
+def _components_uniform(config: TaskConfig, rngs: dict, total_edges: Optional[int]) -> List[Component]:
+    """Fixed mode with uniform_shape: one (depth, branching) for the whole sample; num_queries
+    queried components, num_targets - num_queries distractors and target-less padding, all of that
+    shape, then the filler with the remainder (no target). Nothing is trimmed (TaskConfig refuses an
+    edge count below the untrimmed worst case)."""
+    rng, t = rngs["shapes"], config.term
+    d, b = config.depth.sample(rng), config.branching.sample(rng)
+    q = config.num_queries.sample(rng)
+    num_targets = config.num_targets.sample(rng)
+    comps = [Component("query", d, b, int(rng.integers(b)), drawn_branching=b, term=t) for _ in range(q)]
+    comps += [Component("distractor", d, b, int(rngs["trim"].integers(b)), drawn_branching=b, term=t)
+              for _ in range(num_targets - q)]
+    target = config.total_edges.sample(rng) if config.total_edges is not None else None
+    if total_edges is not None:
+        target = total_edges
+    if target is None:
+        return comps
+    remaining = target - config.extra_edges - sum(c.num_edges for c in comps)
+    assert remaining >= 0, f"{target - remaining} edges needed, more than {target}; TaskConfig should have refused this"
+    size = config.component_edges(d, b)
+    while _fits(size, remaining, t):
+        comps.append(Component("padding", d, b, None, drawn_branching=b, term=t))
+        remaining -= size
+    if remaining > 0:
+        fd, fb = _filler_shape(remaining, config, rngs["pad"])
+        comps.append(Component("filler", fd, fb, None, term=t))
     return comps
 
 

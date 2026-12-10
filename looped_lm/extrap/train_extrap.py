@@ -1,0 +1,328 @@
+"""Train a looped model on graph reachability with a random iteration count per step (README.md).
+
+    python -m looped_lm.extrap.train_extrap --preset pilot --run_name pilot_s0 --seed 0
+    python -m looped_lm.extrap.train_extrap --preset main --run_name main_s0 --seed 0 [--bptt truncated:4]
+    python -m looped_lm.extrap.train_extrap --preset pilot --bench_steps 200     (step time only, nothing written)
+
+Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
+is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s ... round(n_ratio *
+D_s) (data.n_for_step). The loss is the cross-entropy of every query's answer, read after the last
+iteration. Every check_interval steps of a stage, the check: first-query accuracy on the held-out
+set of every depth 1 ... D_s (check_samples each), read after every iteration; the stage passes
+when every depth is at >= threshold at every training count of the stage (the lowest over depths
+and counts). A stage that hasn't passed after stage_steps steps fails the run. The model is the
+looped LM with linear injection (prelude 1, core 2, coda 1 by default), its n_loops set to the
+largest training count. --bptt full: gradients through every iteration; truncated:k: through the
+last k only.
+
+Each check row of metrics.jsonl (and the job's log) holds the first-query accuracy of every depth
+at every readout count n = 1 ... round(n_ratio * D_s), below the stage's training counts too
+(check/acc), so that a stalled stage shows whether the lookup hasn't formed (n = 1 at chance) or
+holding breaks it (n = 1 up, larger n down). The run directory holds config.json, metrics.jsonl
+(training logs and the check rows), ckpt_latest.pt (resumed when the run is started again), ckpt_stage<k>.pt
+(the weights when stage k passed), and at the end result.json (status completed | failed, the
+stage log) and grid.json (the (d, n) grid, grid.py), unless --grid false. A run with result.json
+is done and not restarted.
+"""
+import argparse
+import dataclasses
+import json
+import os
+import statistics
+import sys
+import time
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from ..model import LoopedLM, ModelConfig
+from ..model.layers import Block
+from ..train import _add_fields, param_groups
+from .data import ExtrapData, StageStream, eval_set, n_for_step, n_range
+from .grid import accuracy_by_n, write_grid
+
+PRESETS = {
+    "pilot": {"stages": "1,2,3,4", "edges": 128, "batch_size": 128},
+    "main": {"stages": "1,2,4,6,8", "edges": 256, "batch_size": 64},
+}
+MODEL_DEFAULTS = {"prelude_layers": 1, "core_layers": 2, "coda_layers": 1, "mlp_hidden": 1024, "injection": "linear"}
+
+
+@dataclasses.dataclass
+class ExtrapTrainConfig:
+    run_name: str = "extrap"
+    out_dir: str = "checkpoints/extrap"
+    preset: str = ""                     # pilot | main: defaults for stages, edges, batch_size (flags override)
+    stages: str = "1,2,3,4"              # maximum depth of each curriculum stage; the last is D_train
+    edges: int = 128                     # E, every sample
+    num_targets: int = 8
+    num_queries: int = 4
+    branching: int = 1
+    n_ratio: float = 2.0                 # training counts D_s ... round(n_ratio * D_s)
+    bptt: str = "full"                   # full | truncated:k
+    seed: int = 0                        # model initialization, training stream and iteration counts
+    batch_size: int = 128
+    lr: float = 3e-4
+    warmup_steps: int = 1000             # then constant
+    weight_decay: float = 0.1
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip: float = 1.0
+    stage_steps: int = 30000             # a stage still short of the threshold after this many steps fails the run
+    check_interval: int = 500
+    check_samples: int = 1000
+    threshold: float = 0.9
+    log_interval: int = 100
+    ckpt_interval: int = 2000
+    grid: bool = True                    # the (d, n) grid at the end (grid.json)
+    grid_depth_max: int = 0              # 0: 3 D_train (at most E / (T b))
+    grid_n_max: int = 0                  # 0: 4x the largest training count
+    grid_samples: int = 1000
+    compile: bool = True                 # each block compiled (the iteration count varies, the blocks don't)
+    num_workers: int = 4
+    device: str = "cuda"
+    bench_steps: int = 0                 # > 0: time this many steps of the last stage, write nothing
+
+    @property
+    def run_dir(self) -> str:
+        return os.path.join(self.out_dir, self.run_name)
+
+    def data(self) -> ExtrapData:
+        return ExtrapData(edges=self.edges, num_targets=self.num_targets, num_queries=self.num_queries,
+                          branching=self.branching)
+
+    def stage_depths(self) -> list:
+        ds = [int(x) for x in self.stages.split(",")]
+        if not ds or ds[0] < 1 or any(b <= a for a, b in zip(ds, ds[1:])):
+            raise ValueError(f"stages must be increasing depths >= 1, got {self.stages!r}")
+        return ds
+
+    def grad_last(self):
+        """None (full backpropagation) or k (the last k iterations)."""
+        if self.bptt == "full":
+            return None
+        kind, _, k = self.bptt.partition(":")
+        if kind != "truncated" or not k.isdigit() or int(k) < 1:
+            raise ValueError(f"bptt must be 'full' or 'truncated:k' with k >= 1, got {self.bptt!r}")
+        return int(k)
+
+
+def lr_at(step: int, cfg: ExtrapTrainConfig) -> float:
+    """Linear warm-up over warmup_steps, then constant."""
+    return cfg.lr * min(1.0, (step + 1) / cfg.warmup_steps)
+
+
+def answer_loss(model, batch: dict, n: int, grad_last=None):
+    """(mean cross-entropy over every query's answer, first-query correct [B]) after n iterations."""
+    hidden = model(batch["tokens"], n_loops=n, grad_last=grad_last)
+    rows = torch.arange(len(hidden), device=hidden.device)[:, None]
+    logits = model.head(hidden[rows, batch["pos"]]).float()  # [B, Q, V]
+    loss = F.cross_entropy(logits.flatten(0, 1), batch["target"].flatten())
+    return loss, logits[:, 0].argmax(-1) == batch["target"][:, 0]
+
+
+def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool) -> dict:
+    """The stage check: accuracy (first query) at every depth 1 ... max_depth and count 1 ... hi; value:
+    the lowest over depths and the training counts lo ... hi."""
+    lo, hi = n_range(max_depth, n_ratio)
+    acc = {d: accuracy_by_n(model, sets[d], hi, device, amp)["first"] for d in range(1, max_depth + 1)}
+    per_depth = {d: min(a[lo - 1:hi]) for d, a in acc.items()}
+    return {"value": min(per_depth.values()), "per_depth": per_depth, "acc": acc, "n_lo": lo, "n_hi": hi}
+
+
+def stage_entry(k: int, max_depth: int, start: int) -> dict:
+    return {"stage": k, "max_depth": max_depth, "start_step": start, "end_step": None, "reason": "running",
+            "check": None}
+
+
+def after_check(state: dict, value: float, step: int, cfg: ExtrapTrainConfig, num_stages: int):
+    """Apply a check's value at `step` (in place); returns passed | completed | failed | None."""
+    entry = state["log"][-1]
+    entry["check"] = value
+    k = state["stage"]
+    if value >= cfg.threshold:
+        last = k + 1 == num_stages
+        entry.update(end_step=step, reason="completed" if last else "passed")
+        if last:
+            state["status"] = "completed"
+            return "completed"
+        state.update(stage=k + 1, stage_start=step)
+        state["log"].append(stage_entry(k + 1, cfg.stage_depths()[k + 1], step))
+        return "passed"
+    if step - state["stage_start"] >= cfg.stage_steps:
+        entry.update(end_step=step, reason="max_steps")
+        state["status"] = "failed"
+        return "failed"
+    return None
+
+
+def compile_blocks(model: LoopedLM) -> None:
+    for m in model.modules():
+        if isinstance(m, Block):
+            m.compile()
+
+
+def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None) -> dict:
+    """Train (or resume) a run; returns result.json's content. stop_after: save a checkpoint and
+    return at this step, without a result (an interruption, in tests)."""
+    data, depths = cfg.data(), cfg.stage_depths()
+    grad_last = cfg.grad_last()
+    n_hi = n_range(depths[-1], cfg.n_ratio)[1]
+    if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
+        print(f"note: the edge budget holds depths up to {data.max_depth()}, less than 3 D_train", flush=True)
+    model_cfg = dataclasses.replace(model_cfg, n_loops=n_hi)
+    bench = cfg.bench_steps > 0
+    result_path = os.path.join(cfg.run_dir, "result.json")
+    ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
+    if not bench and os.path.exists(result_path):
+        print(f"{cfg.run_dir}: done ({result_path})", flush=True)
+        with open(result_path) as f:
+            return json.load(f)
+    device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
+    amp = device.type == "cuda"
+    torch.manual_seed(cfg.seed)
+    model = LoopedLM(model_cfg).to(device)
+    opt = torch.optim.AdamW(param_groups(model, cfg.weight_decay), lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
+    step = 0
+    state = {"stage": len(depths) - 1 if bench else 0, "stage_start": 0, "status": "running",
+             "log": [stage_entry(0, depths[0], 0)]}
+    if not bench:
+        os.makedirs(cfg.run_dir, exist_ok=True)
+        if os.path.exists(ckpt_path):
+            ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+            model.load_state_dict(ck["model"])
+            opt.load_state_dict(ck["optimizer"])
+            step, state = ck["step"], ck["state"]
+            print(f"resumed {cfg.run_dir} at step {step} (stage {state['stage']})", flush=True)
+        else:
+            with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
+                json.dump({"train": dataclasses.asdict(cfg), "model": model_cfg.to_dict(),
+                           "num_params": model.num_params()}, f, indent=1)
+            open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
+            print(f"{cfg.run_dir}: {model.num_params():,} parameters, stages {depths}, counts up to {n_hi}, "
+                  f"bptt {cfg.bptt}", flush=True)
+    sets = {} if bench else {d: eval_set(data, d, cfg.check_samples) for d in range(1, depths[-1] + 1)}
+    if cfg.compile and device.type == "cuda":
+        compile_blocks(model)
+
+    def save(path=ckpt_path, weights_only=False):
+        if bench:
+            return
+        ck = {"model": model.state_dict(), "step": step, "state": state, "model_config": model_cfg.to_dict(),
+              "train_config": dataclasses.asdict(cfg)}
+        if not weights_only:
+            ck["optimizer"] = opt.state_dict()
+        tmp = path + ".tmp"
+        torch.save(ck, tmp)
+        os.replace(tmp, path)
+
+    def log(row):
+        if not bench:
+            with open(os.path.join(cfg.run_dir, "metrics.jsonl"), "a") as f:
+                f.write(json.dumps(row) + "\n")
+
+    it, it_stage = None, None
+    losses, accs, ns, times = [], [], [], []
+    model.train()
+    while state["status"] == "running":
+        k = state["stage"]
+        if it_stage != k:  # a new stage: its own stream, from its step
+            loader = DataLoader(StageStream(data, depths[k], cfg.seed, k, cfg.batch_size, step - state["stage_start"]),
+                                batch_size=None, num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
+                                prefetch_factor=4 if cfg.num_workers > 0 else None)
+            it, it_stage = iter(loader), k
+        lo, hi = n_range(depths[k], cfg.n_ratio)
+        t0 = time.time()
+        batch = {key: v.to(device, non_blocking=True) for key, v in next(it).items()}
+        n = n_for_step(cfg.seed, step, lo, hi)
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step, cfg)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
+            loss, ok = answer_loss(model, batch, n, grad_last)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        opt.step()
+        step += 1
+        losses.append(loss.item())
+        accs.append(ok.float().mean().item())
+        ns.append(n)
+        times.append(time.time() - t0)
+        if bench:
+            if step >= cfg.bench_steps:
+                half = times[len(times) // 2:]
+                ms = 1000 * statistics.median(half)
+                print(f"bench: {step} steps of stage {k} (depths 1-{depths[k]}, counts {lo}-{hi}), median step "
+                      f"{ms:.1f} ms over the last {len(half)}; batch {cfg.batch_size}, "
+                      f"{batch['tokens'].numel():,} tokens", flush=True)
+                return {"step_ms": ms}
+            continue
+        if step % cfg.log_interval == 0:
+            log({"step": step, "stage": k, "train/loss": statistics.mean(losses), "train/acc_first": statistics.mean(accs),
+                 "train/n_mean": statistics.mean(ns), "lr": lr_at(step - 1, cfg),
+                 "time/step_ms": 1000 * statistics.median(times)})
+            losses, accs, ns, times = [], [], [], []
+        if (step - state["stage_start"]) % cfg.check_interval == 0:
+            c = check(model, sets, depths[k], cfg.n_ratio, device, amp)
+            log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
+                 "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
+                 "check/acc": {str(d): v for d, v in c["acc"].items()}})
+            outcome = after_check(state, c["value"], step, cfg, len(depths))
+            print(f"step {step} stage {k} (d <= {depths[k]}, n {c['n_lo']}-{c['n_hi']}): check {c['value']:.3f} "
+                  f"[" + " ".join(f"d{d} {v:.2f}" for d, v in c["per_depth"].items()) + "]"
+                  + (f" -> {outcome}" if outcome else ""), flush=True)
+            for d, a in c["acc"].items():  # every readout count 1 ... 2 D_s, trained or not
+                print(f"    d{d} by n = 1..{c['n_hi']}: " + " ".join(f"{x:.2f}" for x in a), flush=True)
+            if outcome in ("passed", "completed"):
+                save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
+        if step % cfg.ckpt_interval == 0:
+            save()
+        if stop_after is not None and step >= stop_after and state["status"] == "running":
+            save()
+            return {"interrupted_at": step}
+    save()
+    with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
+        rows = [json.loads(line) for line in f]
+    checks = [r for r in rows if "check/value" in r]
+    res = {"run": cfg.run_name, "status": state["status"], "end_step": step, "stages": state["log"],
+           "stages_passed": sum(e["reason"] in ("passed", "completed") for e in state["log"]),
+           "num_stages": len(depths), "d_train": depths[-1], "bptt": cfg.bptt,
+           "last_check": checks[-1] if checks else None}
+    if cfg.grid:
+        g = write_grid(cfg.run_dir, model, dataclasses.asdict(cfg), data, device, amp, step=step,
+                       depth_max=cfg.grid_depth_max, n_max=cfg.grid_n_max, samples=cfg.grid_samples)
+        res["grid_summary"] = g["summary"]
+    with open(result_path, "w") as f:
+        json.dump(res, f, indent=1)
+    print(f"{cfg.run_name}: {state['status']} at step {step}, {res['stages_passed']} of {len(depths)} stages passed",
+          flush=True)
+    return res
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(prog="python -m looped_lm.extrap.train_extrap", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    seen = set()
+    _add_fields(p, ExtrapTrainConfig, seen)
+    _add_fields(p, ModelConfig, seen)
+    p.set_defaults(**MODEL_DEFAULTS)
+    pre, _ = p.parse_known_args(argv)
+    if pre.preset:
+        if pre.preset not in PRESETS:
+            raise SystemExit(f"--preset must be one of {sorted(PRESETS)}, got {pre.preset!r}")
+        p.set_defaults(**PRESETS[pre.preset])
+    a = vars(p.parse_args(argv))
+    cfg = ExtrapTrainConfig(**{f.name: a[f.name] for f in dataclasses.fields(ExtrapTrainConfig)})
+    model_cfg = ModelConfig(**{f.name: a[f.name] for f in dataclasses.fields(ModelConfig)})
+    cfg.stage_depths(), cfg.grad_last()  # checks
+    return cfg, model_cfg
+
+
+def main(argv=None):
+    cfg, model_cfg = parse_args(argv)
+    train(cfg, model_cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -136,6 +136,12 @@ class TaskConfig:
             position has x as its predecessor, like the destination of the edge "x t"). pair
             needs targets_position "after" (a target list before pairs would be ambiguous).
     pool_size: node names are drawn from the first pool_size names of the vocabulary
+    uniform_shape: (fixed mode) one (depth, branching) per sample, drawn from depth and branching,
+                   for every component: queried, distractors and padding (the filler takes the
+                   remainder and has no target). Every target is then at the same depth from its
+                   source, so depth_match and branching_root are at chance by construction. Needs
+                   no distractor_depth / distractor_branching and no trimming (total_edges at least
+                   the untrimmed worst case). Off by default (and then left out of the saved config).
     """
     name: str = "default"
     depth: Any = 4
@@ -156,6 +162,7 @@ class TaskConfig:
     terminal_edges: bool = False
     absorbing_terminals: bool = False
     stride_mix: Optional[dict] = None
+    uniform_shape: bool = False
 
     def __post_init__(self):
         self.depth = Dist.from_spec(self.depth)
@@ -215,7 +222,10 @@ class TaskConfig:
         """The most edges a sample can need, before padding, in the worst case.
         per_component: every queried and distractor component at maximum size.
         fixed: queried components at maximum size, distractors trimmed to single chains of maximum
-        depth (trimming takes care of everything above that). Terminal edges included."""
+        depth (trimming takes care of everything above that); with uniform_shape (no trimming),
+        every component at maximum size. Terminal edges included."""
+        if self.uniform_shape:
+            return self.max_untrimmed_edges()
         q_size = self.component_edges(self.depth.max, self.branching.max)
         d_size = self._distractor_floor()
         return max(q * q_size + k * d_size for q, k in self._query_distractor_counts()) + self.extra_edges
@@ -301,6 +311,16 @@ class TaskConfig:
             if any(not isinstance(x, (int, float)) or isinstance(x, bool) or x < 0 for x in p) or sum(p) <= 0:
                 raise ValueError(f"stride_mix: probabilities must be non-negative numbers with a positive sum, "
                                  f"got {self.stride_mix!r}")
+        if not isinstance(self.uniform_shape, bool):
+            raise ValueError(f"uniform_shape must be true or false, got {self.uniform_shape!r}")
+        if self.uniform_shape:
+            if self.targets_mode != "fixed":
+                raise ValueError("uniform_shape needs targets_mode 'fixed'")
+            if self.distractor_depth is not None or self.distractor_branching is not None:
+                raise ValueError("uniform_shape: every component takes the sample's depth and branching; "
+                                 "distractor_depth and distractor_branching must be unset")
+            if self.trim_edges is not None:
+                raise ValueError("uniform_shape: no trimming (a trimmed distractor would have fewer branches)")
         if self.syntax == "pair" and self.targets_position != "after":
             raise ValueError("syntax 'pair' needs targets_position 'after': a target list followed by "
                              "pairs 'x t ;' has no boundary")
@@ -340,6 +360,10 @@ class TaskConfig:
                 raise ValueError("every sample needs at least 2 targets: num_queries + num_distractors >= 2")
         if self.total_edges is not None and self.total_edges.min < 1:
             raise ValueError("total_edges must be >= 1")
+        if self.uniform_shape and self.total_edges is not None and self.total_edges.min < self.max_untrimmed_edges():
+            raise ValueError(f"config {self.name!r}: uniform_shape needs total_edges >= {self.max_untrimmed_edges()} "
+                             f"(every component at maximum depth and branching), so that nothing is trimmed; "
+                             f"got a minimum of {self.total_edges.min}")
         if not 1 <= self.pool_size <= NODE_POOL:
             raise ValueError(f"pool_size must be in 1..{NODE_POOL} (the vocabulary), got {self.pool_size}")
         if self.max_nodes() > self.pool_size:
@@ -351,7 +375,7 @@ class TaskConfig:
         out = {}
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
-            if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix") and not v:
+            if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix", "uniform_shape") and not v:
                 continue  # left out when off: the configs (and fingerprints) of existing data are unchanged
             out[f.name] = v.spec if isinstance(v, Dist) else v
         return out

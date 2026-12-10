@@ -7,8 +7,9 @@ the prelude's output, s_1 = core(e) and s_{i+1} = core(s_i + e) (injection "add"
 stream keeps every copy of e) or core(W [s_i ; e]) (injection "linear", W initialized to
 [I, I] / 2), so the first iteration sees exactly e and n_loops = 1 is the plain stack of
 P + C + K layers. Every iteration runs over the whole
-sequence with causal attention; gradients flow through all iterations. The head is tied to the
-input embedding.
+sequence with causal attention; gradients flow through all iterations (unless forward's grad_last
+truncates them). The iteration count can be set per call (forward's n_loops), and readout_states
+reads the answer after every iteration. The head is tied to the input embedding.
 """
 import math
 
@@ -57,31 +58,57 @@ class LoopedLM(nn.Module):
             else:
                 nn.init.normal_(p, 0.0, std)
 
-    def forward(self, tokens: torch.Tensor, attn_mask: torch.Tensor = None) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor, attn_mask: torch.Tensor = None, n_loops: int = None,
+                grad_last: int = None) -> torch.Tensor:
         """tokens [B, S] -> final hidden states [B, S, d] (after the final norm). Use head() for logits.
         attn_mask: None (causal attention), or a boolean mask [B, 1, S, S] used by every attention
-        layer instead (True: may attend; diagnostics)."""
-        return self._run(tokens, attn_mask)[0]
+        layer instead (True: may attend; diagnostics). n_loops: the number of core iterations
+        (default: the config's). grad_last: None (gradients through every iteration), or k >= 1:
+        only the last k iterations are differentiated (truncated backpropagation; the earlier ones
+        run without gradients)."""
+        return self._run(tokens, attn_mask, n_loops=n_loops, grad_last=grad_last)[0]
 
-    def _run(self, tokens: torch.Tensor, attn_mask: torch.Tensor = None, states: bool = False):
-        """(final hidden states, e, [s_1 ... s_n] if states else None)."""
+    def _run(self, tokens: torch.Tensor, attn_mask: torch.Tensor = None, states: bool = False,
+             n_loops: int = None, grad_last: int = None, readout=None):
+        """(final hidden states, e, [s_1 ... s_n] if states else None). readout: None, or a function
+        called after every iteration i = 1 ... n as readout(i, coda(s_i) after the final norm), the
+        hidden states the head would read if the loop stopped there."""
         S = tokens.shape[1]
         if S > self.config.max_positions:
             raise ValueError(f"sequence of {S} tokens, more than max_positions = {self.config.max_positions}")
+        n = self.config.n_loops if n_loops is None else int(n_loops)
+        if n < 1 or (n > 1 and not self.core):
+            raise ValueError(f"n_loops = {n}: must be >= 1, and > 1 needs core layers")
+        if grad_last is not None and grad_last < 1:
+            raise ValueError("grad_last must be None or >= 1")
         e, cos, sin = self.inputs(tokens)
         for block in self.prelude:
             e = block(e, cos, sin, attn_mask)
         x, kept = e, []  # iteration 1 sees e
-        for i in range(self.config.n_loops):
-            if i:
-                x = self.inject_input(x, e)
-            for block in self.core:
-                x = block(x, cos, sin, attn_mask)
+        grad = torch.is_grad_enabled()
+        for i in range(n):
+            with torch.set_grad_enabled(grad and (grad_last is None or i >= n - grad_last)):
+                if i:
+                    x = self.inject_input(x, e)
+                for block in self.core:
+                    x = block(x, cos, sin, attn_mask)
             if states:
                 kept.append(x)
+            if readout is not None:
+                readout(i + 1, self._coda(x, cos, sin, attn_mask))
+        if readout is not None:
+            return None, e, (kept if states else None)
+        return self._coda(x, cos, sin, attn_mask), e, (kept if states else None)
+
+    def _coda(self, x, cos, sin, attn_mask=None):
         for block in self.coda:
             x = block(x, cos, sin, attn_mask)
-        return self.final_norm(x), e, (kept if states else None)
+        return self.final_norm(x)
+
+    def readout_states(self, tokens: torch.Tensor, n_loops: int, readout) -> None:
+        """Run n_loops iterations and call readout(i, hidden states) after each (see _run): the
+        answer at every iteration count 1 ... n_loops in one pass."""
+        self._run(tokens, n_loops=n_loops, readout=readout)
 
     def inputs(self, tokens: torch.Tensor):
         """(the embedded tokens, cos, sin): with positions "rope" the token embedding and the rotary

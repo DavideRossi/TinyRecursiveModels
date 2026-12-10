@@ -19,10 +19,12 @@ looped_lm/
   evaluate.py           evaluation of a checkpoint: python -m looped_lm.evaluate
   diagnostics/          MQAR and induction pretraining, checks of the training stack, logit lens (§6)
   phop/                 p-hop induction, separate from the graph task (phop/README.md)
+  extrap/               depth extrapolation: random iteration counts, deeper graphs at test (extrap/README.md)
   data/                 written evaluation suites (ignored by git)
 slurm/train_looped_lm.sbatch, slurm/bench_looped_lm.sbatch, slurm/pipeline_looped_lm.sh, slurm/eval_looped_lm.sbatch,
-slurm/phop.sbatch, slurm/phop_grid.sh
-tests/looped_lm/: test_model.py, test_curriculum.py, test_mqar.py, test_induction.py, test_pipeline.py, test_phop.py
+slurm/phop.sbatch, slurm/phop_grid.sh, slurm/extrap.sbatch
+tests/looped_lm/: test_model.py, test_curriculum.py, test_mqar.py, test_induction.py, test_pipeline.py, test_phop.py,
+test_extrap.py
 ```
 
 ## 1. Model (`model/`)
@@ -56,7 +58,10 @@ tokens -> embedding -> prelude (P layers) -> core (C layers) x n_loops -> coda (
   `forward(tokens, attn_mask)` takes an optional boolean mask that
   replaces the causal one in every attention layer (diagnostics: edge isolation, §6). Every iteration runs over the whole sequence with causal
   attention, the number of iterations is fixed (no halting), and gradients flow through all of
-  them.
+  them. For the depth-extrapolation experiment (extrap/README.md), `forward` also takes
+  `n_loops` (the iteration count of this call, instead of the config's) and `grad_last=k`
+  (backpropagation through the last k iterations only), and `readout_states(tokens, n, fn)`
+  calls `fn(i, hidden)` with the coda's output after every iteration i = 1 … n.
 - **Head:** tied to the input embedding (`logits = h @ E^T`). Training applies it only at the
   positions that predict loss tokens; `model.logits(tokens)` gives the full logits.
 - **Initialization:** the embedding normal with std 1/√d (`embed_init_std`; 0.0625 at width 256,
