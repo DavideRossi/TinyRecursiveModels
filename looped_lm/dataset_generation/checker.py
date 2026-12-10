@@ -314,9 +314,28 @@ def check_absorbing(p: Parsed, required: Optional[bool]) -> set:
     return have
 
 
+def check_self_loops(p: Parsed, target_set: set, required: Optional[bool], vocab: Vocab) -> set:
+    """Self-loops "t > t" (between nodes): only on targets, at most one each; required True: on every
+    target, False: none, None: on every target or none. Returns the nodes that have one."""
+    have = set()
+    for u, v in p.edges:
+        if u != v or _terminal(u):
+            continue
+        if u not in target_set:
+            raise CheckError(f"self-loop on {vocab.tokens[u]}, which is not a target")
+        if u in have:
+            raise CheckError(f"self-loop on {vocab.tokens[u]} twice")
+        have.add(u)
+    if have and have != target_set:
+        raise CheckError(f"self-loops on {len(have)} of {len(target_set)} targets")
+    if required is not None and bool(have) != required:
+        raise CheckError("no target self-loops, expected them" if required else "target self-loops in a set without them")
+    return have
+
+
 def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_targets: Optional[int] = None,
             terminal_edges: Optional[bool] = None, absorbing_terminals: Optional[bool] = None,
-            steps: Sequence[int] = (ARROW,)) -> dict:
+            steps: Sequence[int] = (ARROW,), target_self_loops: Optional[bool] = None) -> dict:
     """Parse and check the graph and the answers. Returns what was derived; raises CheckError.
 
     Invariants: no self-loops, duplicate edges, merges or cycles; every component is a root whose
@@ -326,10 +345,11 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
     forbidden by terminal_edges, if given) are not part of the graph; with them, a node whose only
     edge is its terminal edge "x > ⊥" (the isolated filler) is allowed, and is not a source.
     Absorbing edges (check_absorbing; required or forbidden by absorbing_terminals, if given) are
-    not part of the graph either. steps: the step tokens a dfs_term answer may use (">" and stride
+    not part of the graph either, nor are target self-loops (check_self_loops; required or forbidden
+    by target_self_loops, if given). steps: the step tokens a dfs_term answer may use (">" and stride
     tokens; expected_answer)."""
     p = parse(tokens, vocab)
-    regular = [(u, v) for u, v in p.edges if not _terminal(u) and not _terminal(v)]
+    regular = [(u, v) for u, v in p.edges if not _terminal(u) and not _terminal(v) and u != v]
     in_regular = {x for e in regular for x in e}
     isolated = [u for u, v in p.edges if _terminal(v) and not _terminal(u) and u not in in_regular]
     g = Graph(regular, isolated)
@@ -348,6 +368,9 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
         raise CheckError(f"only {len(p.targets)} target(s)")
     if num_targets is not None and len(p.targets) != num_targets:
         raise CheckError(f"{len(p.targets)} targets, expected {num_targets}")
+    loops = check_self_loops(p, target_set, target_self_loops, vocab)
+    if loops and has_terminals:
+        raise CheckError("target self-loops with terminal edges")
     for t in p.targets:
         if t not in g.indeg or g.indeg[t] != 1:
             raise CheckError(f"target {vocab.tokens[t]} has no incoming path")
@@ -412,16 +435,16 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
 
 def check_edge_order(p: Parsed, g: Graph, edge_order: str) -> None:
     """reverse: every edge after the edges leaving its destination; forward: before them (a branch's
-    terminal edge included: it leaves the branch's end). The absorbing edges are placed like a branch
-    of their own, so they are left out."""
+    terminal edge included: it leaves the branch's end). The absorbing edges and the target
+    self-loops are placed like a branch of their own, so they are left out."""
     if edge_order == "random":
         return
     leaving: Dict[int, List[int]] = {}
     for k, (u, v) in enumerate(p.edges):
-        if not _terminal(u):
+        if not _terminal(u) and u != v:
             leaving.setdefault(u, []).append(k)
     for k, (u, v) in enumerate(p.edges):
-        if _terminal(u):
+        if _terminal(u) or u == v:
             continue
         for later in leaving.get(v, []):
             if edge_order == "reverse" and later > k:
@@ -433,7 +456,8 @@ def check_edge_order(p: Parsed, g: Graph, edge_order: str) -> None:
 def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_position: Optional[str] = None,
                  num_edges: Optional[int] = None, num_targets: Optional[int] = None, vocab: Vocab = STRIDE_VOCAB,
                  syntax: Optional[str] = None, terminal_edges: Optional[bool] = None,
-                 absorbing_terminals: Optional[bool] = None, steps: Sequence[int] = (ARROW,)) -> dict:
+                 absorbing_terminals: Optional[bool] = None, steps: Sequence[int] = (ARROW,),
+                 target_self_loops: Optional[bool] = None) -> dict:
     """Full check of a sample (generate.Sample, or a dict with the same fields as arrays).
 
     Checks the graph and the answers from the tokens, then the metadata against them. Raises
@@ -441,11 +465,12 @@ def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_pos
     exact number of targets required (fixed mode); syntax: the edge and prompt syntax required
     (arrow | pair; the parser reads it from the edges); terminal_edges, absorbing_terminals:
     whether the sample must have terminal (absorbing) edges (None: either); steps: the step tokens
-    a dfs_term answer may use (">" alone by default; with strides, TaskConfig.step_tokens)."""
+    a dfs_term answer may use (">" alone by default; with strides, TaskConfig.step_tokens);
+    target_self_loops: whether every target must have its self-loop (None: either)."""
     get = (lambda k: sample[k]) if isinstance(sample, dict) else (lambda k: getattr(sample, k))
     tokens = np.asarray(get("tokens"))
     a = analyze(tokens, fmt, vocab, num_targets=num_targets, terminal_edges=terminal_edges,
-                absorbing_terminals=absorbing_terminals, steps=steps)
+                absorbing_terminals=absorbing_terminals, steps=steps, target_self_loops=target_self_loops)
     p, g = a["parsed"], a["graph"]
     if edge_order is not None:
         check_edge_order(p, g, edge_order)

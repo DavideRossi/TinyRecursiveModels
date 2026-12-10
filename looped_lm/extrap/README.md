@@ -6,13 +6,14 @@ iterations. Does it solve deeper reachability problems than it was trained on by
 The p-hop study (`../phop/README.md`, Step 3e) found that fixed-n models without injection
 don't extend their reach when given more iterations at inference. Those models were never
 trained for that; this experiment trains for it. Status: **pilot 1 (from scratch) failed at
-depth 1; pilot 2 (from phase 1 induction weights) not run.**
+depth 1; pilot 2 (from phase 1 induction weights) failed at depth 4 (2 seeds) and 2 (1 seed).**
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
 extrap/train_extrap.py  training of one run: python -m looped_lm.extrap.train_extrap
 extrap/grid.py          the (d, n) grid of a run, and its report: python -m looped_lm.extrap.grid eval | report
 extrap/audit.py         the shortcut audit of the data: python -m looped_lm.extrap.audit
+extrap/edge_order.py    accuracy by listing order of the queried chain: python -m looped_lm.extrap.edge_order
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -234,6 +235,57 @@ only sets the initialization scale.
 - self-loops on targets, with the extra shortcut check;
 - a 2-layer prelude.
 
+**Phase 1 result:** all 3 seeds ended completed. Supervised-token accuracy was above 0.95 from
+steps 3,400–3,650; the runs ended at 5,500–5,750 (about 8 minutes each), at 0.987–0.991.
+
+**Pilot 2 result** (runs `pilot_p1_s0` … `pilot_p1_s2`): all 3 failed.
+
+| seed | stages passed (end step) | failed at | last check | steps |
+|---|---|---|---|---|
+| 0 | d 1 (500), 2 (21,000), 3 (23,000) | stage 4, d = 4 | 0.50 | 53,000 |
+| 1 | d 1 (500), 2 (25,500), 3 (52,500) | stage 4, d = 4 | 0.82 | 82,500 |
+| 2 | d 1 (1,000) | stage 2, d = 2 | 0.52 | 31,000 |
+
+- **The n = d cell.** At the last check, first-query accuracy at the stage's maximum depth d by
+  n = d, d + 1, …, 2d:
+  - seed 0 (d = 4): 0.50, then 0.97–0.98;
+  - seed 2 (d = 2): 0.52, then 0.99;
+  - seed 1 (d = 4): 0.82, 0.83, 0.83, 0.83, 0.82.
+  - Seed 0's n = 4 cell stayed at 0.43–0.52 through the 30,000 steps of stage 4. Depth 1 at
+    n = 1 (no longer trained after stage 1) ended at 0.02–0.04.
+- **Plateaus at about 0.5.** In every stage after the first, the stage's maximum depth sat
+  at about 0.5 at every trained n for 5,000–25,000 steps before rising. Examples: seed 0, d = 2
+  at 0.49–0.53 from step 5,000 to 10,000; seed 1, d = 3 at 0.54–0.57 from 25,500 to 50,000. After
+  the rise, the n = d cell stayed at about 0.5 in seeds 0 and 2.
+- **Holding.** In the grid (n up to 32), the last n with accuracy ≥ 0.9 at the solved trained
+  depths is n = 11–13 (seed 0, trained up to n = 8), 10–14 (seed 1, up to 8) and 6–7 (seed 2,
+  up to 4). Accuracy then falls to ≤ 0.02, not to chance (1/8), from n = 19–23, 20–30 and 12–13.
+- **No depth extrapolation.** Best accuracy over n at the first depth beyond the deepest trained
+  one: 0.65 (seed 0, d = 5), 0.30 (seed 1, d = 5), 0.32 (seed 2, d = 3). One depth further and
+  beyond, at most 0.17 (chance 0.125).
+- Final training loss 0.18, 0.22, 0.32.
+
+## Pilot 3 (prepared, not run)
+
+From the same phase 1 weights, with three changes to pilot 2:
+- **Counts D_s + 1 … 2 D_s + 1** (`--n_offset 1`), for training and for the stage check (stage 1:
+  n ∈ {2, 3}; stage 4: 5 … 9). The model's `n_loops` (initialization scale only) is 9.
+- **A self-loop `t > t` on each of the 8 targets** (`--self_loops true`, the generator's
+  `target_self_loops`). They count in E = 128, so the padding has 8 edges fewer and the length is
+  still 414. The edge budget then holds depths up to 15 (was 16); the test depths are 1–12 as
+  before.
+- **Edge order:** to be decided after the edge-order diagnostic. `--edge_order random` (as
+  before) or `reverse`: each chain's edges listed after their successors, the chains randomly
+  interleaved. The self-loops are one-edge sequences placed among the chains like any other.
+
+**Audit** (2,000 samples per set, 16 sets, 12 heuristics with the new `self_loop` and
+`loop_proximity`; flag above z = 3.47):
+- **random order:** nothing flagged, largest z +2.2. `self_loop` and `loop_proximity` at
+  0.116–0.131.
+- **reverse order:** `proximity` flagged at d = 2 (0.188, z +17.1) and in the training stages
+  that contain d = 2 (0.182, 0.163, 0.154 for stages 2–4). It is at chance from d = 3 on
+  (largest z +1.9). Everything else is at chance, largest z +2.5.
+
 ## Commands
 
 From the repo root on the cluster. Pilot 1 (from scratch):
@@ -278,6 +330,26 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/pilot_p1_s0 checkpoint
 
 `metrics.jsonl` and `result.json` give each stage's start and end step and its last check.
 
+The edge-order diagnostic (no training), on a run's last checkpoint at its last stage's depth:
+first-query accuracy at n = d and d + 1 split by which adjacent edges of the queried chain are
+listed in chain order, and the samples unsolved at every n. It writes `RUN_DIR/edge_order.json`.
+
+```bash
+sbatch -J extrap_edge_order --time=00:20:00 slurm/extrap.sbatch edge_order \
+    checkpoints/extrap/pilot_p1_s0 checkpoints/extrap/pilot_p1_s1 checkpoints/extrap/pilot_p1_s2
+```
+
+Pilot 3 (not submitted; `ORDER` is random or reverse):
+
+```bash
+python -m looped_lm.extrap.audit --preset pilot --self_loops true --edge_order $ORDER
+for s in 0 1 2; do
+    sbatch -J extrap_pilot3_s$s --time=06:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
+        --run_name pilot3_s$s --seed $s --n_offset 1 --self_loops true --edge_order $ORDER \
+        --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+done
+```
+
 ## Tests
 
 `python tests/looped_lm/test_extrap.py` (CPU, about 30 seconds). It covers:
@@ -287,7 +359,9 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/pilot_p1_s0 checkpoint
     d hops from its root;
   - the refused configs;
   - left out of the saved config when off.
-- **The audit at chance** on a small preset.
+- **The audit at chance** on a small preset; with self-loops, the loop heuristics too.
+- **`target_self_loops`:** one self-loop on each target and none elsewhere, the same length,
+  accepted by the checker in random and reverse order, refused configs.
 - **Batches:** `pos` at the `?` before each answer, targets are names, held-out sets fixed,
   iteration counts a pure function of (seed, step) covering D_s … 2 D_s.
 - **The model:**
@@ -305,7 +379,11 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/pilot_p1_s0 checkpoint
   - a finished run isn't redone;
   - an interrupted run resumed from its checkpoint ends with the same weights and losses as an
     uninterrupted one;
-  - a stage that never passes fails the run at its limit.
+  - a stage that never passes fails the run at its limit;
+  - `--n_offset 1` moves the training and check counts to D_s + 1 … 2 D_s + 1, and the grid's
+    run settings (self-loops, order) are read back from the checkpoint.
+- **The edge-order diagnostic:** the pattern is all in order with `edge_order` forward, none
+  with reverse, each pair about half the time with random; it runs on a finished tiny run.
 - **Phase 1 with random counts:** `train.py`'s count per step is a pure function of (seed, step),
   both counts occur, and it reaches the loss. The phase 1 checkpoint initializes an extrap run
   with its exact weights, and a different model config is refused.

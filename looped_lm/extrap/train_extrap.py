@@ -5,10 +5,12 @@
     python -m looped_lm.extrap.train_extrap --preset pilot --bench_steps 200     (step time only, nothing written)
     python -m looped_lm.extrap.train_extrap --preset pilot --run_name pilot_p1_s0 --seed 0 \
         --init_from checkpoints/looped_lm/extrap_p1_s0/ckpt_latest.pt   (model weights of a phase 1 run)
+    ... --n_offset 1 --self_loops true --edge_order reverse    (counts D_s + 1 ... 2 D_s + 1; "t > t" on
+        every target; each chain's edges listed after their successors, chains interleaved)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
-is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s ... round(n_ratio *
-D_s) (data.n_for_step). The loss is the cross-entropy of every query's answer, read after the last
+is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
+round(n_ratio * D_s) + n_offset (data.n_for_step; n_offset 0 by default). The loss is the cross-entropy of every query's answer, read after the last
 iteration. Every check_interval steps of a stage, the check: first-query accuracy on the held-out
 set of every depth 1 ... D_s (check_samples each), read after every iteration; the stage passes
 when every depth is at >= threshold at every training count of the stage (the lowest over depths
@@ -18,7 +20,7 @@ largest training count. --bptt full: gradients through every iteration; truncate
 last k only.
 
 Each check row of metrics.jsonl (and the job's log) holds the first-query accuracy of every depth
-at every readout count n = 1 ... round(n_ratio * D_s), below the stage's training counts too
+at every readout count n = 1 ... the stage's largest training count, below its training counts too
 (check/acc), so that a stalled stage shows whether the lookup hasn't formed (n = 1 at chance) or
 holding breaks it (n = 1 up, larger n down). The run directory holds config.json, metrics.jsonl
 (training logs and the check rows), ckpt_latest.pt (resumed when the run is started again), ckpt_stage<k>.pt
@@ -61,7 +63,10 @@ class ExtrapTrainConfig:
     num_targets: int = 8
     num_queries: int = 4
     branching: int = 1
-    n_ratio: float = 2.0                 # training counts D_s ... round(n_ratio * D_s)
+    edge_order: str = "random"           # random | reverse (each chain's edges after their successors)
+    self_loops: bool = False             # an edge "t > t" on every target, counted in the edges
+    n_ratio: float = 2.0                 # training counts D_s + n_offset ... round(n_ratio * D_s) + n_offset
+    n_offset: int = 0
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -94,7 +99,11 @@ class ExtrapTrainConfig:
 
     def data(self) -> ExtrapData:
         return ExtrapData(edges=self.edges, num_targets=self.num_targets, num_queries=self.num_queries,
-                          branching=self.branching)
+                          branching=self.branching, edge_order=self.edge_order, self_loops=self.self_loops)
+
+    def counts(self, max_depth: int) -> tuple:
+        """The training counts (lo, hi) of a stage of maximum depth max_depth."""
+        return n_range(max_depth, self.n_ratio, self.n_offset)
 
     def stage_depths(self) -> list:
         ds = [int(x) for x in self.stages.split(",")]
@@ -126,10 +135,10 @@ def answer_loss(model, batch: dict, n: int, grad_last=None):
     return loss, logits[:, 0].argmax(-1) == batch["target"][:, 0]
 
 
-def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool) -> dict:
+def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, n_offset: int = 0) -> dict:
     """The stage check: accuracy (first query) at every depth 1 ... max_depth and count 1 ... hi; value:
     the lowest over depths and the training counts lo ... hi."""
-    lo, hi = n_range(max_depth, n_ratio)
+    lo, hi = n_range(max_depth, n_ratio, n_offset)
     acc = {d: accuracy_by_n(model, sets[d], hi, device, amp)["first"] for d in range(1, max_depth + 1)}
     per_depth = {d: min(a[lo - 1:hi]) for d, a in acc.items()}
     return {"value": min(per_depth.values()), "per_depth": per_depth, "acc": acc, "n_lo": lo, "n_hi": hi}
@@ -185,7 +194,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     return at this step, without a result (an interruption, in tests)."""
     data, depths = cfg.data(), cfg.stage_depths()
     grad_last = cfg.grad_last()
-    n_hi = n_range(depths[-1], cfg.n_ratio)[1]
+    n_hi = cfg.counts(depths[-1])[1]
     if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
         print(f"note: the edge budget holds depths up to {data.max_depth()}, less than 3 D_train", flush=True)
     model_cfg = dataclasses.replace(model_cfg, n_loops=n_hi)
@@ -252,7 +261,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                                 batch_size=None, num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
                                 prefetch_factor=4 if cfg.num_workers > 0 else None)
             it, it_stage = iter(loader), k
-        lo, hi = n_range(depths[k], cfg.n_ratio)
+        lo, hi = cfg.counts(depths[k])
         t0 = time.time()
         batch = {key: v.to(device, non_blocking=True) for key, v in next(it).items()}
         n = n_for_step(cfg.seed, step, lo, hi)
@@ -284,7 +293,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                  "time/step_ms": 1000 * statistics.median(times)})
             losses, accs, ns, times = [], [], [], []
         if (step - state["stage_start"]) % cfg.check_interval == 0:
-            c = check(model, sets, depths[k], cfg.n_ratio, device, amp)
+            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
                  "check/acc": {str(d): v for d, v in c["acc"].items()}})
@@ -292,7 +301,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             print(f"step {step} stage {k} (d <= {depths[k]}, n {c['n_lo']}-{c['n_hi']}): check {c['value']:.3f} "
                   f"[" + " ".join(f"d{d} {v:.2f}" for d, v in c["per_depth"].items()) + "]"
                   + (f" -> {outcome}" if outcome else ""), flush=True)
-            for d, a in c["acc"].items():  # every readout count 1 ... 2 D_s, trained or not
+            for d, a in c["acc"].items():  # every readout count 1 ... hi, trained or not
                 print(f"    d{d} by n = 1..{c['n_hi']}: " + " ".join(f"{x:.2f}" for x in a), flush=True)
             if outcome in ("passed", "completed"):
                 save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)

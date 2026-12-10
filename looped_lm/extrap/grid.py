@@ -11,8 +11,8 @@ accuracy >= threshold), whether it stays solved (every larger n at >= threshold;
 where it drops and the lowest accuracy after the start), and the slope of n_start against d in
 three ranges: d <= D_train, D_train < d <= 2 D_train, d > 2 D_train. A slope near 1 is one hop
 per iteration; near 1/2, two; n_start growing like log2 d would be pointer jumping. The training
-counts of the last stage are D_train ... 2 D_train: the readout at n below a stage's lowest count
-was never trained.
+counts of the last stage are D_train ... 2 D_train (each + n_offset): the readout at n below a
+stage's lowest count was never trained.
 """
 import argparse
 import json
@@ -95,7 +95,8 @@ def load_run(run_dir: str, ckpt: str = "latest", device="cpu"):
     model.load_state_dict(ck["model"])
     t = ck["train_config"]
     data = ExtrapData(edges=t["edges"], num_targets=t["num_targets"], num_queries=t["num_queries"],
-                      branching=t["branching"])
+                      branching=t["branching"], edge_order=t.get("edge_order", "random"),
+                      self_loops=t.get("self_loops", False))
     return model, t, data, ck
 
 
@@ -104,7 +105,7 @@ def grid_defaults(train: dict, data: ExtrapData) -> tuple:
     training count."""
     d_train = max(int(x) for x in train["stages"].split(","))
     d_max = train.get("grid_depth_max") or min(3 * d_train, data.max_depth())
-    n_max = train.get("grid_n_max") or 4 * n_range(d_train, train["n_ratio"])[1]
+    n_max = train.get("grid_n_max") or 4 * n_range(d_train, train["n_ratio"], train.get("n_offset", 0))[1]
     return d_max, n_max, d_train
 
 

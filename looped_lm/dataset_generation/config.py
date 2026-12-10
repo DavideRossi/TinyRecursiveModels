@@ -142,6 +142,12 @@ class TaskConfig:
                    source, so depth_match and branching_root are at chance by construction. Needs
                    no distractor_depth / distractor_branching and no trimming (total_edges at least
                    the untrimmed worst case). Off by default (and then left out of the saved config).
+    target_self_loops: (fixed mode, one num_targets value, no terminal_edges) one edge "t > t" on
+                   every target, so that a walk past a target stays on it. Each is a one-edge
+                   sequence placed among the branches like the absorbing edges (any position with
+                   edge_order random; randomly interleaved with forward / reverse). They count
+                   toward the edge count (num_targets edges of padding fewer). Off by default (and
+                   then left out of the saved config).
     """
     name: str = "default"
     depth: Any = 4
@@ -163,6 +169,7 @@ class TaskConfig:
     absorbing_terminals: bool = False
     stride_mix: Optional[dict] = None
     uniform_shape: bool = False
+    target_self_loops: bool = False
 
     def __post_init__(self):
         self.depth = Dist.from_spec(self.depth)
@@ -201,8 +208,9 @@ class TaskConfig:
 
     @property
     def extra_edges(self) -> int:
-        """Edges outside every component: the two absorbing edges, or none."""
-        return 2 * int(self.absorbing_terminals)
+        """Edges outside every component: the two absorbing edges, and the targets' self-loops."""
+        loops = self.num_targets.max if self.target_self_loops and self.num_targets is not None else 0
+        return 2 * int(self.absorbing_terminals) + loops
 
     def step_tokens(self):
         """(token ids, probabilities) of the steps of a dfs_term branch (stride_mix; ">" alone if None)."""
@@ -246,6 +254,8 @@ class TaskConfig:
         term = ", terminal edges included" if self.terminal_edges else ""
         if self.absorbing_terminals:
             term += ", + 2 absorbing edges"
+        if self.target_self_loops:
+            term += f", + {self.num_targets.max} target self-loops"
         if self.fixed:
             return (f"{q} queries x {q_size} edges at maximum depth and branching "
                     f"+ {k} distractors as single chains of depth {self.d_depth.max}{term}")
@@ -321,6 +331,16 @@ class TaskConfig:
                                  "distractor_depth and distractor_branching must be unset")
             if self.trim_edges is not None:
                 raise ValueError("uniform_shape: no trimming (a trimmed distractor would have fewer branches)")
+        if not isinstance(self.target_self_loops, bool):
+            raise ValueError(f"target_self_loops must be true or false, got {self.target_self_loops!r}")
+        if self.target_self_loops:
+            if self.targets_mode != "fixed":
+                raise ValueError("target_self_loops needs targets_mode 'fixed'")
+            if self.num_targets is not None and self.num_targets.min != self.num_targets.max:
+                raise ValueError("target_self_loops needs one num_targets value (the self-loops' share of the "
+                                 "edge count is fixed)")
+            if self.terminal_edges:
+                raise ValueError("target_self_loops and terminal_edges: a target would have two out-edges")
         if self.syntax == "pair" and self.targets_position != "after":
             raise ValueError("syntax 'pair' needs targets_position 'after': a target list followed by "
                              "pairs 'x t ;' has no boundary")
@@ -375,7 +395,8 @@ class TaskConfig:
         out = {}
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
-            if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix", "uniform_shape") and not v:
+            if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix", "uniform_shape",
+                          "target_self_loops") and not v:
                 continue  # left out when off: the configs (and fingerprints) of existing data are unchanged
             out[f.name] = v.spec if isinstance(v, Dist) else v
         return out

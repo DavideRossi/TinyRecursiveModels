@@ -26,7 +26,8 @@ class ExtrapData:
     num_targets: int = 8      # T: queried components + distractors, all with the sample's depth
     num_queries: int = 4
     branching: int = 1
-    edge_order: str = "random"
+    edge_order: str = "random"    # random | reverse (each chain's edges after their successors, chains interleaved)
+    self_loops: bool = False      # an edge "t > t" on every target (counted in E)
 
     def task(self, depth) -> TaskConfig:
         """The generator config: depth an int (one depth) or (lo, hi) (uniform over lo ... hi per sample)."""
@@ -35,11 +36,12 @@ class ExtrapData:
         return TaskConfig.from_dict(dict(
             name=name, targets_mode="fixed", num_queries=self.num_queries, num_targets=self.num_targets,
             depth=spec, branching=self.branching, total_edges=self.edges, edge_order=self.edge_order,
-            answer_format="direct", pool_size=NODE_POOL, uniform_shape=True))
+            answer_format="direct", pool_size=NODE_POOL, uniform_shape=True, target_self_loops=self.self_loops))
 
     def max_depth(self) -> int:
-        """The deepest graphs the edge budget holds (T components of that depth)."""
-        return self.edges // (self.num_targets * self.branching)
+        """The deepest graphs the edge budget holds (T components of that depth, and T self-loops)."""
+        loops = self.num_targets if self.self_loops else 0
+        return (self.edges - loops) // (self.num_targets * self.branching)
 
 
 def encode(samples) -> dict:
@@ -88,9 +90,9 @@ class StageStream(IterableDataset):
             j += nw
 
 
-def n_range(max_depth: int, ratio: float = 2.0) -> tuple:
-    """The training iteration counts of a stage of maximum depth D: D ... round(ratio * D)."""
-    return max_depth, max(max_depth, int(round(ratio * max_depth)))
+def n_range(max_depth: int, ratio: float = 2.0, offset: int = 0) -> tuple:
+    """The training iteration counts of a stage of maximum depth D: D + offset ... round(ratio * D) + offset."""
+    return max_depth + offset, max(max_depth, int(round(ratio * max_depth))) + offset
 
 
 def n_for_step(seed: int, step: int, lo: int, hi: int) -> int:

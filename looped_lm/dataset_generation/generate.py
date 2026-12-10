@@ -16,7 +16,8 @@ exactly 1 edge to fill, and a remainder of 1 that the required components leave 
 isolated node and its terminal edge (a filler of depth 0).
 
 absorbing_terminals: the edges "⊥ > ⊥" and "★ > ★", one each, shuffled with the others; the
-components get the edge count minus these two. stride_mix: the step tokens of dfs_term answers,
+components get the edge count minus these two. target_self_loops: an edge "t > t" per target,
+placed the same way; the components get the edge count minus these. stride_mix: the step tokens of dfs_term answers,
 drawn with a generator of their own (stride_rng), so the graphs and queries don't depend on it.
 See README.md.
 """
@@ -318,6 +319,8 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
             branch_edges.append(seq[::-1] if config.edge_order == "reverse" else seq)
     if config.absorbing_terminals:  # one sequence each, ordered among the others like a branch
         branch_edges += [[(DEAD_END, DEAD_END)], [(TARGET_END, TARGET_END)]]
+    if config.target_self_loops:  # "t > t" per target, likewise
+        branch_edges += [[(c.branches[c.target_branch][-1],) * 2] for c in comps if c.target_branch is not None]
     if config.edge_order == "random":
         flat = [e for seq in branch_edges for e in seq]
         edges = [flat[i] for i in rng.permutation(len(flat))]

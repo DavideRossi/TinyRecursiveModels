@@ -31,6 +31,14 @@ HEURISTICS = ("recent", "first_listed", "in_degree", "depth_match", "branching_r
 # which is graph following itself (README, "Backward search")
 BACKWARD = {"depth_match", "branching_root"}
 EXCLUSION = {"not_nearest": "proximity", "not_recent": "recent"}  # heuristic -> the one whose pick it excludes
+# With target_self_loops, also: self_loop (a target with a self-loop) and loop_proximity (the target
+# whose self-loop is listed nearest an edge leaving the source)
+LOOP_HEURISTICS = ("self_loop", "loop_proximity")
+
+
+def heuristics(config: TaskConfig) -> tuple:
+    """The heuristics audited on a config's data."""
+    return HEURISTICS + (LOOP_HEURISTICS if config.target_self_loops else ())
 
 
 def z_threshold(num_tests: int, family_error: float = 0.05) -> float:
@@ -57,10 +65,12 @@ def heuristic_guesses(tokens, depths: List[int], rng: np.random.Generator) -> Di
     With terminal edges, the graph they walk leaves the terminal edges out (as the checker's), edge
     positions are those of the full edge list, and a target's terminal edge "t > ★" is a mention of
     it (recent); without terminal edges all of this is as before. The absorbing edges ("⊥ > ⊥",
-    "★ > ★") end at a terminal too, so the graph leaves them out as well."""
+    "★ > ★") end at a terminal too, so the graph leaves them out as well, and the target
+    self-loops "t > t" (a mention of t for recent; the loop heuristics)."""
     p = parse(tokens)
-    g = Graph([(u, v) for u, v in p.edges if not _terminal(v)])
+    g = Graph([(u, v) for u, v in p.edges if not _terminal(v) and u != v])
     pos = {e: k for k, e in enumerate(p.edges)}
+    loop_pos = {u: k for k, (u, v) in enumerate(p.edges) if u == v and not _terminal(u)}
     targets = p.targets
     # Last mention of each target in the graph description (edges and target list)
     last = {t: -1 for t in targets}
@@ -81,8 +91,9 @@ def heuristic_guesses(tokens, depths: List[int], rng: np.random.Generator) -> Di
         length[t], root[t] = n, u
     branching_roots = [t for t in targets if len(g.out[root[t]]) > 1]
     in_edge = {t: pos[(g.parent[t], t)] for t in targets}
+    looped = [t for t in targets if t in loop_pos]
     out = {k: [] for k in ("recent", "first_listed", "in_degree", "depth_match", "branching_root", "proximity",
-                           "random")}
+                           "random") + LOOP_HEURISTICS}
     for qi, q in enumerate(p.queries):
         s = q["source"]
         out["recent"].append(_argbest(targets, lambda t: last[t], rng))
@@ -94,6 +105,10 @@ def heuristic_guesses(tokens, depths: List[int], rng: np.random.Generator) -> Di
         src_edges = [pos[(s, v)] for v in g.out[s]]
         out["proximity"].append(_argbest(targets, lambda t: -min(abs(in_edge[t] - e) for e in src_edges), rng))
         out["random"].append(_pick(targets, rng))
+        out["self_loop"].append(_pick(looped or targets, rng))
+        out["loop_proximity"].append(
+            _argbest(looped, lambda t: -min(abs(loop_pos[t] - e) for e in src_edges), rng) if looped
+            else _pick(targets, rng))
     return out
 
 
@@ -116,8 +131,8 @@ def summarize(sums: dict, z_flag: float = Z_FLAG) -> dict:
 
 def audit(config: TaskConfig, num_samples: int = 2000, seed: int = 0, stream: int = 0,
           z_flag: float = Z_FLAG, return_sums: bool = False):
-    """Accuracy of each heuristic vs chance (1 / #targets per query), over samples of the debug split.
-    A heuristic is flagged when its z-score exceeds z_flag.
+    """Accuracy of each heuristic (heuristics(config)) vs chance (1 / #targets per query), over
+    samples of the debug split. A heuristic is flagged when its z-score exceeds z_flag.
 
     z = (hits - sum of chance) / sd under chance. For a heuristic that picks one target, a query's hit
     is Bernoulli(p) with p = 1/T (1/(T - qi) for elimination); for an exclusion heuristic it is the
@@ -159,13 +174,14 @@ def audit(config: TaskConfig, num_samples: int = 2000, seed: int = 0, stream: in
             sums[name][subset] = {"hits": float(h[m].sum()), "chance": float(p[m].sum()),
                                   "ceiling": float(ceil[m].sum()), "var": float(var[m].sum()), "queries": int(m.sum())}
     res = {}
-    for name in HEURISTICS:
+    names = heuristics(config)
+    for name in names:
         res[name] = summarize(sums[name]["all"], z_flag)
         res[name]["untrimmed"] = summarize(sums[name]["untrimmed"], z_flag)
     if return_sums:
         info = {"min": int(T.min()), "mean": float(T.mean()), "max": int(T.max()),
                 "trimmed_share": float(np.mean(trimmed_samples))}
-        return res, {name: sums[name] for name in HEURISTICS}, info
+        return res, {name: sums[name] for name in names}, info
     return res
 
 

@@ -11,11 +11,12 @@ import tempfile
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-from looped_lm.dataset_generation.checker import parse  # noqa: E402
+from looped_lm.dataset_generation.checker import CheckError, check_sample, parse  # noqa: E402
 from looped_lm.dataset_generation.config import TaskConfig  # noqa: E402
 from looped_lm.dataset_generation.generate import make_sample  # noqa: E402
 from looped_lm.dataset_generation.vocab import ASK, VOCAB  # noqa: E402
 from looped_lm.extrap import audit as ex_audit  # noqa: E402
+from looped_lm.extrap import edge_order as ex_order  # noqa: E402
 from looped_lm.extrap import grid as ex_grid  # noqa: E402
 from looped_lm.extrap.data import ExtrapData, encode, eval_set, n_for_step, n_range, train_batch  # noqa: E402
 from looped_lm.extrap.train_extrap import (ExtrapTrainConfig, after_check, parse_args, stage_entry,  # noqa: E402
@@ -83,6 +84,53 @@ def test_uniform_shape_generator():
     assert TaskConfig.from_dict(dict(BASE, depth=2)).to_dict()["uniform_shape"] is True
 
 
+def test_target_self_loops():
+    """target_self_loops: one "t > t" per target and on nothing else, inside the same edge count
+    (so the same length); the checker accepts the samples (and the chain order with reverse) and
+    refuses a set without them when they are required; the answer is unchanged by a walk past the
+    target; refused configs; left out of the saved config when off."""
+    for order in ("random", "reverse"):
+        task = TaskConfig.from_dict(dict(BASE, depth=5, target_self_loops=True, edge_order=order))
+        for i in range(20):
+            s = make_sample(task, 0, i, "debug")
+            p = parse(s.tokens)
+            loops = [u for u, v in p.edges if u == v]
+            assert sorted(loops) == sorted(p.targets) and len(s) == 414 and s.num_edges == 128
+            check_sample(s, "direct", edge_order=order, num_edges=128, num_targets=8, target_self_loops=True)
+            for q in s.queries:  # past the target, the walk stays on it
+                assert walk(p.edges, q["source"], 5) == walk(p.edges, q["source"], 9) == q["target"]
+    plain = make_sample(TaskConfig.from_dict(dict(BASE, depth=5)), 0, 0, "debug")
+    try:
+        check_sample(plain, "direct", target_self_loops=True)
+        raise AssertionError("missing self-loops accepted")
+    except CheckError:
+        pass
+    assert ExtrapData(edges=128, self_loops=True).max_depth() == 15 and ExtrapData(edges=128).max_depth() == 16
+    TaskConfig.from_dict(dict(BASE, depth=15, target_self_loops=True))
+    for bad in (dict(BASE, depth=16, target_self_loops=True),  # 8 x 16 + 8 > 128
+                dict(BASE, depth=2, target_self_loops=True, num_targets={"range": [6, 8]}),
+                dict(BASE, depth=2, target_self_loops=True, terminal_edges=True)):
+        try:
+            TaskConfig.from_dict(bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    assert "target_self_loops" not in TaskConfig.from_dict(dict(BASE, depth=2)).to_dict()
+
+
+def test_audit_with_self_loops_and_reverse_order():
+    """With self-loops the audit has the loop heuristics too, and at random order every heuristic
+    is at chance; with reverse order the audit runs (its proximity result is for the README)."""
+    cfg = ExtrapTrainConfig(stages="1,2", edges=40, self_loops=True)
+    out = ex_audit.run_audit(cfg, samples=300)
+    assert out["heuristics"][-2:] == ["self_loop", "loop_proximity"]
+    assert out["flagged"] == [], out["flagged"]
+    ex_audit.print_audit(out)
+    out = ex_audit.run_audit(ExtrapTrainConfig(stages="1,2", edges=40, self_loops=True, edge_order="reverse"),
+                             samples=100)
+    assert set(out["sets"]["test d 2"]) == set(out["heuristics"])
+
+
 def test_audit_at_chance():
     """No heuristic beats chance on a small preset (2 stages, test depths 1-4)."""
     cfg = ExtrapTrainConfig(stages="1,2", edges=32)
@@ -108,6 +156,8 @@ def test_batches_and_counts():
     assert torch.equal(e1["tokens"], e2["tokens"]) and (e1["depth"] == 2).all()
     assert not torch.equal(eval_set(data, 3, 5)["tokens"], e1["tokens"])
     assert n_range(1) == (1, 2) and n_range(4) == (4, 8) and n_range(3, 1.5) == (3, 4)
+    assert n_range(1, 2.0, 1) == (2, 3) and n_range(4, 2.0, 1) == (5, 9)
+    assert ExtrapTrainConfig(n_offset=1).counts(4) == (5, 9)
     ns = [n_for_step(0, s, 4, 8) for s in range(400)]
     assert set(ns) == {4, 5, 6, 7, 8} and ns == [n_for_step(0, s, 4, 8) for s in range(400)]
     assert ns != [n_for_step(1, s, 4, 8) for s in range(400)]
@@ -271,6 +321,36 @@ def test_training_runs_resumes_and_writes_the_grid():
         res = train(run_cfg(d, run_name="fail", threshold=1.01, grid=False), mc)
         assert res["status"] == "failed" and res["stages_passed"] == 0 and res["end_step"] == 4
         assert res["stages"][0]["reason"] == "max_steps"
+
+        # counts D_s + 1 ... 2 D_s + 1 (check and training), self-loops and reverse order in the data
+        res = train(run_cfg(d, run_name="off", n_offset=1, self_loops=True, edge_order="reverse", grid_n_max=6), mc)
+        checks = [json.loads(l) for l in open(os.path.join(d, "off", "metrics.jsonl")) if "check/value" in l]
+        assert [(c["check/n_lo"], c["check/n_hi"]) for c in checks] == [(2, 3), (3, 5)]
+        assert [len(a) for a in checks[1]["check/acc"].values()] == [5, 5]
+        assert json.load(open(os.path.join(d, "off", "config.json")))["model"]["n_loops"] == 5
+        model, t, data, _ = ex_grid.load_run(os.path.join(d, "off"))
+        assert data.self_loops and data.edge_order == "reverse" and ex_grid.grid_defaults(t, data)[1] == 6
+
+
+def test_edge_order_diagnostic():
+    """chain_pattern reads the listing order of the first query's chain: all pairs in order with
+    edge_order forward, none with reverse, each pair about half the time with random; analyze runs
+    on a finished run at its last stage's depth and splits n = d and n = d + 1 by pattern."""
+    for order, want in (("forward", "+++"), ("reverse", "---")):
+        task = TaskConfig.from_dict(dict(ExtrapData(edges=64).task(4).to_dict(), edge_order=order))
+        assert {ex_order.chain_pattern(make_sample(task, 0, i)) for i in range(20)} == {want}
+    pats = [ex_order.chain_pattern(make_sample(ExtrapData(edges=64).task(4), 0, i)) for i in range(400)]
+    for k in range(3):
+        assert 0.4 < sum(p[k] == "+" for p in pats) / len(pats) < 0.6
+    with tempfile.TemporaryDirectory() as d:
+        train(run_cfg(d, grid=False), tiny_cfg())
+        r = ex_order.analyze(os.path.join(d, "r"), "latest", 0, 32, 0, torch.device("cpu"))
+        assert r["depth"] == 2 and r["n_max"] == 4 and len(r["acc_by_n"]) == 4
+        assert sum(e["n"] for e in r["split"]["pattern"].values()) == 32 == r["split"]["all"]["n"]
+        assert set(r["split"]["pattern"]) <= {"+", "-"} and len(r["split"]["all"]["acc"]) == 2
+        assert sum(r["unsolved"]["pattern_counts"].values()) == r["unsolved"]["n"]
+        ex_order.print_result(r)
+        assert os.path.exists(os.path.join(d, "r", "edge_order.json"))
 
 
 def test_answer_loss_overfits_one_batch():
