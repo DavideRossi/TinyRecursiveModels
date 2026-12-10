@@ -801,6 +801,40 @@ bound is reached (L5 s2, loop1x5 s0) k = 15 is flat and k = 16 falls, as k = 7 a
 depth 4. What sets the reach beyond the bound (89–149 positions) is not known: the probe bins
 the total landing distance, not the length of each hop.
 
+## Step 3e: more iterations at inference
+
+Does more latent iteration at inference extend the k a looped model solves? The final
+checkpoints of loop1x4 and loop1x5 (no injection, Step 3c, 3 seeds each) evaluated with the core
+applied n, n + 1, n + 2 and 2n times (the same weights; `probe --loops`, in-distribution set; the
+count-n results equal the probe's). k solved (accuracy ≥ 0.9):
+
+| run | n | n + 1 | n + 2 | 2n |
+|---|---|---|---|---|
+| loop1x4 s0 | 0–7 | 0–2, 4–7 | 0–1, 4–6 | none |
+| loop1x4 s1 | 0–7 | 0–7 | 0–7 | 0–1 |
+| loop1x4 s2 | 0–7 | 0–7 | 0–7 | 0–1 |
+| loop1x5 s0 | 0–15 | none | none | none |
+| loop1x5 s1 | 0–13 | 0–13 | 0–11 | 0–5, 7 |
+| loop1x5 s2 | 0–10 | 0–1, 5–10 | 0–1, 10 | none |
+
+**No.** No run gains a k at any count, and the first unsolved k also falls (loop1x4 s0 k = 8:
+0.85, 0.78, 0.66 at n, n + 1, n + 2; loop1x5 s1 k = 14: 0.54, 0.46, 0.34). This rules out
+extrapolation in depth for these models, trained with a fixed n and no input injection; it says
+nothing about looped models trained for it (e.g. a random n in training, or with injection).
+
+Two observations:
+- Robustness past n varies by seed and is unrelated to accuracy at n: loop1x5 s0, the best at n
+  (0–15), solves no k at n + 1 (k = 0 at 0.89); loop1x5 s1 (0–13 at n) still solves k = 0–5 at 2n.
+- Small-to-mid ks tend to break before the large ks near the bound: loop1x5 s0 at n + 1 has k = 1
+  at 0.07 (chance 1/16) and k = 13 at 0.70; loop1x5 s2 at n + 1 loses k = 2–4 (0.62, 0.24, 0.74)
+  and keeps 5–10; loop1x4 s0 at n + 1 loses k = 3 (0.75) and keeps 4–7. loop1x5 s1 is the
+  exception: it loses its largest ks first (k = 12, 13 at n + 2).
+
+```bash
+python -m looped_lm.phop.probe --bin 30 checkpoints/phop_a16_long/loop1x{4,5}_noinj_s*/ckpt_latest.pt --loops n n+1 n+2 2n
+python -m looped_lm.phop.probe --loops_report checkpoints/phop_a16_long
+```
+
 ## Step 4: the grid (`grid.py`, `slurm/phop_grid.sh`)
 
 N = 256, k = 0 … 32, 5 seeds; the fixed ladder L1 … L8 and the looped ladder loop1x2 … loop1x8
