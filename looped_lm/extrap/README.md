@@ -7,7 +7,8 @@ The p-hop study (`../phop/README.md`, Step 3e) found that fixed-n models without
 don't extend their reach when given more iterations at inference. Those models were never
 trained for that; this experiment trains for it. Status: **pilot 1 (from scratch) failed at
 depth 1; pilot 2 (from phase 1 induction weights) failed at depth 4 (2 seeds) and 2 (1 seed),
-relying on adjacent edges seeing each other; pilot 3 (edge-isolation mask) prepared.**
+relying on adjacent edges seeing each other; pilot 3 (edge-isolation mask) failed at depth 3
+(2 seeds) and 4 (1 seed); pilot 4 (per-iteration supervision) prepared.**
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -176,6 +177,11 @@ every iteration.
 How to read the slope: about 1 is one hop per iteration, about 1/2 two, and n_start growing
 like log2 d would be pointer jumping. `--cells` prints the whole grid.
 
+**The current-node grid** (from pilot 4 on; every check and grid records it, whatever the loss):
+for each (d, k), the fraction of first queries whose decoded node after iteration k is a_{k−1} of
+their path (k = 1: the source x; k ≥ d + 1: the target). `walk through k` in the report is the
+last k up to which it stays ≥ 0.9, so for d beyond D_train it gives the hop where the walk breaks.
+
 **Caveat:** reading the answer at n below a stage's smallest count (D_s) was never trained. So
 n_start at small d, below the last stage's counts, is a probe, not a trained behaviour.
 
@@ -197,6 +203,10 @@ tokens, compiled) scaled to the token counts and the mean effective depth.
 - **Measured (L40S):** 92 ms per step at the pilot's last stage (`--bench_steps 200`), against
   the 130 ms estimated; about 38 ms per step in stage 1 (30,000 steps in about 19 minutes,
   checks included).
+- **Measured, pilot 3 settings** (mask, self-loops, n_offset 1, counts 5–9 in the last stage):
+  111 ms per step (`--bench_steps 200`, and the same in seed 2's stage 4). The longer counts
+  alone (mean effective depth 16 instead of 14) predict about 105 ms, so the mask costs about 5%.
+  Stage 3 took 84–98 ms per step; each run took 1–1.5 h.
 
 **Pilot criterion:** at least 2 of 3 seeds pass every stage up to depth 4.
 
@@ -293,7 +303,7 @@ held-out samples. "In order" means the chain's edge e_k is listed before e_{k+1}
 - **Decision:** pilot 3 trains with the edge-isolation mask, which blocks this in both
   directions.
 
-## Pilot 3 (prepared, not run)
+## Pilot 3: edge-isolation mask, self-loops, n_offset 1 (failed)
 
 From the same phase 1 weights, in random edge order, with these changes to pilot 2:
 - **Counts D_s + 1 … 2 D_s + 1** (`--n_offset 1`), for training and for the stage check (stage 1:
@@ -320,6 +330,31 @@ From the same phase 1 weights, in random edge order, with these changes to pilot
 - **random order:** nothing flagged, largest z +2.2. `self_loop` and `loop_proximity` at
   0.116–0.131.
 
+**Pilot 3 result** (runs `pilot3_s0` … `pilot3_s2`): all 3 failed.
+
+| seed | stages passed (end step) | failed at | last check | steps |
+|---|---|---|---|---|
+| 0 | d 1 (500), 2 (17,500) | stage 3, d = 3 | 0.11 | 47,500 |
+| 1 | d 1 (500), 2 (5,500) | stage 3, d = 3 | 0.11 | 35,500 |
+| 2 | d 1 (500), 2 (12,500), 3 (17,500) | stage 4, d = 4 | 0.11 | 47,500 |
+
+- **Plateaus at chance.** In stage 2, depth 2 stayed at 0.11–0.13 at every n for 5,000 (seed 1),
+  12,000 (seed 2) and 17,000 steps (seed 0), then rose to ≥ 0.92 within one check interval. In
+  stage 3, depth 3 stayed at 0.09–0.13 at every n for the whole 30,000 steps in seeds 0 and 1
+  (training loss flat at about 1.0), with depths 1 and 2 at 0.98–1.00.
+- **No n = d cell.** A solved depth was solved from n = d + 1, the stage's smallest count.
+- **Seed 2, stage 4: unstable.** Training loss between 0.57 and 3.7; the checks swung with it.
+  - At step 30,000, every depth from n = 5: depth 4 at 0.82–0.83 at every count (the stage's
+    best check).
+  - At steps 32,500 and 46,500, depth d from n ≈ d + 3 (d 1 from 4–5, d 2 from 5–6, d 3 from 6,
+    d 4 from 7), at chance below.
+  - At the end, depths 1–3 at 0.79, 0.38, 0.12 (best n).
+- **Holding.** Last n with accuracy ≥ 0.9: seed 0, n = 24 (d 1) and 23 (d 2), trained up to n = 7;
+  at n = 36, 0.27 and 0.19. Seed 1: n = 11 and 9; 0.04 and 0.03 at n = 36. Seed 2 has no depth at
+  ≥ 0.9 at the end, and is at about 0 from n ≈ 30.
+- **No depth extrapolation.** Best accuracy over n at every depth not solved: 0.12–0.18 (chance
+  0.125), except seed 2's depth 3 (0.30).
+
 **Reverse order, a later separate experiment** (not part of pilot 3): each chain's edges listed
 after their successors, the chains randomly interleaved (`--edge_order reverse`, the self-loops
 placed among the chains like any other edge). The root edge can then see its whole chain and
@@ -327,6 +362,45 @@ jump to the chain's end, which predicts about log d iterations. The audit with s
 `proximity` at d = 2 (0.188, z +17.1) and in the training stages that contain d = 2 (0.182,
 0.163, 0.154 for stages 2–4); at chance from d = 3 on (largest z +1.9), everything else at chance
 (largest z +2.5).
+
+## Pilot 4: per-iteration supervision (prepared, not run)
+
+Pilot 3 with one change (mask, self-loops, n_offset 1, phase 1 weights and curriculum kept):
+**a loss after every iteration** (`--walk_supervision true`).
+- **The target after iteration k** is the current node on each query's path, k − 1 hops from x:
+  iteration 1 → x, iteration 2 → a_1, …, iteration d + 1 onward → the target, held by its
+  self-loop. It is read at every query's `?` through the same coda and head as the answer.
+- **Loss:** ½ the final answer's + ½ the mean of the n per-iteration losses, equal weights
+  (`--walk_weight 0.5`). The final iteration's target is the answer, so the answer weighs
+  ½ + ½ / n.
+- **Share of the walk terms on nodes before the target** (k ≤ d): about 39% in stage 2 (d 1–2,
+  n 3–5) and 37% in stage 4 (d 1–4, n 5–9); the rest is the target, mostly held. So about 19%
+  of the loss is on the path's intermediate nodes (x included, readable from the token before
+  `?`).
+- **Settings it needs** (refused otherwise): n_offset ≥ 1 (at n = d the answer would be the
+  target and iteration d's node a_{d−1}); full backpropagation; branching 1 (the path is then the
+  only walk from x).
+- **Unchanged:** the stage check (the final answer at the training counts) and the grid; both now
+  also record the current-node accuracy (Evaluation).
+
+**Predictions, stated before running:**
+- **A long plateau** is the newest depth at chance at every trained n for ≥ 2,000 steps
+  (4 checks). Pilot 3's shortest was 5,000 steps, so a 5,000-step threshold couldn't separate the
+  cases.
+- **If a stable state format is what's missing:**
+  - no long plateau, and each of stages 2–4 passes within 5,000 steps of entering it;
+  - **d = 5–8** (beyond the trained depth, within the trained counts: stage 4 trains n up to 9):
+    a complete walk, `walk through k` ≥ d + 1 at ≥ 0.9, for every d ≤ 8. One hop past the
+    trained depth (k = 5) is too weak to count.
+  - **d = 9–12** (beyond the trained counts too): `walk through k` reported as it is, no
+    prediction.
+- **If long plateaus persist,** the format isn't the cause.
+
+**Cost:** the coda runs after every iteration, so a step of mean count n̄ has 1 + 3 n̄ layers
+instead of 2 + 2 n̄. From the pilot 3 measurements: about 150 ms per step in stage 4 (n̄ = 7,
+22 layers instead of 16), 115–130 ms in stage 3. At the 30,000-step limit in every stage, about
+3.6 h per run plus checks and grid; pilot 3's runs took 1–1.5 h. The bench measures it (and the
+memory: full backpropagation now keeps n coda activations).
 
 ## Commands
 
@@ -381,8 +455,7 @@ sbatch -J extrap_edge_order --time=00:20:00 slurm/extrap.sbatch edge_order \
     checkpoints/extrap/pilot_p1_s0 checkpoints/extrap/pilot_p1_s1 checkpoints/extrap/pilot_p1_s2
 ```
 
-Pilot 3 (not submitted). The bench times a step of the last stage (n 5–9) with the mask, which
-the attention kernel may run slower:
+Pilot 3. The bench times a step of the last stage (n 5–9) with the mask:
 
 ```bash
 python -m looped_lm.extrap.audit --preset pilot --self_loops true
@@ -395,9 +468,23 @@ for s in 0 1 2; do
 done
 ```
 
+Pilot 4 (not submitted). The bench first (step time and memory with the per-iteration readout):
+
+```bash
+sbatch -J extrap_bench_walk --time=00:20:00 slurm/extrap.sbatch train_extrap --preset pilot --bench_steps 200 \
+    --n_offset 1 --self_loops true --edge_isolation true --walk_supervision true
+for s in 0 1 2; do
+    sbatch -J extrap_pilot4_s$s --time=06:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
+        --run_name pilot4_s$s --seed $s --n_offset 1 --self_loops true --edge_isolation true \
+        --walk_supervision true --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+done
+```
+
+The report then also gives `walk through k` per depth; `--cells` adds the current-node grid.
+
 ## Tests
 
-`python tests/looped_lm/test_extrap.py` (CPU, about 30 seconds). It covers:
+`python tests/looped_lm/test_extrap.py` (CPU, about 40 seconds). It covers:
 - **`uniform_shape`:**
   - every component at the sample's depth, and 414 tokens at every depth;
   - the answer d hops from the queried source, no other target reachable from it, every target
@@ -432,6 +519,14 @@ done
   - a stage that never passes fails the run at its limit;
   - `--n_offset 1` moves the training and check counts to D_s + 1 … 2 D_s + 1, and the grid's
     run settings (self-loops, order) are read back from the checkpoint.
+- **Walk supervision:**
+  - the per-iteration targets: a_0 is the token before `?`, each step follows an edge of the
+    sample, a_d is the answer and is then repeated (it has a self-loop);
+  - `walk_loss` equals the per-iteration cross-entropies written out with `forward(n_loops=k)`,
+    its final term equals `answer_loss`, gradients reach the core; the refused settings;
+  - a small model memorizes one batch, decoding the current node at every iteration;
+  - a tiny run with it logs both loss terms, and writes the current-node accuracy in the checks
+    and the grid.
 - **The edge-order diagnostic:** the pattern is all in order with `edge_order` forward, none
   with reverse, each pair about half the time with random; it runs on a finished tiny run.
 - **Phase 1 with random counts:** `train.py`'s count per step is a pure function of (seed, step),

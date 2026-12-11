@@ -21,7 +21,7 @@ from looped_lm.extrap import grid as ex_grid  # noqa: E402
 from looped_lm.extrap.data import (ExtrapData, attention_mask, encode, eval_set, n_for_step, n_range,  # noqa: E402
                                    train_batch)
 from looped_lm.extrap.train_extrap import (ExtrapTrainConfig, after_check, answer_loss, parse_args,  # noqa: E402
-                                           stage_entry, train)
+                                           stage_entry, train, walk_loss)
 from looped_lm.model import LoopedLM, ModelConfig  # noqa: E402
 
 BASE = dict(name="u", targets_mode="fixed", num_queries=4, num_targets=8, branching=1, total_edges=128,
@@ -306,6 +306,11 @@ def test_summarize_grid():
     assert abs(s["slopes"]["d<=D"]["slope"] - 1.0) < 1e-9
     assert s["slopes"]["D<d<=2D"] == {"slope": None, "depths_solved": 1, "depths": 2}
     assert s["slopes"]["d>2D"]["depths"] == 1
+    walk = {k: [0.95, 0.92, 0.5, 0.99] for k in first}
+    walk["4"] = [0.3] * 4
+    s = ex_grid.summarize_grid(first, 0.9, d_train=2, walk=walk)
+    assert s["per_depth"]["1"]["walk_through"] == 2 and s["per_depth"]["4"]["walk_through"] == 0
+    assert ex_grid.walk_through([0.9] * 3, 0.9) == 3
 
 
 def test_presets_and_options():
@@ -380,6 +385,23 @@ def test_training_runs_resumes_and_writes_the_grid():
         model, t, data, _ = ex_grid.load_run(os.path.join(d, "off"))
         assert data.self_loops and data.edge_order == "reverse" and ex_grid.grid_defaults(t, data)[1] == 6
 
+        # walk supervision: its loss terms logged, the current-node accuracy in the checks and the grid
+        res = train(run_cfg(d, run_name="walk", n_offset=1, self_loops=True, edge_isolation=True,
+                            walk_supervision=True, grid_n_max=6), mc)
+        assert res["status"] == "completed" and "walk_through" in res["grid_summary"]["per_depth"]["3"]
+        rows = [json.loads(l) for l in open(os.path.join(d, "walk", "metrics.jsonl"))]
+        assert all("train/loss_walk" in r and "train/loss_final" in r for r in rows if "train/loss" in r)
+        checks = [r for r in rows if "check/value" in r]
+        assert [len(a) for a in checks[1]["check/walk"].values()] == [5, 5]
+        g = json.load(open(os.path.join(d, "walk", "grid.json")))
+        assert set(g["walk"]) == set(g["first"]) == {"1", "2", "3"} and len(g["walk"]["3"]) == 6
+        ex_grid.print_report(os.path.join(d, "walk"), 0.9, cells=True)
+        try:
+            train(run_cfg(d, run_name="walk0", walk_supervision=True), mc)
+            raise AssertionError("walk supervision with n_offset 0 was accepted")
+        except ValueError:
+            pass
+
 
 def test_edge_order_diagnostic():
     """chain_pattern reads the listing order of the first query's chain: all pairs in order with
@@ -419,6 +441,79 @@ def test_answer_loss_overfits_one_batch():
         opt.step()
     acc = ex_grid.accuracy_by_n(m, b, 4, "cpu", False)
     assert loss.item() < 0.05 and min(acc["first"][1:]) == 1.0 and min(acc["all"][1:]) == 1.0, (loss.item(), acc)
+
+
+def test_walk_targets():
+    """walk [B, Q, P]: a_0 is the token before each "?" (the queried source), each step follows an
+    edge of the sample, a_d is the answer, and past it the target is repeated (P = 1 + the batch's
+    largest depth); the eval set of depth d has P = d + 1."""
+    data = ExtrapData(edges=48, self_loops=True)
+    b = train_batch(data, 3, seed=0, stage=2, j=1, batch_size=8)
+    tok, pos, walk, depth = b["tokens"], b["pos"], b["walk"], b["depth"]
+    rows = torch.arange(8)[:, None]
+    assert walk.shape == (8, 4, int(depth.max()) + 1)
+    assert torch.equal(walk[:, :, 0], tok[rows, pos - 1])
+    for i in range(8):
+        edges = set(ex_order.edge_positions(tok[i]))
+        d = int(depth[i])
+        for q in range(4):
+            w = walk[i, q].tolist()
+            assert w[d] == int(b["target"][i, q]) and set(w[d:]) == {w[d]}
+            assert all((w[j], w[j + 1]) in edges for j in range(d))
+            assert (w[d], w[d]) in edges  # its self-loop
+    assert eval_set(data, 2, 4)["walk"].shape == (4, 4, 3)
+
+
+def test_walk_loss_and_its_settings():
+    """walk_loss: (1 - w) the final answer's loss + w the mean over iterations k = 1 ... n of the
+    cross-entropy against a_{min(k - 1, d)}, every query, read through the coda and head; its final
+    term equals answer_loss; gradients reach the core. walk_supervision refuses n_offset 0,
+    truncated backpropagation, branching > 1."""
+    import torch.nn.functional as F
+    torch.manual_seed(0)
+    data = ExtrapData(edges=16, num_targets=4, num_queries=2)
+    b = train_batch(data, 2, seed=0, stage=1, j=0, batch_size=6)
+    m = LoopedLM(tiny_cfg())
+    n = 4
+    loss, ok, part = walk_loss(m, b, n, weight=0.25)
+    ref_final, ref_ok = answer_loss(m, b, n)
+    assert torch.allclose(part["final"], ref_final.detach(), atol=1e-5) and torch.equal(ok, ref_ok)
+    rows = torch.arange(6)[:, None]
+    terms = []
+    for k in range(1, n + 1):
+        logits = m.head(m(b["tokens"], n_loops=k)[rows, b["pos"]]).float()
+        tgt = b["walk"][:, :, min(k - 1, b["walk"].shape[-1] - 1)]
+        terms.append(F.cross_entropy(logits.flatten(0, 1), tgt.flatten()))
+    assert torch.allclose(part["walk"], torch.stack(terms).mean(), atol=1e-5)
+    assert torch.allclose(loss, 0.75 * part["final"] + 0.25 * part["walk"], atol=1e-5)
+    loss.backward()
+    assert m.core[0].attn.qkv_proj.weight.grad.abs().sum() > 0
+    ExtrapTrainConfig(walk_supervision=True, n_offset=1).check_walk()
+    ExtrapTrainConfig(n_offset=0).check_walk()  # off: nothing to check
+    for kw in (dict(n_offset=0), dict(n_offset=1, bptt="truncated:2"), dict(n_offset=1, branching=2),
+               dict(n_offset=1, walk_weight=0.0)):
+        try:
+            ExtrapTrainConfig(walk_supervision=True, **kw).check_walk()
+            raise AssertionError(f"accepted {kw}")
+        except ValueError:
+            pass
+
+
+def test_walk_loss_overfits_one_batch():
+    """With walk supervision a small model memorizes one fixed batch: the current node is decoded at
+    every iteration (x, then a_1, ..., then the target held), read with accuracy_by_n's walk."""
+    torch.manual_seed(0)
+    data = ExtrapData(edges=16, num_targets=4, num_queries=2, self_loops=True)
+    b = train_batch(data, 2, seed=0, stage=1, j=0, batch_size=8)
+    m = LoopedLM(tiny_cfg(width=64, head_dim=32, mlp_hidden=128))
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    for step in range(300):
+        loss, _, _ = walk_loss(m, b, n_for_step(0, step, 3, 5))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    acc = ex_grid.accuracy_by_n(m, b, 5, "cpu", False)
+    assert min(acc["walk"]) == 1.0 and min(acc["first"][2:]) == 1.0, (loss.item(), acc)
 
 
 INDUCTION_LONG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "looped_lm", "diagnostics",

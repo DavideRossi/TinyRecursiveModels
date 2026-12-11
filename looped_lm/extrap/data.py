@@ -3,7 +3,8 @@ looped_lm/dataset_generation, with one depth and branching per sample (uniform_s
 edge count, so that every sample has the same length at every depth.
 
 A batch is a dict of tensors: tokens [B, L], pos [B, Q] (the position predicting each query's
-answer: the "?" before it), target [B, Q] (the answer token, a target name) and depth [B]. Query 0
+answer: the "?" before it), target [B, Q] (the answer token, a target name), depth [B] and walk
+[B, Q, P] (each query's path from its source, for the per-iteration targets: walk_nodes). Query 0
 is the first query of each sample, the metric's (no earlier answer to exclude).
 """
 import dataclasses
@@ -60,7 +61,17 @@ def encode(samples) -> dict:
             assert q["answer_end"] - q["answer_start"] == 1, "direct answers only"
     depth = np.asarray([s.queries[0]["depth"] for s in samples], dtype=np.int64)
     return {"tokens": torch.from_numpy(tokens), "pos": torch.from_numpy(pos), "target": torch.from_numpy(target),
-            "depth": torch.from_numpy(depth)}
+            "depth": torch.from_numpy(depth), "walk": torch.from_numpy(walk_nodes(samples))}
+
+
+def walk_nodes(samples) -> np.ndarray:
+    """[B, Q, P] (P = 1 + the largest depth): the nodes of each query's path, a_0 = x (the source),
+    a_1, ..., a_d = the target, then the target again up to P - 1. walk[..., min(k - 1, P - 1)] is
+    the current node after iteration k (iteration 1: x; iteration d + 1 onward: the target, held by
+    its self-loop). With branching 1 the path is the only walk from x."""
+    paths = [[[q["source"]] + list(q["path"]) for q in s.queries] for s in samples]
+    P = max(len(p) for ps in paths for p in ps)
+    return np.asarray([[p + [p[-1]] * (P - len(p)) for p in ps] for ps in paths], dtype=np.int64)
 
 
 def eval_set(data: ExtrapData, depth: int, size: int) -> dict:

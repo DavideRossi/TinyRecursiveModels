@@ -7,6 +7,7 @@
         --init_from checkpoints/looped_lm/extrap_p1_s0/ckpt_latest.pt   (model weights of a phase 1 run)
     ... --n_offset 1 --self_loops true --edge_isolation true    (counts D_s + 1 ... 2 D_s + 1; "t > t" on
         every target; edge-list positions attend only within their own edge, in training and evaluation)
+    ... --walk_supervision true    (also a loss after every iteration: the current node of each query's path)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -20,7 +21,11 @@ largest training count. --bptt full: gradients through every iteration; truncate
 last k only. --edge_isolation true: every attention layer (prelude, core at every iteration, coda)
 lets an edge-list position attend only to BOS and the earlier tokens of its own edge, so nothing
 is composed across edges; the target list and the queries attend to everything before them. The
-check, the grid and the diagnostics use the same mask.
+check, the grid and the diagnostics use the same mask. --walk_supervision true: the coda and head
+also read every query's position after every iteration k, with the current node of its path as
+target (k = 1: x; k = 2: a_1; ...; k >= d + 1: the target); the loss is (1 - walk_weight) the final
+answer's + walk_weight the mean of the n per-iteration losses (walk_loss). The check and the grid
+record this current-node accuracy in any case.
 
 Each check row of metrics.jsonl (and the job's log) holds the first-query accuracy of every depth
 at every readout count n = 1 ... the stage's largest training count, below its training counts too
@@ -71,6 +76,8 @@ class ExtrapTrainConfig:
     n_ratio: float = 2.0                 # training counts D_s + n_offset ... round(n_ratio * D_s) + n_offset
     n_offset: int = 0
     edge_isolation: bool = False         # edge-list positions attend only within their own edge (data.attention_mask)
+    walk_supervision: bool = False       # also a loss after every iteration k: the current node a_{k-1} (walk_loss)
+    walk_weight: float = 0.5             # the loss: (1 - w) final answer + w mean over the iterations
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -124,6 +131,18 @@ class ExtrapTrainConfig:
             raise ValueError(f"bptt must be 'full' or 'truncated:k' with k >= 1, got {self.bptt!r}")
         return int(k)
 
+    def check_walk(self) -> None:
+        """walk_supervision needs: n_offset >= 1 (at n = d the final answer would be the target and the
+        iteration's node a_{d-1}); full backpropagation (every iteration's loss reaches the core);
+        branching 1 (the path is then the only walk from x); 0 < walk_weight <= 1."""
+        if not self.walk_supervision:
+            return
+        problems = [s for bad, s in ((self.n_offset < 1, "n_offset >= 1"), (self.bptt != "full", "bptt full"),
+                                     (self.branching != 1, "branching 1"),
+                                     (not 0 < self.walk_weight <= 1, "0 < walk_weight <= 1")) if bad]
+        if problems:
+            raise ValueError("walk_supervision needs " + ", ".join(problems))
+
 
 def lr_at(step: int, cfg: ExtrapTrainConfig) -> float:
     """Linear warm-up over warmup_steps, then constant."""
@@ -141,14 +160,41 @@ def answer_loss(model, batch: dict, n: int, grad_last=None, isolate: bool = Fals
     return loss, logits[:, 0].argmax(-1) == batch["target"][:, 0]
 
 
+def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float = 0.5):
+    """(loss, first-query correct [B], {"final": answer loss, "walk": mean per-iteration loss}) after n
+    iterations, with the coda and head read after every iteration k = 1 ... n at every query's
+    position: the per-iteration target is the current node a_{k-1} of the query's path (x at k = 1,
+    the target from k = d + 1 on; data.walk_nodes). loss = (1 - weight) final + weight walk, the walk
+    term the mean over the n iterations with equal weights. Full backpropagation only."""
+    tok, pos, walk = batch["tokens"], batch["pos"], batch["walk"]
+    rows = torch.arange(len(tok), device=tok.device)[:, None]
+    P = walk.shape[-1]
+    terms, last = [], {}
+
+    def readout(k, h):
+        logits = model.head(h[rows, pos]).float()  # [B, Q, V]
+        terms.append(F.cross_entropy(logits.flatten(0, 1), walk[:, :, min(k - 1, P - 1)].flatten()))
+        if k == n:
+            last["logits"] = logits
+    model.readout_states(tok, n, readout, attention_mask(tok, isolate))
+    logits = last["logits"]
+    final = F.cross_entropy(logits.flatten(0, 1), batch["target"].flatten())
+    w = torch.stack(terms).mean()
+    return ((1 - weight) * final + weight * w, logits[:, 0].argmax(-1) == batch["target"][:, 0],
+            {"final": final.detach(), "walk": w.detach()})
+
+
 def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, n_offset: int = 0,
           isolate: bool = False) -> dict:
     """The stage check: accuracy (first query) at every depth 1 ... max_depth and count 1 ... hi; value:
-    the lowest over depths and the training counts lo ... hi."""
+    the lowest over depths and the training counts lo ... hi; walk: the current-node accuracy at every
+    depth and count (grid.accuracy_by_n)."""
     lo, hi = n_range(max_depth, n_ratio, n_offset)
-    acc = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate)["first"] for d in range(1, max_depth + 1)}
+    r = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate) for d in range(1, max_depth + 1)}
+    acc = {d: x["first"] for d, x in r.items()}
     per_depth = {d: min(a[lo - 1:hi]) for d, a in acc.items()}
-    return {"value": min(per_depth.values()), "per_depth": per_depth, "acc": acc, "n_lo": lo, "n_hi": hi}
+    return {"value": min(per_depth.values()), "per_depth": per_depth, "acc": acc, "n_lo": lo, "n_hi": hi,
+            "walk": {d: x["walk"] for d, x in r.items()}}
 
 
 def stage_entry(k: int, max_depth: int, start: int) -> dict:
@@ -201,6 +247,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     return at this step, without a result (an interruption, in tests)."""
     data, depths = cfg.data(), cfg.stage_depths()
     grad_last = cfg.grad_last()
+    cfg.check_walk()
     n_hi = cfg.counts(depths[-1])[1]
     if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
         print(f"note: the edge budget holds depths up to {data.max_depth()}, less than 3 D_train", flush=True)
@@ -259,7 +306,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                 f.write(json.dumps(row) + "\n")
 
     it, it_stage = None, None
-    losses, accs, ns, times = [], [], [], []
+    losses, accs, ns, times, parts = [], [], [], [], []
     model.train()
     while state["status"] == "running":
         k = state["stage"]
@@ -275,7 +322,11 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
         for g in opt.param_groups:
             g["lr"] = lr_at(step, cfg)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-            loss, ok = answer_loss(model, batch, n, grad_last, cfg.edge_isolation)
+            if cfg.walk_supervision:
+                loss, ok, part = walk_loss(model, batch, n, cfg.edge_isolation, cfg.walk_weight)
+                parts.append(part)
+            else:
+                loss, ok = answer_loss(model, batch, n, grad_last, cfg.edge_isolation)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -295,21 +346,29 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                 return {"step_ms": ms}
             continue
         if step % cfg.log_interval == 0:
-            log({"step": step, "stage": k, "train/loss": statistics.mean(losses), "train/acc_first": statistics.mean(accs),
-                 "train/n_mean": statistics.mean(ns), "lr": lr_at(step - 1, cfg),
-                 "time/step_ms": 1000 * statistics.median(times)})
-            losses, accs, ns, times = [], [], [], []
+            row = {"step": step, "stage": k, "train/loss": statistics.mean(losses),
+                   "train/acc_first": statistics.mean(accs), "train/n_mean": statistics.mean(ns),
+                   "lr": lr_at(step - 1, cfg), "time/step_ms": 1000 * statistics.median(times)}
+            if parts:
+                row.update({f"train/loss_{key}": statistics.mean(p[key].item() for p in parts)
+                            for key in ("final", "walk")})
+            log(row)
+            losses, accs, ns, times, parts = [], [], [], [], []
         if (step - state["stage_start"]) % cfg.check_interval == 0:
             c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.edge_isolation)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
-                 "check/acc": {str(d): v for d, v in c["acc"].items()}})
+                 "check/acc": {str(d): v for d, v in c["acc"].items()},
+                 "check/walk": {str(d): v for d, v in c["walk"].items()}})
             outcome = after_check(state, c["value"], step, cfg, len(depths))
             print(f"step {step} stage {k} (d <= {depths[k]}, n {c['n_lo']}-{c['n_hi']}): check {c['value']:.3f} "
                   f"[" + " ".join(f"d{d} {v:.2f}" for d, v in c["per_depth"].items()) + "]"
                   + (f" -> {outcome}" if outcome else ""), flush=True)
             for d, a in c["acc"].items():  # every readout count 1 ... hi, trained or not
                 print(f"    d{d} by n = 1..{c['n_hi']}: " + " ".join(f"{x:.2f}" for x in a), flush=True)
+            if cfg.walk_supervision:
+                for d, a in c["walk"].items():
+                    print(f"    d{d} walk k = 1..{c['n_hi']}: " + " ".join(f"{x:.2f}" for x in a), flush=True)
             if outcome in ("passed", "completed"):
                 save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
         if step % cfg.ckpt_interval == 0:
@@ -351,7 +410,7 @@ def parse_args(argv=None):
     a = vars(p.parse_args(argv))
     cfg = ExtrapTrainConfig(**{f.name: a[f.name] for f in dataclasses.fields(ExtrapTrainConfig)})
     model_cfg = ModelConfig(**{f.name: a[f.name] for f in dataclasses.fields(ModelConfig)})
-    cfg.stage_depths(), cfg.grad_last()  # checks
+    cfg.stage_depths(), cfg.grad_last(), cfg.check_walk()  # checks
     return cfg, model_cfg
 
 
