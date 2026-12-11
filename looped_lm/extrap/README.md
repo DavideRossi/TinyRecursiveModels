@@ -6,7 +6,8 @@ iterations. Does it solve deeper reachability problems than it was trained on by
 The p-hop study (`../phop/README.md`, Step 3e) found that fixed-n models without injection
 don't extend their reach when given more iterations at inference. Those models were never
 trained for that; this experiment trains for it. Status: **pilot 1 (from scratch) failed at
-depth 1; pilot 2 (from phase 1 induction weights) failed at depth 4 (2 seeds) and 2 (1 seed).**
+depth 1; pilot 2 (from phase 1 induction weights) failed at depth 4 (2 seeds) and 2 (1 seed),
+relying on adjacent edges seeing each other; pilot 3 (edge-isolation mask) prepared.**
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -265,6 +266,33 @@ steps 3,400–3,650; the runs ended at 5,500–5,750 (about 8 minutes each), at 
   beyond, at most 0.17 (chance 0.125).
 - Final training loss 0.18, 0.22, 0.32.
 
+## Edge-order diagnostic on pilot 2
+
+`edge_order.py` on each run's last checkpoint, at its last stage's depth d (4, 4, 2), 4,000
+held-out samples. "In order" means the chain's edge e_k is listed before e_{k+1}; pair k is
+(e_k, e_{k+1}), and pair d − 1 ends at the target.
+- **Seeds 0 and 2: at n = d, the last pair alone decides.** First-query accuracy x 100:
+
+  | seed | d | last pair reversed | last pair in order | n = d + 1, every split |
+  |---|---|---|---|---|
+  | 0 | 4 | 91 | 10 | 95–98 |
+  | 2 | 2 | 97 | 13 | 98–100 |
+
+  - In seed 0 the other pairs don't matter: the four patterns ending in a reversed pair score
+    90–92, the four ending in order 9–11.
+- **The direction is the opposite of the hypothesis** (which predicted that an edge seeing its
+  predecessor helps). The model uses the last pair when it is reversed: e_{d−1} is listed after
+  e_d, sees its successor and joins the last two hops before the walk. Without that, d hops
+  take d + 1 iterations. It is the same mechanism, causal visibility between adjacent edges,
+  in the other direction.
+- **Seed 1 (d = 4) depends on a reversed pair among the last two,** and more iterations don't
+  help: 82 at n = 4, 82–83 at every n from 5 to 8.
+  - By pattern of pairs 1–3: `-++` 10, `+++` 8, every other pattern 94–98.
+  - 529 of 4,000 samples are unsolved at every n = 1 … 8; 492 of them are `-++` or `+++` (72%
+    and 80% of those patterns). Every other pattern has at most 2% unsolved.
+- **Decision:** pilot 3 trains with the edge-isolation mask, which blocks this in both
+  directions.
+
 ## Pilot 3 (prepared, not run)
 
 From the same phase 1 weights, in random edge order, with these changes to pilot 2:
@@ -274,8 +302,8 @@ From the same phase 1 weights, in random edge order, with these changes to pilot
   `target_self_loops`). They count in E = 128, so the padding has 8 edges fewer and the length is
   still 414. The edge budget then holds depths up to 15 (was 16); the test depths are 1–12 as
   before.
-- **The edge-isolation mask, if the edge-order diagnostic shows the n = d accuracy splitting by
-  pair order** (`--edge_isolation true`; otherwise no mask). Every attention layer (prelude, core
+- **The edge-isolation mask** (`--edge_isolation true`), decided by the edge-order diagnostic
+  above. Every attention layer (prelude, core
   at every iteration, coda) lets a position of the edge list attend only to BOS and the earlier
   tokens of its own edge. The target list and the queries keep causal attention to everything
   before them, and the self-loops are edges like any other.
@@ -353,8 +381,8 @@ sbatch -J extrap_edge_order --time=00:20:00 slurm/extrap.sbatch edge_order \
     checkpoints/extrap/pilot_p1_s0 checkpoints/extrap/pilot_p1_s1 checkpoints/extrap/pilot_p1_s2
 ```
 
-Pilot 3 (not submitted; `ISO` is true or false, after the edge-order diagnostic). The bench
-times a step of the last stage (n 5–9) with the mask, which the attention kernel may run slower:
+Pilot 3 (not submitted). The bench times a step of the last stage (n 5–9) with the mask, which
+the attention kernel may run slower:
 
 ```bash
 python -m looped_lm.extrap.audit --preset pilot --self_loops true
@@ -362,7 +390,7 @@ sbatch -J extrap_bench_iso --time=00:20:00 slurm/extrap.sbatch train_extrap --pr
     --n_offset 1 --self_loops true --edge_isolation true
 for s in 0 1 2; do
     sbatch -J extrap_pilot3_s$s --time=06:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
-        --run_name pilot3_s$s --seed $s --n_offset 1 --self_loops true --edge_isolation $ISO \
+        --run_name pilot3_s$s --seed $s --n_offset 1 --self_loops true --edge_isolation true \
         --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
 done
 ```
