@@ -516,6 +516,56 @@ def test_walk_loss_overfits_one_batch():
     assert min(acc["walk"]) == 1.0 and min(acc["first"][2:]) == 1.0, (loss.item(), acc)
 
 
+def test_walk_diagnostics():
+    """Decode identity: hand-made decodes land in their categories (expected, x, lag 1, lag 2+, ahead,
+    other target, off path, non-node) with their offsets; on a model, "expected" equals the grid's
+    current-node accuracy and the categories sum to 1. The probe separates separable classes and
+    sits near chance on noise. analyze writes walk_diag.json on a tiny run."""
+    import numpy as np
+    from looped_lm.extrap import walk_diag as wd
+    data = ExtrapData(edges=48, self_loops=True)
+    b = eval_set(data, 3, 1)
+    tok, walk = b["tokens"].numpy(), b["walk"].numpy()
+    path = [int(v) for v in walk[0, 0]]  # x, a1, a2, a3
+    other = next(t for t in wd.target_list(tok[0]) if t != path[-1])
+    off = next(v for v in range(VOCAB.first_node, VOCAB.first_node + 2048)
+               if v not in path and v not in wd.target_list(tok[0]))
+    # k = 1 ... 8, e = 0, 1, 2, 3, 3, 3, 3, 3
+    pred = np.asarray([[path[0], path[0], path[1], path[1], path[3], other, off, ASK]])
+    counts, offsets = wd.categorize(pred, walk, tok, 3)
+    want = ["expected", "x", "lag 1", "lag 2+", "expected", "other target", "off path", "non-node"]
+    for k, c in enumerate(want):
+        assert counts[k, wd.CATEGORIES.index(c)] == 1 and counts[k].sum() == 1, (k, counts[k])
+    assert offsets[1] == {-1: 1} and offsets[3] == {-2: 1} and offsets[4] == {0: 1} and offsets[6] == {}
+    pred[:, 2] = path[2]
+    pred[:, 1] = path[3]
+    counts, _ = wd.categorize(pred, walk, tok, 3)
+    assert counts[1, wd.CATEGORIES.index("ahead")] == 1 and counts[2, wd.CATEGORIES.index("expected")] == 1
+
+    rng = np.random.default_rng(0)
+    y = np.repeat(np.arange(4), 50)
+    x = rng.normal(size=(200, 8)) + 5 * np.eye(8)[y]
+    sep = wd.fit_probe(x[::2], y[::2], x[1::2], y[1::2], 4)
+    noise = wd.fit_probe(rng.normal(size=(400, 8)), np.tile(np.arange(4), 100), rng.normal(size=(400, 8)),
+                         np.tile(np.arange(4), 100), 4)
+    assert sep["test_acc"] == 1.0 and noise["test_acc"] < 0.4 and np.asarray(sep["confusion"]).sum() == 100
+
+    with tempfile.TemporaryDirectory() as d:
+        train(run_cfg(d, n_offset=1, self_loops=True, edge_isolation=True, walk_supervision=True, grid=False),
+              tiny_cfg())
+        rd = os.path.join(d, "r")
+        r = wd.analyze(rd, "latest", 3, 6, 12, 9, torch.device("cpu"))
+        model, t, dat, _ = ex_grid.load_run(rd)
+        acc = ex_grid.accuracy_by_n(model, eval_set(dat, 2, 12), 6, "cpu", False, isolate=True)
+        assert np.allclose([row[0] for row in r["decode"]["2"]], acc["walk"])
+        assert all(abs(sum(row) - 1) < 1e-9 for rows in r["decode"].values() for row in rows)
+        assert len(r["rms"]["3"]) == 6 and r["probe"]["train_samples"] == 6 and r["probe"]["chance"] == 1 / 7
+        assert r["change"]["3"][0] == 0 and min(r["change"]["3"][1:]) > 0
+        assert np.asarray(r["probe"]["state"]["confusion"]).sum() == 3 * 7
+        wd.print_result(r)
+        assert os.path.exists(os.path.join(rd, "walk_diag.json"))
+
+
 INDUCTION_LONG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "looped_lm", "diagnostics",
                               "configs", "induction_long.json")
 
