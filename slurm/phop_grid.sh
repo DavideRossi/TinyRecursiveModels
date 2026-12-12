@@ -13,7 +13,8 @@
 # Settings (environment): SEEDS (default "0 1 2 3 4"), OUT_DIR (default checkpoints/phop),
 # PRESET (grid.PRESETS: "validation", Sanford et al.'s setting: N = 98, k <= 16, 50,000 steps; "a16",
 # alphabet 16, N = 512, early stop; "a16_long", constant lr, 200,000 steps, plateau stop),
-# VALIDATION=1 (the same as PRESET=validation), TIME_PHOP (default 06:00:00), EXTRA (more train_phop
+# VALIDATION=1 (the same as PRESET=validation), TIME_PHOP (default 06:00:00), PART (the GPU
+# partition, default l40s), EXTRA (more train_phop
 # options, e.g. "--steps 80000"). Submitting again is safe: a run with result.json is not redone
 # (except one with a constant lr and a larger --steps that ended at its cap, or on the plateau stop
 # with the window now off: it is extended), and
@@ -35,7 +36,7 @@ read -r -a EXTRA_ARGS <<< "${EXTRA:-}"
 for m in "$@"; do
     line="${m}:"
     for s in ${SEEDS}; do
-        job=$(sbatch --parsable -J "phop_${m}_s${s}" --time="${TIME}" \
+        job=$(sbatch --parsable -J "phop_${m}_s${s}" --time="${TIME}" --partition="${PART:-l40s}" \
               slurm/phop.sbatch grid run "${m}" --seeds "${s}" "${FLAGS[@]}" "${EXTRA_ARGS[@]}")
         line+=" s${s}=${job}"
     done

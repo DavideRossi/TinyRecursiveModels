@@ -9,7 +9,8 @@ trained for that; this experiment trains for it. Status: **pilot 1 (from scratch
 depth 1; pilot 2 (from phase 1 induction weights) failed at depth 4 (2 seeds) and 2 (1 seed),
 relying on adjacent edges seeing each other; pilot 3 (edge-isolation mask) failed at depth 3
 (2 seeds) and 4 (1 seed); pilot 4 (per-iteration supervision): 1 of 3 seeds passed every
-stage, the others failed at depth 3 and 4.**
+stage, the others failed at depth 3 and 4; pilot 5 (a 4-layer core), the last run of this
+track, not submitted yet.**
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -447,7 +448,7 @@ pilot criterion (2 of 3 seeds) is not met.
 - **What the grid doesn't show:** where the current-node accuracy is 0, which node is decoded
   instead.
 
-**Diagnostics on the pilot 4 checkpoints** (`walk_diag.py`, no training; not run yet):
+**Diagnostics on the pilot 4 checkpoints** (`walk_diag.py`, no training; result below):
 - **Decode identity.** For each (d, k), d = 1–12 and k = 1–32, on the grid's held-out sets: the
   node decoded at the first query's `?`, as the expected a_{k−1} (a_d from k = d + 1 on), the
   source x, a node of the path behind it (lag 1, lag 2+) or ahead of it, another target, a node
@@ -463,6 +464,96 @@ pilot criterion (2 of 3 seeds) is not met.
     on. A state that still moves from one iteration to the next carries k whatever the step does
     with it (a tiny barely trained model in the tests reaches 0.76), so the relative change is
     read with it.
+
+**walk_diag result** (last checkpoints: seed 0 step 47,000, seed 1 18,500, seed 2 38,500; 1,000
+samples per depth; percentages of samples, at the first query's `?`):
+- **Seed 0, from iteration 4.** At every d ≥ 3, x, a_1, a_2 at 100% after iterations 1–3. From
+  iteration 4 on, the decode is a node of the target list: another target 83–89%, the true target
+  10–15% (about 1/8), flat through k = 2d + 4; a_3 is never decoded. RMS and relative change
+  are the same at every d.
+- **Seed 2, the fourth hop.** At d = 4: a_3 97% after iteration 4; after iteration 5, the target
+  10%, a_3 7%, another target 75%, off the path 9%; after iteration 6, the target 97%. At d ≥ 5:
+  after iteration 5 another target 70–75% and the true target 10–12%; a_4 61–65% after
+  iteration 6 and 47–50% after iteration 7; a_5 at most 9% at any k. After that a target at about
+  10% for d ≥ 7; d = 5 reaches 75–81% (k = 8–11, a_5 being the target) and d = 6 38% (k = 12).
+- **Seed 1, beyond hop 4.** Hops 1–4 one per iteration (a_1 98%, a_2 95%, a_3 93%, a_4
+  76–81%). After iteration 6, a_4 again (77–81%). From there one hop per two iterations; at
+  d = 12, the node decoded at the even iterations:
+
+  | k | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 21 | 23–28 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | node | a_4 | a_5 | a_6 | a_7 | a_8 | a_9 | a_10 | a_11 | a_12 | a_12 |
+  | % | 80 | 51 | 34 | 22 | 16 | 12 | 8.5 | 6.7 | 24 | 34 |
+
+  - At the odd iterations in between, the decode is mostly another target or a node off the
+    path (k = 11: 44% and 37%); a non-path token is never decoded (0% at every cell, all seeds).
+  - Each slow hop keeps 65–80% of the samples of the previous one. The answer first appears at
+    n = 2d − 3, as in the grid.
+  - The last step, to the target at k = 21, reaches 24%, more than the 6.7% decoded as a_11 at
+    k = 20.
+- **Clock probe** (d = 1, k = 3–9, chance 0.143), test accuracy:
+
+  | seed | state | RMS alone |
+  |---|---|---|
+  | 0 | 0.929 | 0.386 |
+  | 1 | 0.992 | 0.217 |
+  | 2 | 1.000 | 0.218 |
+
+  - Seed 1's errors are k ↔ k ± 2 (6 ↔ 8, 7 ↔ 9), and its RMS alternates with period 2 (1.32,
+    1.33, 1.27, 1.28, 1.24, … from k = 7). Seed 0's errors are between adjacent k and grow with k.
+  - **Caveat:** no state is at a fixed point while holding at d = 1, k = 3–9. The relative change
+    per iteration goes from 1.16 to 0.19 (seed 0) and 0.79 to 0.29 (seed 1), and stays at about
+    1.0–1.1 (seed 2). A state that still moves makes k readable whatever the step does with it
+    (0.76 for the barely trained model in the tests), and seed 0, which never learned hop 3,
+    reaches 0.93. The probe shows that k is readable, not that the shared step uses it. The
+    baseline on untrained weights and a causal swap of states were not run.
+- **Relative change by depth:**
+  - **Seed 1:** about 0.9–1.0 per iteration up to k = 2d, then 0.54–0.57 at k = 2d + 1, at every
+    d = 2–12. That includes the trained depths 2–4, where the decode is right from k = d + 1.
+  - **Seed 2:** 0.73–1.32 at every k ≥ 3 and every d, never settling. The RMS grows from about 1.35 to 2.5
+    after k ≈ 14 at every d, including d = 1. Holding degrades slowly (d = 4: 97% at k = 6, 91% at
+    k = 12).
+  - **Seed 0:** 0.17–0.23 after k = 5.
+
+## Pilot 5: a 4-layer core (not submitted)
+
+The last training run of this track. Pilot 4 with one change: **a 4-layer core** (prelude 1,
+core 4, coda 1; `--core_layers 4`) instead of 2. Kept: the mask, self-loops, n_offset 1, the
+walk supervision, the curriculum and the checks.
+- **Phase 1 first,** on the new shape, with the same recipe (Pilot 2), into
+  `checkpoints/looped_lm/extrap_p1c4_s<seed>`. Pilot 5 starts from the same seed's checkpoint.
+  `--init_from` refuses a checkpoint of another shape.
+- **Why.** In seed 1, the general step takes two iterations of the 2-layer core per hop. The
+  iteration in between decodes no node of the path. Training asks for one hop per iteration,
+  which pushes the model to iteration-specific shortcuts (hops 1–4). With 4 layers per
+  iteration, the general step can meet that demand.
+- **Considered and dropped:** normalizing the state at iteration boundaries. The probe on the RMS
+  alone is far below the state's (0.22–0.39 against 0.93–1.00; chance 0.14), so the norm isn't
+  the main carrier.
+- **Also changes with it:** the parameter count, 4.85 M → 6.95 M. Pilot 5 adds both depth per
+  iteration and parameters, and doesn't separate the two.
+- **If pilot 5 is positive, the control for that confound** is a 4-layer core with weights tied
+  in pairs: the same 2-layer block applied twice per iteration. It has pilot 4's parameters and
+  pilot 5's depth per iteration. It is not planned unless pilot 5 is positive.
+
+**Predictions, stated before running:**
+- **In at least 2 of 3 seeds:** stages 2–4 each pass within 5,000 steps of entering them, with no
+  long plateau (the newest depth at chance at every trained n for ≥ 2,000 steps, as in pilot 4).
+  The walks are complete (`walk through k` ≥ d + 1 at ≥ 0.9) for every d ≤ 8.
+- **d = 9–12:** reported as it is.
+- **If not met,** no further runs in this track.
+
+**Cost** (estimates, scaled from pilot 4's measurements, 7.3 ms per layer per step):
+- A step runs 1 + 5 n̄ layers (prelude, core × 4, coda after every iteration) instead of
+  1 + 3 n̄.
+  - Stage 4 (n̄ = 7): 36 layers instead of 22, about 260 ms per step.
+  - Stage 3: 190–230 ms; stage 2 about 150 ms; stage 1 about 100 ms.
+- **At the 30,000-step limit in every stage:** about 6 h per run, plus checks and the grid.
+- **If the predictions hold:** about 16,000 steps, about 1 h per run.
+- **Memory:** activations about 1.6 × pilot 4's (full backpropagation). The bench shows whether
+  it fits; it reports the step time, not the memory.
+- **Phase 1:** about 1.6 × the layers of the 2-layer phase 1 (which ended in about 8 minutes). The
+  cap of 15,000 steps is about 35 minutes.
 
 ## Commands
 
@@ -550,6 +641,34 @@ The decode-identity and clock diagnostics on the three pilot 4 checkpoints, one 
 ```bash
 sbatch -J extrap_walk_diag --time=00:45:00 slurm/extrap.sbatch walk_diag \
     checkpoints/extrap/pilot4_s0 checkpoints/extrap/pilot4_s1 checkpoints/extrap/pilot4_s2
+```
+
+Pilot 5 (not submitted). Phase 1 on the 4-layer core (`DEPTH=4` sets `--core_layers`), into
+`checkpoints/looped_lm/extrap_p1c4_s<seed>`; the bench can run alongside it. Every job goes to
+partition `$PART` (`l40s` if unset; `../../slurm/README.md`). The cost estimates above are for
+L40S, and the bench should run on the same partition as the runs:
+
+```bash
+for s in 0 1 2; do
+    RUN_NAME=extrap_p1c4_s$s DEPTH=4 WIDTH=256 SEED=$s sbatch -p "${PART:-l40s}" -J looped_lm_extrap_p1c4_s$s \
+        --time=01:00:00 slurm/train_looped_lm.sbatch --prelude_layers 1 --coda_layers 1 --mlp_hidden 1024 \
+        --n_loops 2 --injection linear --n_loops_min 1 --n_loops_max 2 \
+        --data_config looped_lm/diagnostics/configs/induction_long.json --steps 15000 --lr 3e-4 \
+        --min_lr_ratio 1.0 --compile true --end_logs 3 --end_threshold 0.95 --end_extra 2000
+done
+sbatch -p "${PART:-l40s}" -J extrap_bench_c4 --time=00:20:00 slurm/extrap.sbatch train_extrap --preset pilot --bench_steps 200 \
+    --core_layers 4 --n_offset 1 --self_loops true --edge_isolation true --walk_supervision true
+```
+
+Then, once all three phase 1 runs have ended with `end.json` status `completed`:
+
+```bash
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_pilot5_s$s --time=08:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
+        --run_name pilot5_s$s --seed $s --core_layers 4 --n_offset 1 --self_loops true \
+        --edge_isolation true --walk_supervision true \
+        --init_from checkpoints/looped_lm/extrap_p1c4_s$s/ckpt_latest.pt
+done
 ```
 
 ## Tests

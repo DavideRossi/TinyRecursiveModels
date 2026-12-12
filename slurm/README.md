@@ -27,6 +27,11 @@ partition names and paths.
 - **Submit every job from the repo root.** The scripts use the submit directory
   as their working directory, and Slurm writes logs to `slurm/logs/` relative to
   it.
+- **GPU partition: `$PART`, `l40s` if unset.** The GPU scripts default to `l40s` in their
+  `#SBATCH` header. The commands in the READMEs pass `-p "${PART:-l40s}"`, and
+  `pipeline_looped_lm.sh` and `phop_grid.sh` pass `--partition="${PART:-l40s}"`. So
+  `PART=<partition>` in front of a command moves its jobs to another GPU partition. Step times
+  measured on L40S don't carry over to another GPU.
 - The image path defaults to `/scratch.hpc/$USER/trm.sif`. Override it with
   `SIF=...` in front of `sbatch`; Slurm passes your environment to the job.
 

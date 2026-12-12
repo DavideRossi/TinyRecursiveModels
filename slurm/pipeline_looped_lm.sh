@@ -16,8 +16,9 @@
 # end criterion, curriculum) it submits nothing: to run that stage again, move its run directory
 # away first. A failed job cancels the jobs after it (--kill-on-invalid-dep).
 # Time limits per stage: TIME_P1, TIME_P2, TIME_ST1, TIME_DFSSEP, TIME_ST1TERM, TIME_DFSTERM,
-# TIME_TERMCONSOL, TIME_STRIDE (Slurm format). PYTHON: the interpreter for looped_lm.pipeline
-# (standard library only; default python3).
+# TIME_TERMCONSOL, TIME_STRIDE (Slurm format). PART: the GPU partition of the training jobs
+# (default l40s). PYTHON: the interpreter for looped_lm.pipeline (standard library only; default
+# python3).
 #
 # The terminal-edge recipe (README section 6, "Terminal edges"): stage 1, the dfs_term depth
 # curriculum and the consolidation from a given phase 2 checkpoint, with RECIPE=term and
@@ -71,6 +72,7 @@ dep=""
 while read -r stage run opts; do
     # shellcheck disable=SC2086  # opts: the stage's options, one word each
     job=$(RUN_NAME="${run}" SEED="${SEED}" sbatch --parsable --job-name="looped_lm_${run}" --time="${TIMES[${stage}]}" \
+          --partition="${PART:-l40s}" \
           ${dep:+--dependency=afterok:${dep} --kill-on-invalid-dep=yes} \
           slurm/train_looped_lm.sbatch ${opts} "$@")
     echo "${stage}: job ${job} (${run})${dep:+, after ${dep}}"
