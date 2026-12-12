@@ -9,8 +9,9 @@ trained for that; this experiment trains for it. Status: **pilot 1 (from scratch
 depth 1; pilot 2 (from phase 1 induction weights) failed at depth 4 (2 seeds) and 2 (1 seed),
 relying on adjacent edges seeing each other; pilot 3 (edge-isolation mask) failed at depth 3
 (2 seeds) and 4 (1 seed); pilot 4 (per-iteration supervision): 1 of 3 seeds passed every
-stage, the others failed at depth 3 and 4; pilot 5 (a 4-layer core), the last run of this
-track, not submitted yet.**
+stage, the others failed at depth 3 and 4; pilot 5 (a 4-layer core): 1 of 3 seeds passed every
+stage, the others failed at depth 2. Its predictions were not met, and by its stopping rule the
+track is closed.**
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -515,7 +516,7 @@ samples per depth; percentages of samples, at the first query's `?`):
     k = 12).
   - **Seed 0:** 0.17–0.23 after k = 5.
 
-## Pilot 5: a 4-layer core (not submitted)
+## Pilot 5: a 4-layer core (1 of 3 seeds passed; track closed)
 
 The last training run of this track. Pilot 4 with one change: **a 4-layer core** (prelude 1,
 core 4, coda 1; `--core_layers 4`) instead of 2. Kept: the mask, self-loops, n_offset 1, the
@@ -554,6 +555,54 @@ walk supervision, the curriculum and the checks.
   it fits; it reports the step time, not the memory.
 - **Phase 1:** about 1.6 × the layers of the 2-layer phase 1 (which ended in about 8 minutes). The
   cap of 15,000 steps is about 35 minutes.
+
+**Phase 1 result** (`extrap_p1c4_s0` … `s2`, all on A100): all 3 completed. Accuracy was above
+0.95 from steps 4,850, 4,500 and 3,550 (the 2-layer phase 1: 3,400–3,650). The runs ended at
+6,950, 6,600 and 5,650, in 9–12 minutes each.
+
+**Pilot 5 result** (runs `pilot5_s0` … `pilot5_s2`): seed 1 completed, seeds 0 and 2 failed at
+stage 2. The predictions are not met.
+
+| seed | GPU | stages passed (steps after entering the stage) | result | steps |
+|---|---|---|---|---|
+| 0 | L40S | d 1 (500) | failed at stage 2, d = 2, last check 0.12 | 30,500 |
+| 1 | L40S | d 1 (500), 2 (7,500), 3 (1,500), 4 (23,500) | completed | 33,000 |
+| 2 | A100 | d 1 (500) | failed at stage 2, d = 2, last check 0.09 | 30,500 |
+
+- **Against the predictions** (chance: below 0.20 at every trained n):
+  - **Long plateaus:**
+    - In stage 2, the newest depth was at chance for the whole 30,000 steps in seeds 0 and 2.
+      Seed 0 was at 0.00 at checks 1,000–4,500, then 0.10–0.13. Seed 1 was at chance for 6,500
+      steps (checks 1,000–7,500).
+    - In stage 4, seed 1 was at chance for 22,000 steps: d = 4 at 0.10–0.15 at checks
+      10,000–31,500, then 0.79, 0.88 and 0.92 at 32,000–33,000.
+  - **Stages passed within 5,000 steps of entering:** only seed 1's stage 3 (1,500).
+  - **d = 5–8, complete walk:** no. `walk through k` is 2 at every d ≥ 2 in seeds 0 and 2 (a_2
+    is never decoded), and 4 at every d ≥ 5 in seed 1.
+  - **d = 9–12:** `walk through k` 2 (seeds 0 and 2), 4 (seed 1); best accuracy at most 0.15.
+- **Seed 1 beyond the trained depth:**
+  - At d = 5–8, a_4 is decoded after iteration 5 in 68–72% of samples, and a_5 after
+    iteration 6 in 0–2%.
+  - Best answer accuracy over n:
+
+    | d | 5 | 6 | 7 | 8 |
+    |---|---|---|---|---|
+    | best | 0.79 (n = 11) | 0.42 (n = 13) | 0.17 | 0.14 |
+
+    The answer at d = 5 is first ≥ 0.4 at n = 8 (0.46).
+- **Holding:**
+  - Seed 1, d = 1–4: ≥ 0.9 from n = d + 1 up to n = 11–13, then down to 0.10–0.14 at n = 32.
+  - Seed 0, d = 1: up to n = 10, then down to 0.14.
+  - Seed 2, d = 1: up to n = 7, then down to 0.05.
+- **Final training loss** (total, final answer, walk): 0.34, 0.46, 0.22 (seed 0); 0.12, 0.13,
+  0.10 (seed 1); 1.00, 1.36, 0.65 (seed 2).
+- **Measured step time** (median per stage):
+  - L40S: 147 ms in stage 2, 199 ms in stage 3, 250 ms in stage 4.
+  - A100: 119 ms in stage 2 (seed 2); 200 ms in stage 4 (`--bench_steps 200`).
+  - Each run took 1.0–2.1 h.
+
+**The track is closed** by the stopping rule stated with the predictions: no further runs. The
+tied-weights control above is left unplanned, since pilot 5 was not positive.
 
 ## Commands
 
@@ -621,7 +670,7 @@ for s in 0 1 2; do
 done
 ```
 
-Pilot 4 (not submitted). The bench first (step time and memory with the per-iteration readout):
+Pilot 4. The bench first (step time and memory with the per-iteration readout):
 
 ```bash
 sbatch -J extrap_bench_walk --time=00:20:00 slurm/extrap.sbatch train_extrap --preset pilot --bench_steps 200 \
@@ -643,7 +692,7 @@ sbatch -J extrap_walk_diag --time=00:45:00 slurm/extrap.sbatch walk_diag \
     checkpoints/extrap/pilot4_s0 checkpoints/extrap/pilot4_s1 checkpoints/extrap/pilot4_s2
 ```
 
-Pilot 5 (not submitted). Phase 1 on the 4-layer core (`DEPTH=4` sets `--core_layers`), into
+Pilot 5. Phase 1 on the 4-layer core (`DEPTH=4` sets `--core_layers`), into
 `checkpoints/looped_lm/extrap_p1c4_s<seed>`; the bench can run alongside it. Every job goes to
 partition `$PART` (`l40s` if unset; `../../slurm/README.md`). The cost estimates above are for
 L40S, and the bench should run on the same partition as the runs:
