@@ -618,6 +618,143 @@ def test_phase1_random_counts_then_extrap_from_its_weights():
         pass
 
 
+def test_path_sep_data():
+    """path_sep answers: a_1 > ... > t then the end token, with lm_pos / lm_tgt listing every answer
+    token and end token after the position predicting it; target is t; the prompts up to the first
+    "?" are the direct sets' (the same graphs and queries); mixed-depth batches are padded at the end;
+    branching other than 1 is refused."""
+    from looped_lm.dataset_generation.vocab import ARROW, EOS, PAD, SEP
+    cot, direct = ExtrapData(answer_format="path_sep"), ExtrapData()
+    assert cot.task(3).answer_format == "dfs_sep"
+    s, s0 = eval_set(cot, 3, 4), eval_set(direct, 3, 4)
+    P = int(s["pos"][0, 0]) + 1
+    assert P == 397 and torch.equal(s["tokens"][:, :P], s0["tokens"][:, :P]) and torch.equal(s["target"], s0["target"])
+    assert torch.equal(s["target"][:, 0], s["walk"][:, 0, 3])
+    for i in range(4):
+        r = s["lm_pos"][i][s["lm_tgt"][i] != -100]
+        assert r[:6].tolist() == list(range(396, 402))  # query 0: a1 > a2 > t ;
+        assert torch.equal(s["lm_tgt"][i][:6], s["tokens"][i, r[:6] + 1])
+        assert s["tokens"][i, 398].item() == ARROW and s["tokens"][i, 402].item() in (SEP, EOS)
+        assert torch.equal(s["tokens"][i, 397:402:2], s["walk"][i, 0, 1:4])
+    b = train_batch(cot, 4, seed=0, stage=3, j=0, batch_size=16)
+    short = b["depth"].argmin()
+    L = 414 + 4 * (2 * int(b["depth"].max()) - 2)
+    assert b["tokens"].shape[1] == L and b["depth"].min() < b["depth"].max()
+    assert b["tokens"][short, -1].item() == PAD and (b["lm_tgt"][short] == -100).any()
+    try:
+        ExtrapData(answer_format="path_sep", branching=2)
+        raise AssertionError("path_sep with branching 2 was accepted")
+    except ValueError:
+        pass
+
+
+def test_cot_cache_decode_and_loss():
+    """The cached pass equals the full pass at n_loops = 1 (prefix, then a 2-token chunk, then the
+    rest); decode with and without the cache agree; a small model fitted to one batch with cot_loss
+    then writes every path, ends after the target, and answers right by greedy decoding."""
+    from looped_lm.extrap.cot import cached_pass, cot_accuracy, cot_loss, decode, listed_targets, plain_blocks
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg()).eval()
+    tok = torch.randint(0, 200, (2, 20))
+    full = m(tok, n_loops=1)
+    kv, blocks = [None] * 4, plain_blocks(m)
+    parts = [cached_pass(m, blocks, tok[:, a:b], kv, a) for a, b in ((0, 12), (12, 14), (14, 20))]
+    assert torch.allclose(torch.cat(parts, 1), full, atol=1e-5)
+    data = ExtrapData(edges=16, num_targets=4, num_queries=2, answer_format="path_sep")
+    b = eval_set(data, 3, 8)
+    prompts = b["tokens"][:, :int(b["pos"][0, 0]) + 1]
+    r1, r2 = decode(m, prompts, 5), decode(m, prompts, 5, cache=False)
+    assert all(torch.equal(r1[k], r2[k]) for k in ("nodes", "length", "answer")) and r1["passes"] == r2["passes"]
+    m = LoopedLM(tiny_cfg(width=64, head_dim=32, mlp_hidden=128))
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    for _ in range(300):
+        loss, ok = cot_loss(m, b)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    a = cot_accuracy(m, b, "cpu", False, 6)
+    assert loss.item() < 0.05 and a["acc"] == a["exact"] == a["ended"] == 1.0 and a["mean_nodes"] == 3.0, (loss, a)
+    assert a["mean_passes"] == 4.0 and a["mean_tokens"] == 6.0, a
+    r = decode(m.eval(), prompts, 6)
+    assert r["passes"] == 4 and (r["length"] == 3).all() and torch.equal(r["answer"], b["target"][:, 0])
+    # the oracle stop: the listed targets hold every query's target; d passes, 2d - 1 tokens
+    listed = listed_targets(prompts, data.num_targets)
+    assert all(int(t) in listed[i].tolist() for i, t in enumerate(b["target"][:, 0]))
+    ro = decode(m, prompts, 6, stop_at=listed)
+    assert ro["passes"] == 3 and (ro["row_passes"] == 3).all() and (ro["row_tokens"] == 5).all()
+    assert torch.equal(ro["nodes"], r["nodes"]) and torch.equal(ro["answer"], r["answer"])
+    ao = cot_accuracy(m, b, "cpu", False, 6, oracle_targets=data.num_targets)
+    assert ao["acc"] == ao["exact"] == 1.0 and ao["mean_passes"] == 3.0 and ao["mean_tokens"] == 5.0, ao
+    m0 = LoopedLM(tiny_cfg()).eval()
+    r1, r2 = (decode(m0, prompts, 5, cache=c, stop_at=listed) for c in (True, False))
+    assert all(torch.equal(r1[k], r2[k]) for k in ("nodes", "length", "answer", "row_passes", "row_tokens"))
+
+
+def test_cot_training_run():
+    """A tiny chain-of-thought run: n = 1 at every step, the check by greedy decoding (check/cot),
+    no grid; path_sep refuses the edge-isolation mask."""
+    with tempfile.TemporaryDirectory() as d:
+        res = train(run_cfg(d, run_name="cot", answer_format="path_sep"), tiny_cfg())
+        rd = os.path.join(d, "cot")
+        assert res["status"] == "completed" and "grid_summary" not in res
+        assert not os.path.exists(os.path.join(rd, "grid.json"))
+        rows = [json.loads(l) for l in open(os.path.join(rd, "metrics.jsonl"))]
+        assert all(r["train/n_mean"] == 1 for r in rows if "train/loss" in r)
+        checks = [r for r in rows if "check/value" in r]
+        assert set(checks[1]["check/cot"]) == {"1", "2"} and "exact" in checks[1]["check/cot"]["2"]
+        assert json.load(open(os.path.join(rd, "config.json")))["model"]["n_loops"] == 1
+        model, t, data, _ = ex_grid.load_run(rd)
+        assert data.answer_format == "path_sep"
+        for kw in (dict(edge_isolation=True), dict(walk_supervision=True, n_offset=1)):
+            try:
+                train(run_cfg(d, run_name="bad", answer_format="path_sep", **kw), tiny_cfg())
+                raise AssertionError(f"path_sep with {kw} was accepted")
+            except ValueError:
+                pass
+
+
+def test_cost_harness():
+    """The latent side's prompt cut after the first "?" gives the grid's first-query state (with and
+    without the mask); cost.main measures a tiny latent run and a tiny chain-of-thought run on CPU
+    and writes every field, with the serial layers of each side."""
+    from looped_lm.extrap import cost
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg()).eval()
+    s = eval_set(ExtrapData(edges=32), 2, 4)
+    rows = torch.arange(4)
+    for iso in (False, True):
+        full = m(s["tokens"], attn_mask=attention_mask(s["tokens"], iso), n_loops=3)[rows, s["pos"][:, 0]]
+        x = cost.prompts_of(s)
+        cut = m(x, attn_mask=attention_mask(x, iso), n_loops=3)[:, -1]
+        assert torch.allclose(full, cut, atol=1e-5)
+    with tempfile.TemporaryDirectory() as d:
+        train(run_cfg(d, run_name="lat", grid=False), tiny_cfg())
+        train(run_cfg(d, run_name="cot", answer_format="path_sep"), tiny_cfg())
+        out = os.path.join(d, "cost.json")
+        cost.main(["--latent", os.path.join(d, "lat"), "--cot", os.path.join(d, "cot"), "--out", out,
+                   "--depth_max", "2", "--samples", "8", "--n_max", "4", "--latency_queries", "2", "--warmup", "1",
+                   "--batches", "4", "--throughput_reps", "1", "--flop_queries", "1", "--device", "cpu",
+                   "--threshold", "0"])
+        r = json.load(open(out))
+        lat, ct = r["latent"][0], r["cot"][0]
+        assert lat["n_all"] == 1 and lat["n_start"] == {"1": 1, "2": 1} and len(lat["acc"]["2"]) == 4
+        for setting in ("single", "oracle"):
+            row = lat[setting]["2"]
+            assert row["serial_layers"] == 4 and row["flops"] > 0 and row["kv_bytes_kept"] == 0
+            assert row["throughput"]["4"]["queries_per_s"] > 0 and row["latency_ms"]["queries"] == 2
+        for setting in ("self_stop", "oracle"):
+            c2 = ct[setting]["2"]
+            assert c2["serial_layers"] == 4 * c2["passes"] and c2["kv_bytes_kept"] > 0 and c2["flops"] > 0
+            assert set(ct["slopes"][setting]) == {"serial_layers", "latency_ms", "flops"}
+        assert lat["slopes"]["single"]["serial_layers"] == 0 and lat["slopes"]["oracle"]["serial_layers"] == 0
+        assert r["device"] == "cpu"
+    rows = {"1": {"serial_layers": 6, "flops": 6e9, "latency_ms": {"median": 2.0}},
+            "4": {"serial_layers": 12, "flops": 12.3e9, "latency_ms": {"median": 3.5}}}
+    s = cost.slopes(rows, 1, 4)
+    assert s["serial_layers"] == 2 and abs(s["flops"] - 2.1e9) < 1 and s["latency_ms"] == 0.5
+    assert cost.slopes({"1": {"n": None}}, 1, 4)["serial_layers"] is None
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

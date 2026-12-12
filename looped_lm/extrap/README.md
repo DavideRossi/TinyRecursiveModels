@@ -20,6 +20,8 @@ extrap/grid.py          the (d, n) grid of a run, and its report: python -m loop
 extrap/audit.py         the shortcut audit of the data: python -m looped_lm.extrap.audit
 extrap/edge_order.py    accuracy by listing order of the queried chain: python -m looped_lm.extrap.edge_order
 extrap/walk_diag.py     decode identity per iteration, and the clock test: python -m looped_lm.extrap.walk_diag
+extrap/cot.py           chain of thought: the path_sep loss, greedy decoding with a KV cache
+extrap/cost.py          a looped walk against chain of thought, per query: python -m looped_lm.extrap.cost
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -604,6 +606,145 @@ stage 2. The predictions are not met.
 **The track is closed** by the stopping rule stated with the predictions: no further runs. The
 tied-weights control above is left unplanned, since pilot 5 was not positive.
 
+## Cost: a looped walk against chain of thought (stage A, not submitted)
+
+Inside the trained range only (depths 1–4, no extrapolation): what each side spends per query at
+equal accuracy (both ≥ 0.9 at every depth). Stage A trains no new latent model.
+
+**Latent side:** two existing runs, read at their last checkpoints.
+- **Main: `pilot_p1_s0`** (pilot 2 seed 0: no mask, no self-loops, phase 1 weights; step 53,000).
+  - It failed its check only on the n = d cell of depth 4.
+  - Its grid: n_start per depth 2, 4, 3, 5. Depth 2 is 0.76–0.77 at n = 2–3, and depth 3 is
+    solved at n = d = 3 (0.94: the adjacent-edge shortcut).
+  - At n = 5: 1.00, 0.99, 0.97, 0.97.
+- **Second point: `pilot4_s1`** (mask, self-loops, walk supervision; completed).
+  - n_start d + 1.
+  - At n = 5: 0.98, 0.96, 0.94, 0.91.
+  - It is read on its own held-out sets, which have self-loops: the same length, other samples.
+- Both are confirmed on the held-out sets by the measurement job before any cost is read.
+
+**Chain-of-thought side:** the same network at n_loops = 1, a plain stack of 4 layers.
+- **Parameters:** the same 4,854,784; the injection map W (131,072) is unused at n = 1.
+- **Answer:** the path with its nodes joined by `>`, `a_1 > a_2 > … > t`, then `;` (the
+  generator's `dfs_sep` at b = 1, `--answer_format path_sep`).
+  - Plain one-node-per-token paths failed in the graph work (the successor at chance, Depth
+    curriculum in `../README.md`), so they are not informative here.
+- **Training:**
+  - Seeds 0–2, from the same phase 1 checkpoints as pilot 2. Random order, no mask, no self-loops:
+    pilot 2's data.
+  - The curriculum and stage limit of the pilots.
+  - Loss on every answer token and on the end token.
+  - The check: first-query accuracy by greedy decoding at every depth of the stage (the exact path
+    is logged too).
+- **Decoding** (`cot.py`):
+  - The prompt is run once (the prefill), which predicts a_1.
+  - Each later pass feeds the node just written and `>` together, with a KV cache. The prediction
+    at the node says whether the path goes on (`>`) or ends; the prediction at `>` is the next
+    node.
+  - That is the computation of generating `>` and then the node, in one pass.
+  - A correct depth-d answer takes 1 + d passes and writes 2d tokens, the end included.
+
+**Halting: two comparisons, side by side.**
+- **Main: the latent loop at one n for every depth** (n_all, the smallest n with every depth
+  ≥ 0.9: 5 for both runs in their grids), against chain of thought **ending by itself**.
+  - This is the loop without halting, against a decoder that stops itself.
+  - Chain of thought's generated length is reported per depth alongside.
+- **Oracle: both sides halt perfectly.**
+  - Latent: each depth's n_start.
+  - Chain of thought: an external stop at the first node it writes that the prompt lists as a
+    target. The components are disjoint, so on a right path that node is the walk's end.
+  - The external stop saves the pass that predicts the end: d passes, 4d serial layers instead
+    of 4(d + 1), and 2d − 1 tokens.
+  - The model's own end still applies.
+- On each side, the gap between the two comparisons is what a perfect halting rule would be worth.
+
+**Measured** (`cost.py`, one job, every model on the same GPU; the device name is recorded).
+Per model, setting (main or oracle) and depth, on the first query of the 1,000 held-out samples,
+cut after its `?` (397 tokens):
+- accuracy (and for chain of thought: exact path, nodes and tokens written, forward passes);
+- **serial depth:**
+  - latent: P + C·n + K layer applications;
+  - chain of thought: 4 per pass, times the passes (ending by itself: 1 + the nodes written;
+    oracle: the nodes written);
+- **FLOPs** per query at batch 1 (`torch.utils.flop_counter`);
+- **latency** per query at batch 1: median and 90th percentile over 200 queries after 20 warm-up
+  ones, GPU synchronized, the answer read on the host;
+- **throughput** at batch 256 and 1,024 (queries per second, best of 5);
+- **memory:**
+  - the peak allocated beyond the weights;
+  - chain of thought's KV cache (4 layers × keys and values × 256 × its tokens, bf16);
+  - the latent loop keeps no cache to answer; the cache it would keep to go on generating is
+    reported too.
+- **Slopes per extra hop**, next to the absolute values: the added serial layers, median latency
+  at batch 1 and FLOPs, (value at d = 4 − value at d = 1) / 3.
+  - At d ≤ 4 the constants dominate: the prelude, the coda, the first iteration and the end pass.
+  - The slopes are the numbers that transfer to longer walks.
+- Eager mode and bf16 autocast for both.
+- The log ends with the two comparisons side by side, each model's slopes under its rows.
+
+**Expected, before running** (latent at n = 5). The GFLOP rows are counted by `FlopCounterMode` on
+the model's shape with random weights, on CPU:
+- the plain stack over the 397-token prompt: 4.0;
+- each latent iteration (two core layers and the injection): 2.1;
+- so the latent query costs 4.0 + 2.1 (n − 1): 6.1, 8.2, 10.3 and 12.3 at n = 2–5;
+- each decoding pass of chain of thought: about 0.02.
+
+Serial layers:
+
+| d | 1 | 2 | 3 | 4 | per hop |
+|---|---|---|---|---|---|
+| main: latent, one n (1 + 2·5 + 1) | 12 | 12 | 12 | 12 | 0 |
+| main: chain of thought ending by itself, 4 (d + 1) | 8 | 12 | 16 | 20 | 4 |
+| oracle: latent `pilot_p1_s0` (n = 2, 4, 3, 5) | 6 | 10 | 8 | 12 | 2 |
+| oracle: latent `pilot4_s1` (n = d + 1) | 6 | 8 | 10 | 12 | 2 |
+| oracle: chain of thought, 4d | 4 | 8 | 12 | 16 | 4 |
+
+GFLOP per query:
+
+| d | 1 | 2 | 3 | 4 | per hop |
+|---|---|---|---|---|---|
+| main: latent, one n | 12.3 | 12.3 | 12.3 | 12.3 | 0 |
+| main: chain of thought ending by itself | 4.0 | 4.1 | 4.1 | 4.1 | about 0.02 |
+| oracle: latent `pilot_p1_s0` | 6.1 | 10.3 | 8.2 | 12.3 | 2.1 |
+| oracle: latent `pilot4_s1` | 6.1 | 8.2 | 10.3 | 12.3 | 2.1 |
+| oracle: chain of thought | 4.0 | 4.0 | 4.1 | 4.1 | about 0.02 |
+
+- **Slopes, analytic:**
+  - 2 serial layers per hop for the latent loop (one iteration of the 2-layer core);
+  - 4 for chain of thought (one pass of the 4-layer stack), in both settings.
+  - The latent slope at one n is 0 by construction: n is set by the deepest depth, and each
+    extra hop of that depth costs the oracle's 2 layers at every depth.
+  - `pilot_p1_s0`'s oracle n is not monotone (n = 4 at d = 2, 3 at d = 3), so its endpoint
+    slope hides a bump.
+  - FLOPs per hop: one latent iteration recomputes all 397 positions (2.1 GFLOP). A chain of
+    thought pass runs on 2 new tokens against the cache (about 0.02).
+- **Serial depth:**
+  - main: chain of thought is shallower at d = 1, equal at d = 2, and deeper from d = 3;
+  - oracle: 6 against 4 at d = 1, equal at d = 2 (8), and chain of thought deeper from d = 3.
+  - From d = 3 on, chain of thought's 4 layers per hop exceed the loop's 2. The constants do not
+    change that.
+- **FLOPs:** with one n, the latent side needs about 3 times more at every depth. With the oracle
+  it needs 1.5–3 times more, and the gap grows by about 2.1 GFLOP per hop.
+- **Latency at batch 1:** in eager mode it follows the layer count and chain of thought's host
+  syncs, one per pass. Per hop: two layers' time over 397 positions for the loop, against one
+  4-layer pass on 2 tokens plus a sync for chain of thought.
+- **Throughput at large batch:** compute-bound, so it follows the FLOPs.
+- **Cache:** chain of thought about 1.6 MB per query; the latent loop none, and about 4.9 MB at
+  n = 5 if it went on generating.
+
+**Cost:**
+- chain of thought: about 30–35 ms per step (4 layers, about 56k tokens; pilot 1 measured 38 ms
+  at a mean of 5 layers).
+  - The graph work's `dfs_sep` passed its curriculum in 6,000–7,000 steps, so about 10–20
+    minutes per seed.
+  - At the 30,000-step limit in every stage: about 1.2 h per seed.
+- The measurement job: about 30 minutes, chain of thought measured in both settings.
+- **Total:** about 1–1.5 GPU-h expected; at most about 4 (three seeds at the limit in every
+  stage, 3.5 h, plus the measurement). No bench.
+
+**Stage B** (only if asked after stage A): new latent seeds (`--n_offset 2`, a 60,000-step
+stage limit, 6 seeds), keeping the first 3 that pass by seed index, with the pass rate reported.
+
 ## Commands
 
 From the repo root on the cluster. Pilot 1 (from scratch):
@@ -720,9 +861,33 @@ for s in 0 1 2; do
 done
 ```
 
+Cost stage A (not submitted). The chain-of-thought runs from the phase 1 checkpoints of pilot 2,
+with an optional bench first:
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_bench_cot --time=00:20:00 slurm/extrap.sbatch train_extrap --preset pilot \
+    --bench_steps 200 --answer_format path_sep
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_cot_s$s --time=03:00:00 slurm/extrap.sbatch train_extrap --preset pilot \
+        --run_name cot_s$s --seed $s --answer_format path_sep \
+        --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+done
+```
+
+Then, once all three have `result.json` with status `completed`, the measurement, in one job so
+that every model runs on the same GPU (it writes `checkpoints/extrap/cost_stageA.json`; the log
+has a line per model and depth):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_cost_stageA --time=01:00:00 slurm/extrap.sbatch cost \
+    --latent checkpoints/extrap/pilot_p1_s0 checkpoints/extrap/pilot4_s1 \
+    --cot checkpoints/extrap/cot_s0 checkpoints/extrap/cot_s1 checkpoints/extrap/cot_s2 \
+    --out checkpoints/extrap/cost_stageA.json
+```
+
 ## Tests
 
-`python tests/looped_lm/test_extrap.py` (CPU, about 45 seconds). It covers:
+`python tests/looped_lm/test_extrap.py` (CPU, 1–1.5 minutes). It covers:
 - **`uniform_shape`:**
   - every component at the sample's depth, and 414 tokens at every depth;
   - the answer d hops from the queried source, no other target reachable from it, every target
@@ -774,3 +939,17 @@ done
 - **Phase 1 with random counts:** `train.py`'s count per step is a pure function of (seed, step),
   both counts occur, and it reaches the loss. The phase 1 checkpoint initializes an extrap run
   with its exact weights, and a different model config is refused.
+- **Chain of thought:**
+  - path_sep data: every answer token and end token with the position predicting it, padding in
+    mixed-depth batches, the same prompts and targets as the direct sets, branching 2 refused;
+  - the cached pass equals the full pass, and decoding with and without the cache agree;
+  - a small model fitted to one batch writes every path, ends after the target and answers right
+    by greedy decoding, in 1 + d passes and 2d tokens;
+  - the oracle stop: the prompt's listed targets hold every query's target, and the fitted model
+    gives the same path and answer in d passes and 2d − 1 tokens (with and without the cache);
+  - a tiny run trains at n = 1 and checks by decoding, with no grid; the mask and walk
+    supervision are refused.
+- **The cost harness:** the prompt cut after the first `?` gives the grid's first-query state,
+  with and without the mask; on a tiny latent run and a tiny chain-of-thought run every field is
+  written, with each side's serial layers, chain of thought in both settings, and the slopes per
+  extra hop (checked on hand-made rows too).

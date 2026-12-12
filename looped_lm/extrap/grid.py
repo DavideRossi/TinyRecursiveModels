@@ -116,7 +116,7 @@ def load_run(run_dir: str, ckpt: str = "latest", device="cpu"):
     t = ck["train_config"]
     data = ExtrapData(edges=t["edges"], num_targets=t["num_targets"], num_queries=t["num_queries"],
                       branching=t["branching"], edge_order=t.get("edge_order", "random"),
-                      self_loops=t.get("self_loops", False))
+                      self_loops=t.get("self_loops", False), answer_format=t.get("answer_format", "direct"))
     return model, t, data, ck
 
 

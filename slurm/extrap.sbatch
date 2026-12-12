@@ -21,7 +21,7 @@ set -uo pipefail
 
 SCRATCH="/scratch.hpc/${USER}"
 SIF="${SIF:-${SCRATCH}/trm.sif}"
-MODULE="${1:?usage: sbatch slurm/extrap.sbatch MODULE [args...] (MODULE: train_extrap, grid, audit, edge_order or walk_diag)}"
+MODULE="${1:?usage: sbatch slurm/extrap.sbatch MODULE [args...] (MODULE: train_extrap, grid, audit, edge_order, walk_diag or cost)}"
 shift
 
 cd "${SLURM_SUBMIT_DIR}"

@@ -8,6 +8,8 @@
     ... --n_offset 1 --self_loops true --edge_isolation true    (counts D_s + 1 ... 2 D_s + 1; "t > t" on
         every target; edge-list positions attend only within their own edge, in training and evaluation)
     ... --walk_supervision true    (also a loss after every iteration: the current node of each query's path)
+    ... --answer_format path_sep   (chain of thought, cot.py: the plain stack at n = 1 writes a_1 > ... > t;
+        the loss on every answer token; the check: first-query answer accuracy by greedy decoding)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -51,6 +53,7 @@ from torch.utils.data import DataLoader
 from ..model import LoopedLM, ModelConfig
 from ..model.layers import Block
 from ..train import _add_fields, param_groups
+from .cot import cot_accuracy, cot_loss
 from .data import ExtrapData, StageStream, attention_mask, eval_set, n_for_step, n_range
 from .grid import accuracy_by_n, write_grid
 
@@ -78,6 +81,8 @@ class ExtrapTrainConfig:
     edge_isolation: bool = False         # edge-list positions attend only within their own edge (data.attention_mask)
     walk_supervision: bool = False       # also a loss after every iteration k: the current node a_{k-1} (walk_loss)
     walk_weight: float = 0.5             # the loss: (1 - w) final answer + w mean over the iterations
+    answer_format: str = "direct"        # direct | path_sep: chain of thought (cot.py): one pass at n = 1,
+    #                                      the loss on every answer token, the check by greedy decoding
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -110,11 +115,16 @@ class ExtrapTrainConfig:
 
     def data(self) -> ExtrapData:
         return ExtrapData(edges=self.edges, num_targets=self.num_targets, num_queries=self.num_queries,
-                          branching=self.branching, edge_order=self.edge_order, self_loops=self.self_loops)
+                          branching=self.branching, edge_order=self.edge_order, self_loops=self.self_loops,
+                          answer_format=self.answer_format)
+
+    @property
+    def cot(self) -> bool:
+        return self.answer_format == "path_sep"
 
     def counts(self, max_depth: int) -> tuple:
-        """The training counts (lo, hi) of a stage of maximum depth max_depth."""
-        return n_range(max_depth, self.n_ratio, self.n_offset)
+        """The training counts (lo, hi) of a stage of maximum depth max_depth (chain of thought: 1, 1)."""
+        return (1, 1) if self.cot else n_range(max_depth, self.n_ratio, self.n_offset)
 
     def stage_depths(self) -> list:
         ds = [int(x) for x in self.stages.split(",")]
@@ -142,6 +152,19 @@ class ExtrapTrainConfig:
                                      (not 0 < self.walk_weight <= 1, "0 < walk_weight <= 1")) if bad]
         if problems:
             raise ValueError("walk_supervision needs " + ", ".join(problems))
+
+    def check_cot(self) -> None:
+        """answer_format path_sep (chain of thought) is a plain pass with causal attention: it refuses
+        the walk supervision, the edge-isolation mask and branching other than 1."""
+        if not self.cot:
+            if self.answer_format != "direct":
+                raise ValueError(f"answer_format must be direct or path_sep, got {self.answer_format!r}")
+            return
+        problems = [s for bad, s in ((self.walk_supervision, "walk_supervision false"),
+                                     (self.edge_isolation, "edge_isolation false"),
+                                     (self.branching != 1, "branching 1")) if bad]
+        if problems:
+            raise ValueError("answer_format path_sep needs " + ", ".join(problems))
 
 
 def lr_at(step: int, cfg: ExtrapTrainConfig) -> float:
@@ -197,6 +220,14 @@ def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, 
             "walk": {d: x["walk"] for d, x in r.items()}}
 
 
+def cot_check(model, sets: dict, max_depth: int, device, amp: bool) -> dict:
+    """The stage check of chain of thought: greedy decoding of the first query at every depth
+    1 ... max_depth (cot.cot_accuracy, at most max_depth + 4 nodes); value: the lowest answer accuracy."""
+    r = {d: cot_accuracy(model, sets[d], device, amp, max_depth + 4) for d in range(1, max_depth + 1)}
+    per_depth = {d: x["acc"] for d, x in r.items()}
+    return {"value": min(per_depth.values()), "per_depth": per_depth, "cot": r}
+
+
 def stage_entry(k: int, max_depth: int, start: int) -> dict:
     return {"stage": k, "max_depth": max_depth, "start_step": start, "end_step": None, "reason": "running",
             "check": None}
@@ -248,6 +279,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     data, depths = cfg.data(), cfg.stage_depths()
     grad_last = cfg.grad_last()
     cfg.check_walk()
+    cfg.check_cot()
     n_hi = cfg.counts(depths[-1])[1]
     if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
         print(f"note: the edge budget holds depths up to {data.max_depth()}, less than 3 D_train", flush=True)
@@ -322,7 +354,9 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
         for g in opt.param_groups:
             g["lr"] = lr_at(step, cfg)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-            if cfg.walk_supervision:
+            if cfg.cot:
+                loss, ok = cot_loss(model, batch)
+            elif cfg.walk_supervision:
                 loss, ok, part = walk_loss(model, batch, n, cfg.edge_isolation, cfg.walk_weight)
                 parts.append(part)
             else:
@@ -354,7 +388,22 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                             for key in ("final", "walk")})
             log(row)
             losses, accs, ns, times, parts = [], [], [], [], []
-        if (step - state["stage_start"]) % cfg.check_interval == 0:
+        if (step - state["stage_start"]) % cfg.check_interval == 0 and cfg.cot:
+            c = cot_check(model, sets, depths[k], device, amp)
+            log({"step": step, "stage": k, "check/value": c["value"],
+                 "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
+                 "check/cot": {str(d): v for d, v in c["cot"].items()}})
+            outcome = after_check(state, c["value"], step, cfg, len(depths))
+            print(f"step {step} stage {k} (d <= {depths[k]}, chain of thought): check {c['value']:.3f} ["
+                  + " ".join(f"d{d} {v:.2f}" for d, v in c["per_depth"].items()) + "]"
+                  + (f" -> {outcome}" if outcome else ""), flush=True)
+            for d, x in c["cot"].items():
+                print(f"    d{d}: answer {x['acc']:.2f}, exact path {x['exact']:.2f}, ended {x['ended']:.2f}, "
+                      f"mean nodes {x['mean_nodes'] if x['mean_nodes'] is None else round(x['mean_nodes'], 2)}",
+                      flush=True)
+            if outcome in ("passed", "completed"):
+                save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
+        elif (step - state["stage_start"]) % cfg.check_interval == 0:
             c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.edge_isolation)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
@@ -384,7 +433,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
            "stages_passed": sum(e["reason"] in ("passed", "completed") for e in state["log"]),
            "num_stages": len(depths), "d_train": depths[-1], "bptt": cfg.bptt,
            "last_check": checks[-1] if checks else None}
-    if cfg.grid:
+    if cfg.grid and not cfg.cot:  # (chain of thought: no iteration count; cost.py evaluates it)
         g = write_grid(cfg.run_dir, model, dataclasses.asdict(cfg), data, device, amp, step=step,
                        depth_max=cfg.grid_depth_max, n_max=cfg.grid_n_max, samples=cfg.grid_samples)
         res["grid_summary"] = g["summary"]
@@ -410,7 +459,7 @@ def parse_args(argv=None):
     a = vars(p.parse_args(argv))
     cfg = ExtrapTrainConfig(**{f.name: a[f.name] for f in dataclasses.fields(ExtrapTrainConfig)})
     model_cfg = ModelConfig(**{f.name: a[f.name] for f in dataclasses.fields(ModelConfig)})
-    cfg.stage_depths(), cfg.grad_last(), cfg.check_walk()  # checks
+    cfg.stage_depths(), cfg.grad_last(), cfg.check_walk(), cfg.check_cot()  # checks
     return cfg, model_cfg
 
 

@@ -6,6 +6,14 @@ A batch is a dict of tensors: tokens [B, L], pos [B, Q] (the position predicting
 answer: the "?" before it), target [B, Q] (the answer token, a target name), depth [B] and walk
 [B, Q, P] (each query's path from its source, for the per-iteration targets: walk_nodes). Query 0
 is the first query of each sample, the metric's (no earlier answer to exclude).
+
+answer_format "path_sep" (the chain-of-thought side of the cost comparison, README "Cost: a
+looped walk against chain of thought"): each answer is the queried path with its nodes joined by
+">", a_1 > a_2 > ... > t (the generator's dfs_sep at branching 1, 2d - 1 tokens), then ";" (or
+<eos> after the last query). Samples then grow with depth and a batch is padded at the end; pos is
+still the "?", target the final node t, and lm_pos / lm_tgt [B, N] list every answer token and end
+token with the position predicting it (padding: position 0, target -100; direct batches have them
+too, the answer and its end token, unused).
 """
 import dataclasses
 
@@ -15,11 +23,12 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from ..dataset_generation.config import TaskConfig
 from ..dataset_generation.generate import make_batch, make_sample
-from ..dataset_generation.vocab import NODE_POOL
+from ..dataset_generation.vocab import NODE_POOL, PAD
 from ..diagnostics.edge_isolation import edge_mask
 
 EVAL_SEED = 12345        # held-out sets: split "eval", this seed, stream = the depth, indices 0 ... N - 1
 N_NAMESPACE = 7001       # first word of the seed of each step's iteration count
+ANSWER_FORMATS = {"direct": "direct", "path_sep": "dfs_sep"}  # ours -> the generator's
 
 
 @dataclasses.dataclass
@@ -30,6 +39,13 @@ class ExtrapData:
     branching: int = 1
     edge_order: str = "random"    # random | reverse (each chain's edges after their successors, chains interleaved)
     self_loops: bool = False      # an edge "t > t" on every target (counted in E)
+    answer_format: str = "direct"  # direct (the target) | path_sep (a_1 > ... > t: chain of thought; branching 1)
+
+    def __post_init__(self):
+        if self.answer_format not in ANSWER_FORMATS:
+            raise ValueError(f"answer_format must be one of {sorted(ANSWER_FORMATS)}, got {self.answer_format!r}")
+        if self.answer_format == "path_sep" and self.branching != 1:
+            raise ValueError("answer_format path_sep needs branching 1 (the path is then the only branch)")
 
     def task(self, depth) -> TaskConfig:
         """The generator config: depth an int (one depth) or (lo, hi) (uniform over lo ... hi per sample)."""
@@ -38,7 +54,8 @@ class ExtrapData:
         return TaskConfig.from_dict(dict(
             name=name, targets_mode="fixed", num_queries=self.num_queries, num_targets=self.num_targets,
             depth=spec, branching=self.branching, total_edges=self.edges, edge_order=self.edge_order,
-            answer_format="direct", pool_size=NODE_POOL, uniform_shape=True, target_self_loops=self.self_loops))
+            answer_format=ANSWER_FORMATS[self.answer_format], pool_size=NODE_POOL, uniform_shape=True,
+            target_self_loops=self.self_loops))
 
     def max_depth(self) -> int:
         """The deepest graphs the edge budget holds (T components of that depth, and T self-loops)."""
@@ -47,21 +64,33 @@ class ExtrapData:
 
 
 def encode(samples) -> dict:
-    """Samples (generate.Sample, direct answers) as a batch dict; they must have the same length."""
-    lengths = {len(s) for s in samples}
-    if len(lengths) != 1:
-        raise ValueError(f"samples of different lengths {sorted(lengths)}: the edge count must be fixed")
+    """Samples (generate.Sample) as a batch dict. Direct answers: the samples must have the same
+    length (the edge count is fixed). Longer answers (path_sep): padded at the end with <pad>. Every
+    batch has lm_pos / lm_tgt (module docstring); the direct loss doesn't read them."""
     if len({len(s.queries) for s in samples}) != 1:
         raise ValueError("samples with different numbers of queries")
-    tokens = np.stack([s.tokens for s in samples]).astype(np.int64)
+    direct = all(q["answer_end"] - q["answer_start"] == 1 for s in samples for q in s.queries)
+    lengths = {len(s) for s in samples}
+    if direct and len(lengths) != 1:
+        raise ValueError(f"samples of different lengths {sorted(lengths)}: the edge count must be fixed")
+    tokens = np.full((len(samples), max(lengths)), PAD, dtype=np.int64)
+    for i, s in enumerate(samples):
+        tokens[i, :len(s)] = s.tokens
     pos = np.asarray([[q["answer_start"] - 1 for q in s.queries] for s in samples], dtype=np.int64)
-    target = np.take_along_axis(tokens, pos + 1, axis=1)
-    for s in samples:
-        for q in s.queries:
-            assert q["answer_end"] - q["answer_start"] == 1, "direct answers only"
+    last = np.asarray([[q["answer_end"] - 1 for q in s.queries] for s in samples], dtype=np.int64)
+    target = np.take_along_axis(tokens, last, axis=1)  # the answer's last token: the target
     depth = np.asarray([s.queries[0]["depth"] for s in samples], dtype=np.int64)
+    # every answer token and the end token after it, each with the position predicting it (cot_loss)
+    rows = [[p for q in s.queries for p in range(q["answer_start"] - 1, q["answer_end"])] for s in samples]
+    N = max(len(r) for r in rows)
+    lm_pos = np.zeros((len(samples), N), dtype=np.int64)
+    lm_tgt = np.full((len(samples), N), -100, dtype=np.int64)
+    for i, r in enumerate(rows):
+        lm_pos[i, :len(r)] = r
+        lm_tgt[i, :len(r)] = tokens[i, np.asarray(r) + 1]
     return {"tokens": torch.from_numpy(tokens), "pos": torch.from_numpy(pos), "target": torch.from_numpy(target),
-            "depth": torch.from_numpy(depth), "walk": torch.from_numpy(walk_nodes(samples))}
+            "depth": torch.from_numpy(depth), "walk": torch.from_numpy(walk_nodes(samples)),
+            "lm_pos": torch.from_numpy(lm_pos), "lm_tgt": torch.from_numpy(lm_tgt)}
 
 
 def walk_nodes(samples) -> np.ndarray:
