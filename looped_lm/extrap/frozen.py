@@ -121,11 +121,13 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1):
 
 
 def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, readout=None, attn_mask=None,
-                   handoff: str = "latent", teacher=None, keep: dict = None) -> torch.Tensor:
+                   handoff: str = "latent", teacher=None, keep: dict = None, inject_perm=None) -> torch.Tensor:
     """n iterations with frozen context (module docstring); readout(k, h_k) after every iteration
     k = 1 ... n, h_k [B, Q, W] the final-norm hidden states at the query positions (pos [B, Q]).
     Returns h_n. keep: a dict that receives the kept keys and values ("core", "coda": per layer)
-    and the query states ("states": s_1 ... s_n)."""
+    and the query states ("states": s_1 ... s_n). inject_perm [B] (a diagnostic, handoff_diag.py):
+    from iteration 2 on, sample i's queries are injected with sample inject_perm[i]'s e; the context
+    and the handoff stay sample i's own."""
     c = model.config
     if c.positions != "rope":
         raise ValueError("frozen context supports rotary positions only")
@@ -153,6 +155,8 @@ def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, reado
     if n > 1:
         ctx = context_mask(B, S, qpos, attn_mask)
         cos_q, sin_q, e_q = cos[qpos], sin[qpos], e[:, qpos]
+        if inject_perm is not None:
+            e_q = e_q[inject_perm]
         scale = rms(s).detach()
         for k in range(2, n + 1):
             v = handoff_vector(model, handoff, s, h, scale, teacher, k - 1)

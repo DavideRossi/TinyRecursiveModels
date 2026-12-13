@@ -25,6 +25,8 @@ Frozen context with a handoff format (only the queries iterate, each handed a no
   extrapolates like H; two solve only to d = 4–5. Read with the argmax handoff, the same weights
   do as well or better. The two short seeds have a weaker step even when handed the true node.
 - **L-frozen** (the latent state): 0 of 3.
+- **H on its own argmax** (no teacher forcing): 2 of 3, in 2,500 and 6,000 steps. One seed
+  matches H; one has a weaker step; one never learned the second hop.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -37,6 +39,7 @@ extrap/cot.py           chain of thought: the path_sep loss, greedy decoding wit
 extrap/cost.py          a looped walk against chain of thought, per query: python -m looped_lm.extrap.cost
 extrap/frozen.py        frozen context: only the query positions iterate, and their handoff (latent, soft, hard)
 extrap/soft_diag.py     soft-handoff runs read with the argmax handoff, and their soft distribution: python -m looped_lm.extrap.soft_diag
+extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or the injection: python -m looped_lm.extrap.handoff_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -1188,7 +1191,7 @@ minutes per run; one job of 30 minutes for the three.
   the blurred training inputs, or the missing teacher forcing. The control separates teacher
   forcing from the rest.
 
-### Control: H on its own argmax (not submitted)
+### Control: H on its own argmax (2 of 3 passed)
 
 **What it is:** H with one change, `--teacher_forcing false`. The handoff is the embedding of the
 node the query itself decoded (the argmax over the node tokens), in training as at inference.
@@ -1215,6 +1218,95 @@ node the query itself decoded (the argmax over the node tokens), in training as 
   - at the limit in every stage (120,000 steps), about 3.5–4 h.
 - **Total:** 0.5–2.5 GPU-h expected; at most about 12 (3 runs at the limit).
 - The time limit is 5 h, for a run at the limit.
+
+**Result.**
+
+| run | status | stages 1 / 2 / 3 / 4 | steps | wall clock |
+|---|---|---|---|---|
+| `frozen_hardown_s0` | completed | 1,000 / 500 / 500 / 500 | 2,500 | 4.5 min (A100) |
+| `frozen_hardown_s1` | failed at stage 2 (0.125) | 1,000 / failed | 31,000 | 50 min (A100) |
+| `frozen_hardown_s2` | completed | 1,000 / 4,000 / 500 / 500 | 6,000 | 9 min (L40S) |
+
+About 1.1 GPU-h in all. H passed in 2,000–2,500 steps, S in 13,500–25,000.
+
+**s0 matches H.**
+- Complete walks to d = 12; n_start = d + 1 at every depth, and every depth stays solved.
+- The per-step accuracy with the true node handed over is 0.987–0.998, flat across hops.
+- The accuracy is 0.936 at d = 12 (H: 0.941–0.954).
+
+**s2 has a weaker step.**
+- The per-step accuracy is 0.974–0.991, flat across hops.
+- It solves to d = 8 (0.910 there).
+- At d = 9–12 it reaches 0.856–0.876, short of 0.9 by compounding, not by breaking: the walk
+  holds at ≥ 0.9 through 7–8 iterations, and the target, once reached, is held.
+
+**The hop products** match the accuracy within 0.004 (s0) and 0.021 (s2). The hold step is
+0.995–1.000 in both.
+
+**s1: a stuck second hop, as observed.**
+- It reads x and decodes a_1 (0.998). Stage 2's check sat at 0.10–0.14 from step 2,500 to step
+  31,000.
+- With the true a_1 handed over, it decodes a_2 at 0.000 at every d ≥ 3.
+- At the target iteration (k = d + 1) it is at 0.12–0.14, about 1 in 8, the number of listed
+  targets. Handed the target, it reads it back at 0.03–0.04.
+- The loss kept falling slowly (the walk term from 1.25 to 0.63) without moving the check.
+
+**What it says** (3 seeds):
+- **Without teacher forcing the hard format still trains fast when it trains:** 2,500 and 6,000
+  steps, against S's 13,500–25,000. So S's slowness is not the missing teacher forcing. The soft
+  mix and the backpropagation through every iteration remain, and are not separated here.
+- **Teacher forcing buys reliability and precision.** H passed 3 of 3 at about 0.5% error per hop
+  in every seed. The control passed 2 of 3: one seed stuck at the second hop, one with 1–2.5% per
+  hop.
+- **The control and S agree:** training on its own outputs, hard or soft, reaches H's step in 1
+  seed of 3.
+
+### Check: does the control's s1 read the handoff? (no training; not submitted)
+
+**Hypothesis:** s1's step ignores the handoff and works from the injection, which carries x at
+every iteration (W [v ; e], e the prelude's output at the query's `?`, whose context holds `Q x`).
+- Stage 1 is solvable from x alone: the hop and every holding iteration output succ(x) = a_1.
+- So such a step passes stage 1 and fails at the second hop, as s1 did.
+
+**The check** (`handoff_diag.py`), on `frozen_hardown_s1` and, for comparison, `frozen_hard_s0`.
+- **Data:** the grid's held-out sets (d 1–12, n 1–36, 1,000 samples, the first query).
+- **The handoff:** the true path node at every iteration (teacher forcing, as `walk_tf`). After
+  iteration k ≥ 2 the handed node is a_{k−2}, and its successor a_{k−1} (the target from
+  k = d + 1 on).
+- **Each decode** (the argmax over the vocabulary) counts in the first category it matches.
+
+**(1) The sample's own injection:**
+- the handed node's successor;
+- a_1 (= succ(x));
+- x;
+- a listed target;
+- anything else.
+
+The successor's fraction is the grid's `walk_tf`.
+
+**(2) The injection of another sample.**
+- The query's e comes from the next sample in the batch, of the same depth, from iteration 2 on.
+- The context and the handoff stay the sample's own.
+- Categories:
+  - the handed node's successor (the decode follows the handoff);
+  - a_1;
+  - the other sample's a_1 and x (it follows the injection);
+  - x;
+  - a listed target;
+  - anything else.
+
+**Reported:** per depth, the hops k = 2 … d + 1 one row each, then holding (k = d + 2 … 36) as
+the mean.
+
+**Reading:**
+- **If the hypothesis holds,** in s1 under (1) the decodes past k = 2 are mostly a_1. Under (2)
+  they move to the other sample's a_1 (or x, or anything else, if succ(x′) can't be read
+  outside x′'s own graph).
+- **H s0 should follow the handoff in both:** the successor near its `walk_tf`, with little
+  change under (2).
+
+**Cost:** per depth and run, two teacher-forced passes to n = 36 over 1,000 samples. A few minutes
+for both runs; one job of 20 minutes.
 
 ## Commands
 
@@ -1403,6 +1495,17 @@ done
 python -m looped_lm.extrap.grid report checkpoints/extrap/frozen_hardown_s? --cells
 ```
 
+The check of the control's s1, with H s0 for comparison, into `checkpoints/extrap/handoff_diag.json`
+(the tables in the log; `--report` prints them again from the JSON):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_handoff_diag --time=00:20:00 slurm/extrap.sbatch handoff_diag \
+    checkpoints/extrap/frozen_hardown_s1 checkpoints/extrap/frozen_hard_s0 \
+    --out checkpoints/extrap/handoff_diag.json
+python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 checkpoints/extrap/frozen_hard_s0 \
+    --out checkpoints/extrap/handoff_diag.json --report
+```
+
 ## Tests
 
 `python tests/looped_lm/test_extrap.py` (CPU, about 2 minutes). It covers:
@@ -1497,5 +1600,9 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/frozen_hardown_s? --ce
   - `soft_diag.py` on the tiny soft run: the argmax handoff's grid, and per depth and k a soft
     distribution whose categories sum to 1; the categories on a hand-made path (previous, next,
     holding); a run that isn't soft refused;
+  - `handoff_diag.py` on the tiny hard run: with the sample's own injection the successor's
+    fraction is `walk_tf`; every row sums to 1, with the injection swapped too; a soft run refused.
+    The categories take the first match. `inject_perm`: the identity changes nothing; another
+    permutation leaves iteration 1 alone and changes later ones;
   - the refused settings (also teacher forcing off except for the hard handoff), and `walk_diag.py`
     refusing a frozen run.

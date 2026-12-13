@@ -943,12 +943,37 @@ def test_soft_diag_categories():
                                                           "other_target"]
 
 
+def test_handoff_diag_categories_and_inject_perm():
+    """handoff_diag.categorize takes the first matching candidate, then a listed target, then other.
+    frozen_readout's inject_perm: the identity changes nothing; another permutation leaves iteration
+    1 alone and changes later iterations, with the same context and handoff."""
+    from looped_lm.extrap.frozen import frozen_readout
+    from looped_lm.extrap.handoff_diag import categorize
+    pred = torch.tensor([5, 6, 7, 8, 9])
+    cands = [torch.tensor([5, 6, 0, 0, 0]), torch.tensor([5, 0, 7, 0, 0])]
+    targets = torch.tensor([[8, 1]] * 5)
+    assert categorize(pred, cands, targets).tolist() == [0, 0, 1, 2, 3]
+    torch.manual_seed(5)
+    m = LoopedLM(tiny_cfg()).eval()
+    b, mask = _frozen_batch(depth=2, size=3)
+    outs = {}
+    for name, perm in (("none", None), ("id", torch.arange(3)), ("roll", torch.tensor([1, 2, 0]))):
+        hs = []
+        frozen_readout(m, b["tokens"], b["pos"], 3, lambda k, h: hs.append(h), mask, "hard", b["walk"],
+                       inject_perm=perm)
+        outs[name] = hs
+    assert all(torch.equal(a, c) for a, c in zip(outs["none"], outs["id"]))
+    assert torch.equal(outs["none"][0], outs["roll"][0]) and not torch.allclose(outs["none"][1], outs["roll"][1])
+
+
 def test_frozen_training_runs():
     """A tiny run of each handoff with frozen context, mask, self-loops, n_offset 1 and walk
     supervision: checks and grid through the frozen forward; the hard one's grid also has the
     per-step accuracy with the true node (walk_tf) and the hop products (the hold step apart). The
     hard one on its own argmax (teacher_forcing false) trains too. soft_diag reads the soft run: the
-    argmax handoff's grid and the soft distribution by node category (summing to 1). Refused: soft
+    argmax handoff's grid and the soft distribution by node category (summing to 1). handoff_diag
+    reads the hard run: with its own injection the successor's fraction is walk_tf; every row sums
+    to 1, with the injection swapped too; a soft run is refused. Refused: soft
     or hard without frozen context, hard without walk supervision, teacher_forcing false but for the
     hard handoff, frozen context with chain of thought or truncated backpropagation; walk_diag
     refuses a frozen run, soft_diag a run that isn't soft."""
@@ -988,6 +1013,22 @@ def test_frozen_training_runs():
         try:
             soft_diag.main([os.path.join(d, "hard"), "--samples", "6", "--device", "cpu", "--out", sd_out])
             raise AssertionError("soft_diag accepted a hard run")
+        except ValueError:
+            pass
+        from looped_lm.extrap import handoff_diag
+        hd_out = os.path.join(d, "handoff_diag.json")
+        with contextlib.redirect_stdout(io.StringIO()) as hd_log:
+            handoff_diag.main([os.path.join(d, "hard"), "--samples", "8", "--device", "cpu", "--out", hd_out])
+        r, g = json.load(open(hd_out))["runs"][0], json.load(open(os.path.join(d, "hard", "grid.json")))
+        for key in r["own"]:
+            for cond in ("own", "swapped"):
+                assert all(abs(sum(row) - 1) < 1e-9 for row in r[cond][key][1:]) and sum(r[cond][key][0]) == 0
+            # own injection, the true node handed over: the successor's fraction is the grid's walk_tf
+            assert all(abs(row[0] - tf) < 1e-9 for row, tf in zip(r["own"][key][1:], g["walk_tf"][key][1:]))
+        assert "(2) the injection of another sample" in hd_log.getvalue()
+        try:
+            handoff_diag.main([os.path.join(d, "soft"), "--samples", "4", "--device", "cpu", "--out", hd_out])
+            raise AssertionError("handoff_diag accepted a soft run")
         except ValueError:
             pass
         out = io.StringIO()
