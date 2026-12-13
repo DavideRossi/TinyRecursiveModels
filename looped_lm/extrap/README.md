@@ -22,7 +22,8 @@ Frozen context with a handoff format (only the queries iterate, each handed a no
 - **H** (one node embedding, teacher-forced): every stage passed in 3 of 3 seeds, in 2,000–2,500
   steps. Complete walks and n_start = d + 1 to d = 12 (3 × D_train), at 0.94–0.95 there.
 - **S** (a soft mix of node embeddings): 3 of 3 seeds passed, in 13,500–25,000 steps. One seed
-  extrapolates like H; two solve only to d = 4–5.
+  extrapolates like H; two solve only to d = 4–5. Read with the argmax handoff, the same weights
+  do as well or better. The two short seeds have a weaker step even when handed the true node.
 - **L-frozen** (the latent state): 0 of 3.
 
 ```
@@ -1094,7 +1095,7 @@ check (stage limit 30,000).
 - **H against S is not settled.** H is hard and teacher-forced; S is soft and backpropagates
   through every iteration. The two diagnostics below take that apart.
 
-### Diagnostic on the S checkpoints (no training; not submitted)
+### Diagnostic on the S checkpoints (no training)
 
 `soft_diag.py`, on `frozen_soft_s0`, `_s1` and `_s2`: the grid's held-out sets (d 1–12, n 1–36,
 1,000 samples, the first query).
@@ -1130,7 +1131,64 @@ softmax(head(h_k) over the node tokens), the vector the handoff mixes.
 **Cost:** per depth, three passes to n = 36 over 1,000 samples (argmax, true node, soft). A few
 minutes per run; one job of 30 minutes for the three.
 
-### Control: H on its own argmax (not submitted; after the diagnostic)
+**Result** (job log; under 2 minutes on the A100 for the three runs).
+
+**(a) The argmax handoff** (accuracy at n = d + 1, soft → argmax):
+
+| d | s0 | s1 | s2 |
+|---|---|---|---|
+| 1 | 0.998 → 0.998 | 0.981 → 0.980 | 0.975 → 0.976 |
+| 4 | 0.991 → 0.990 | 0.909 → 0.915 | 0.927 → 0.941 |
+| 6 | 0.977 → 0.976 | 0.868 → 0.866 | 0.878 → 0.912 |
+| 8 | 0.974 → 0.979 | 0.817 → 0.823 | 0.851 → 0.896 |
+| 12 | 0.956 → 0.965 | 0.738 → 0.762 | 0.765 → 0.849 |
+
+- **Argmax decoding matches soft or beats it.**
+  - s0 and s1 are within about 0.01 (s1 up to +0.04 at d ≥ 9).
+  - s2 gains up to 0.08 at d = 12. Its walk through goes from 5–6 to 7–8 at d ≥ 8, and it
+    solves to d = 7 instead of 5.
+- **The per-hop accuracy with the true node handed over** (k = 2 … d + 1), flat across depth in
+  each seed:
+  - s0: 0.996–0.999, as H's (0.99–0.998);
+  - s1: 0.973–0.978;
+  - s2: 0.984–0.990.
+- **The hop product** matches the argmax accuracy within about 0.015 at every depth: the hops'
+  errors are close to independent, as in H.
+
+**(b) The soft distribution** (mean mass over the hop iterations k = 2 … d + 1):
+
+| | on the current node | off the path |
+|---|---|---|
+| s0 | 0.96–0.995 | 0.5–3% |
+| s1 | 0.75–0.89 | 10–21% |
+| s2 | 0.80–0.94 | 6–17% |
+
+- **s1 and s2 hand over a blurred vector, also where the argmax is right.**
+  - At s1, d = 12, the samples decoded right put about 0.88 on the current node. This is
+    estimated from the overall mean and the error count.
+  - Already at k = 1, s1 puts 0.934 on x at d = 12, while its argmax reads x right in 993 of
+    1,000.
+  - s0's distribution is sharp.
+- **The errors' mass** (the samples whose argmax at k is not the current node):
+  - over the hops, 73–99% off the path and up to 37% on another listed target;
+  - at most 0.05 on the previous or the next path node, so no stalling and no skipping ahead;
+  - while holding, 30–91% on another listed target.
+- **Caveats:**
+  - **The error columns describe derailed samples, not each step's own error.** The
+    distribution is read on the soft forward itself, so a sample that went wrong at an earlier
+    hop stays among the errors at every later k.
+  - "Off the path" does not tell the nodes of other chains from the rest.
+
+**What it says:**
+- **The format at inference is not what costs:** a clean node embedding does at least as well as
+  the mix. Keeping several candidates buys nothing here.
+- **S's shortfall against H in s1 and s2 is a weaker learned step:** 2.5% and 1.5% error per hop
+  against H's 0.5%, with a soft output that never sharpened.
+- **Why soft training ended there is open.** It could be backpropagation through every iteration,
+  the blurred training inputs, or the missing teacher forcing. The control separates teacher
+  forcing from the rest.
+
+### Control: H on its own argmax (not submitted)
 
 **What it is:** H with one change, `--teacher_forcing false`. The handoff is the embedding of the
 node the query itself decoded (the argmax over the node tokens), in training as at inference.
@@ -1332,7 +1390,7 @@ sbatch -p "${PART:-l40s}" -J extrap_soft_diag --time=00:30:00 slurm/extrap.sbatc
 python -m looped_lm.extrap.soft_diag checkpoints/extrap/frozen_soft_s? --out checkpoints/extrap/soft_diag.json --report
 ```
 
-The control, H on its own argmax (after the diagnostic):
+The control, H on its own argmax:
 
 ```bash
 for s in 0 1 2; do
