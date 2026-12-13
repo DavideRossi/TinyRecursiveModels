@@ -32,7 +32,10 @@ Costs per (model, setting, depth):
 - slopes (per run and setting): the added serial layers, median latency and FLOPs per extra hop,
   (value at depth_max - value at depth 1) / (depth_max - 1): at small depths the constants (prelude,
   coda, the first iteration, the end pass) dominate the absolute values.
-The log ends with both comparisons side by side. Eager mode, bf16 autocast on CUDA, for both. The device name is recorded: the times are its times.
+The log ends with both comparisons side by side. Eager mode, bf16 autocast on CUDA, for both.
+
+Every run's ckpt_latest.pt must exist before anything is measured. The JSON is rewritten after each
+model ("complete": false until the last one), so a later failure keeps the finished models. The device name is recorded: the times are its times.
 """
 import argparse
 import json
@@ -264,20 +267,35 @@ def main(argv=None):
     p.add_argument("--flop_queries", type=int, default=4)
     p.add_argument("--device", default="cuda")
     args = p.parse_args(argv)
+    missing = [os.path.join(r, "ckpt_latest.pt") for r in args.latent + args.cot
+               if not os.path.isfile(os.path.join(r, "ckpt_latest.pt"))]
+    if missing:  # before measuring anything
+        raise SystemExit("missing checkpoints, nothing measured:\n  " + "\n  ".join(missing))
     device = args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu"
     amp = torch.device(device).type == "cuda"
     res = {"device": torch.cuda.get_device_name() if torch.device(device).type == "cuda" else "cpu",
-           "torch": torch.__version__, "args": vars(args),
-           "latent": [latent_report(r, args, device, amp) for r in args.latent],
-           "cot": [cot_report(r, args, device, amp) for r in args.cot]}
-    for r in res["latent"]:
-        r["slopes"] = {k: slopes(r[k], 1, args.depth_max) for k in ("single", "oracle")}
-    for r in res["cot"]:
-        r["slopes"] = {k: slopes(r[k], 1, args.depth_max) for k in ("self_stop", "oracle")}
-    print(side_by_side(res, args.depth_max), flush=True)
+           "torch": torch.__version__, "args": vars(args), "complete": False, "latent": [], "cot": []}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    with open(args.out, "w") as f:
-        json.dump(res, f, indent=1)
+
+    def write():  # after every model, so that a later failure keeps the finished ones
+        tmp = args.out + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(res, f, indent=1)
+        os.replace(tmp, args.out)
+
+    for r in args.latent:
+        row = latent_report(r, args, device, amp)
+        row["slopes"] = {k: slopes(row[k], 1, args.depth_max) for k in ("single", "oracle")}
+        res["latent"].append(row)
+        write()
+    for r in args.cot:
+        row = cot_report(r, args, device, amp)
+        row["slopes"] = {k: slopes(row[k], 1, args.depth_max) for k in ("self_stop", "oracle")}
+        res["cot"].append(row)
+        write()
+    res["complete"] = True
+    write()
+    print(side_by_side(res, args.depth_max), flush=True)
     print(f"wrote {args.out} ({res['device']})", flush=True)
     return res
 

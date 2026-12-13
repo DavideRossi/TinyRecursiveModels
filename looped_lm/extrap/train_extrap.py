@@ -257,14 +257,21 @@ def after_check(state: dict, value: float, step: int, cfg: ExtrapTrainConfig, nu
 def load_init(model: LoopedLM, path: str, model_cfg: ModelConfig) -> None:
     """The model weights of a checkpoint with a "model" and a "model_config" entry (looped_lm.train's,
     e.g. a phase 1 induction run, or this trainer's). The model configs must agree except in n_loops,
-    which only sets the initialization scale here (each call sets its own count)."""
+    which only sets the initialization scale here (each call sets its own count). A model without
+    the injection map W (n_loops = 1: chain of thought) takes every weight but W, which only the loop
+    uses; nothing else may be left out."""
     saved = torch.load(path, map_location="cpu", weights_only=False)
     theirs, ours = dict(saved["model_config"]), model_cfg.to_dict()
     diff = sorted(k for k in set(theirs) | set(ours) if k != "n_loops" and theirs.get(k) != ours.get(k))
     if diff:
         raise ValueError(f"--init_from {path}: model config differs in " +
                          ", ".join(f"{k} ({theirs.get(k)} there, {ours.get(k)} here)" for k in diff))
-    model.load_state_dict(saved["model"])
+    state = dict(saved["model"])
+    if not model_cfg.linear_injection and "inject.weight" in state and "inject.weight" not in model.state_dict():
+        w = state.pop("inject.weight")
+        print(f"--init_from {path}: dropped inject.weight ({w.numel():,} parameters), the injection map: "
+              f"the model built here has none (n_loops = {model_cfg.n_loops})", flush=True)
+    model.load_state_dict(state)
 
 
 def compile_blocks(model: LoopedLM) -> None:

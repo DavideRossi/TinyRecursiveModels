@@ -624,7 +624,9 @@ equal accuracy (both ≥ 0.9 at every depth). Stage A trains no new latent model
 - Both are confirmed on the held-out sets by the measurement job before any cost is read.
 
 **Chain-of-thought side:** the same network at n_loops = 1, a plain stack of 4 layers.
-- **Parameters:** the same 4,854,784; the injection map W (131,072) is unused at n = 1.
+- **Parameters:** 4,723,712, the same weights as the latent model except the injection map W
+  (131,072), which only the loop uses. The run starts from the phase 1 checkpoint without W, and
+  its log says so.
 - **Answer:** the path with its nodes joined by `>`, `a_1 > a_2 > … > t`, then `;` (the
   generator's `dfs_sep` at b = 1, `--answer_format path_sep`).
   - Plain one-node-per-token paths failed in the graph work (the successor at chance, Depth
@@ -875,8 +877,11 @@ done
 ```
 
 Then, once all three have `result.json` with status `completed`, the measurement, in one job so
-that every model runs on the same GPU (it writes `checkpoints/extrap/cost_stageA.json`; the log
-has a line per model and depth):
+that every model runs on the same GPU. It writes `checkpoints/extrap/cost_stageA.json`, and the
+log has a line per model and depth.
+- It refuses to start, measuring nothing, if any run's `ckpt_latest.pt` is missing.
+- It rewrites the JSON after each model (`"complete": false` until the last one), so a later
+  failure keeps the finished models.
 
 ```bash
 sbatch -p "${PART:-l40s}" -J extrap_cost_stageA --time=01:00:00 slurm/extrap.sbatch cost \
@@ -948,8 +953,12 @@ sbatch -p "${PART:-l40s}" -J extrap_cost_stageA --time=01:00:00 slurm/extrap.sba
   - the oracle stop: the prompt's listed targets hold every query's target, and the fitted model
     gives the same path and answer in d passes and 2d − 1 tokens (with and without the cache);
   - a tiny run trains at n = 1 and checks by decoding, with no grid; the mask and walk
-    supervision are refused.
+    supervision are refused;
+  - a run started from a looped checkpoint takes every weight but the injection map, with a log
+    line. A looped model is still refused a checkpoint without the map.
 - **The cost harness:** the prompt cut after the first `?` gives the grid's first-query state,
   with and without the mask; on a tiny latent run and a tiny chain-of-thought run every field is
   written, with each side's serial layers, chain of thought in both settings, and the slopes per
   extra hop (checked on hand-made rows too).
+  - A missing checkpoint is refused before anything is written.
+  - A later failure leaves the finished model in the JSON, marked incomplete.

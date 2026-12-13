@@ -713,6 +713,35 @@ def test_cot_training_run():
                 pass
 
 
+def test_cot_init_from_looped_checkpoint():
+    """A chain-of-thought run (n_loops = 1, no injection map) starts from a looped checkpoint: every
+    weight but inject.weight is taken as is, with a log line; the other way round (a looped model
+    from a checkpoint without W) is still refused."""
+    import contextlib
+    import io
+    with tempfile.TemporaryDirectory() as d:
+        assert train(run_cfg(d, run_name="loop", grid=False), tiny_cfg(), stop_after=1) == {"interrupted_at": 1}
+        ckpt = os.path.join(d, "loop", "ckpt_latest.pt")
+        w0 = torch.load(ckpt, weights_only=False)["model"]
+        assert "inject.weight" in w0
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r = train(run_cfg(d, run_name="cot", answer_format="path_sep", init_from=ckpt, lr=0.0), tiny_cfg(),
+                      stop_after=1)
+        assert r == {"interrupted_at": 1}
+        assert f"dropped inject.weight ({w0['inject.weight'].numel():,} parameters)" in out.getvalue()
+        cot_ckpt = os.path.join(d, "cot", "ckpt_latest.pt")
+        w = torch.load(cot_ckpt, weights_only=False)["model"]
+        assert set(w) == set(w0) - {"inject.weight"} and all(torch.equal(w[k], w0[k]) for k in w)
+        model, _, _, _ = ex_grid.load_run(os.path.join(d, "cot"))
+        assert model.num_params() == LoopedLM(tiny_cfg()).num_params() - w0["inject.weight"].numel()
+        try:
+            train(run_cfg(d, run_name="bad", init_from=cot_ckpt), tiny_cfg(), stop_after=1)
+            raise AssertionError("a looped model was built from a checkpoint without the injection map")
+        except RuntimeError as e:
+            assert "inject.weight" in str(e)
+
+
 def test_cost_harness():
     """The latent side's prompt cut after the first "?" gives the grid's first-query state (with and
     without the mask); cost.main measures a tiny latent run and a tiny chain-of-thought run on CPU
@@ -747,7 +776,24 @@ def test_cost_harness():
             assert c2["serial_layers"] == 4 * c2["passes"] and c2["kv_bytes_kept"] > 0 and c2["flops"] > 0
             assert set(ct["slopes"][setting]) == {"serial_layers", "latency_ms", "flops"}
         assert lat["slopes"]["single"]["serial_layers"] == 0 and lat["slopes"]["oracle"]["serial_layers"] == 0
-        assert r["device"] == "cpu"
+        assert r["device"] == "cpu" and r["complete"] is True
+        small = ["--depth_max", "2", "--samples", "8", "--n_max", "4", "--latency_queries", "2", "--warmup", "1",
+                 "--batches", "4", "--throughput_reps", "1", "--flop_queries", "1", "--device", "cpu"]
+        # a missing checkpoint: refused before anything is measured or written
+        out2 = os.path.join(d, "cost2.json")
+        try:
+            cost.main(["--latent", os.path.join(d, "lat"), "--cot", os.path.join(d, "nope"), "--out", out2] + small)
+            raise AssertionError("a missing checkpoint was accepted")
+        except SystemExit as e:
+            assert "nope" in str(e) and not os.path.exists(out2)
+        # a later failure (a direct-answer run given as chain of thought) keeps the finished latent model
+        try:
+            cost.main(["--latent", os.path.join(d, "lat"), "--cot", os.path.join(d, "lat"), "--out", out2] + small)
+            raise AssertionError("a direct-answer run was measured as chain of thought")
+        except ValueError:
+            pass
+        r2 = json.load(open(out2))
+        assert r2["complete"] is False and len(r2["latent"]) == 1 and r2["cot"] == []
     rows = {"1": {"serial_layers": 6, "flops": 6e9, "latency_ms": {"median": 2.0}},
             "4": {"serial_layers": 12, "flops": 12.3e9, "latency_ms": {"median": 3.5}}}
     s = cost.slopes(rows, 1, 4)

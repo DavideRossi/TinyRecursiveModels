@@ -1,6 +1,6 @@
 """The chain-of-thought side of the cost comparison (README.md, "Cost: a looped walk against chain of
-thought"): the looped LM at n_loops = 1, a plain stack of prelude + core + coda (the same parameters
-as the looped model), trained on path_sep answers (a_1 > a_2 > ... > t, then ";"), and its greedy
+thought"): the looped LM at n_loops = 1, a plain stack of prelude + core + coda (the looped model's
+parameters except the injection map W, which only the loop uses), trained on path_sep answers (a_1 > a_2 > ... > t, then ";"), and its greedy
 decoding.
 
 Decoding (decode): the prompt up to the first query's "?" is run once (the prefill), which predicts
