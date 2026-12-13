@@ -11,7 +11,12 @@ relying on adjacent edges seeing each other; pilot 3 (edge-isolation mask) faile
 (2 seeds) and 4 (1 seed); pilot 4 (per-iteration supervision): 1 of 3 seeds passed every
 stage, the others failed at depth 3 and 4; pilot 5 (a 4-layer core): 1 of 3 seeds passed every
 stage, the others failed at depth 2. Its predictions were not met, and by its stopping rule the
-track is closed.**
+track is closed.** Cost against chain of thought inside the trained range (stage A):
+- Chain of thought trained in 2,000–2,500 steps (3 of 3 seeds).
+- At equal accuracy and batch 1, the loop is faster from d = 2 at one n, and from d = 3 when
+  both sides halt perfectly.
+- Per extra hop, the loop adds 2 serial layers and 2.1 GFLOP; chain of thought adds 4 layers and
+  about 0.02 GFLOP.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -606,7 +611,7 @@ stage 2. The predictions are not met.
 **The track is closed** by the stopping rule stated with the predictions: no further runs. The
 tied-weights control above is left unplanned, since pilot 5 was not positive.
 
-## Cost: a looped walk against chain of thought (stage A, not submitted)
+## Cost: a looped walk against chain of thought (stage A)
 
 Inside the trained range only (depths 1–4, no extrapolation): what each side spends per query at
 equal accuracy (both ≥ 0.9 at every depth). Stage A trains no new latent model.
@@ -744,6 +749,120 @@ GFLOP per query:
 - **Total:** about 1–1.5 GPU-h expected; at most about 4 (three seeds at the limit in every
   stage, 3.5 h, plus the measurement). No bench.
 
+**Stage A result.**
+- **Setup:** one measurement job, every model on one NVIDIA A100 80GB PCIe (torch 2.7.0,
+  `checkpoints/extrap/cost_stageA.json`, 4 minutes).
+- **The first submission of the chain-of-thought runs failed at start:** the strict load refused
+  the phase 1 checkpoint's `inject.weight`. `load_init` now drops it, and the runs were
+  resubmitted.
+- **Latent models confirmed:** n_start per depth 2, 4, 3, 5 (`pilot_p1_s0`) and 2, 3, 4, 5
+  (`pilot4_s1`), as in their grids; n_all = 5 for both.
+- **Accuracy ≥ 0.9 in every cell**, so the comparison is at equal accuracy. The lowest cells:
+  - `pilot4_s1` at d = 4: 0.914;
+  - `pilot_p1_s0`'s oracle n at d = 1 and d = 3: 0.934 and 0.936.
+
+Training cost:
+
+| | supervision | seeds passing | steps per stage | steps to pass | GPU time per run |
+|---|---|---|---|---|---|
+| chain of thought, `cot_s0`–`s2` | every path token and the end token | 3 of 3 | 500 each (stage 2: 1,000 in seeds 1 and 2) | 2,000, 2,500, 2,500 | 2.2 min (A100) |
+| latent `pilot_p1_s0` | the answer only | pilot 2: 0 of 3 | 500, 20,500, 2,000, then 30,000 in stage 4 | did not pass: stage 4's n = d cell at 0.50 | 71 min (L40S) |
+| latent `pilot4_s1` | the answer plus the current node per iteration, with the mask | pilot 4: 1 of 3 | 500, 3,500, 4,500, 10,000 | 18,500 | 45 min (L40S) |
+
+- Every chain-of-thought stage passed at its first check, except stage 2 of seeds 1 and 2
+  (second check).
+- All runs start from the same phase 1 checkpoints (about 8 minutes per seed, L40S), not counted
+  above.
+- The latent times include the checks and the grid; chain of thought has no grid. The GPUs differ
+  (L40S against A100), so the times are not like for like.
+- The other latent seeds: pilot 2 seeds 1 and 2, 106 and 30 min; pilot 4 seeds 0 and 2, 94 and
+  100 min. All four failed.
+
+Main: the latent loop at one n = 5 against chain of thought ending by itself. Latency at batch 1
+in ms, accuracy in brackets; chain of thought gives the range over its three seeds:
+
+| d | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| `pilot_p1_s0`, n = 5 (12 layers) | 10.2 (1.000) | 10.1 (0.991) | 10.2 (0.964) | 10.2 (0.973) |
+| `pilot4_s1`, n = 5 (12 layers) | 10.9 (0.980) | 11.4 (0.960) | 11.5 (0.939) | 12.1 (0.914) |
+| chain of thought, serial layers | 8.0–8.3 | 12.0–12.2 | 15.9–16.2 | 19.7–19.9 |
+| chain of thought, ms | 7.5–7.8 | 11.4–11.9 | 15.2–15.6 | 19.1–20.0 |
+| chain of thought, accuracy | 0.983–0.995 | 0.973–0.986 | 0.959–0.966 | 0.945–0.970 |
+| chain of thought, tokens written | 2.0–2.2 | 4.0–4.1 | 6.0–6.1 | 7.9 |
+
+- Chain of thought is faster at d = 1 only, and about twice as slow at d = 4.
+- At d = 2 the serial layers are equal (12), and the loop is still faster (10.1 against
+  11.4–11.9 ms).
+
+Oracle: both sides halting perfectly. Latency in ms, accuracy in brackets:
+
+| d | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| `pilot_p1_s0` (n = 2, 4, 3, 5) | 5.2 (0.934) | 8.3 (0.992) | 6.9 (0.936) | 10.2 (0.973) |
+| `pilot4_s1` (n = d + 1) | 5.9 (0.988) | 7.5 (0.971) | 9.2 (0.938) | 11.1 (0.914) |
+| chain of thought, ms | 4.1–4.2 | 8.3–8.7 | 12.7 | 16.2–16.9 |
+| chain of thought, accuracy | 0.991–1.000 | 0.981–0.989 | 0.967–0.971 | 0.945–0.970 |
+
+- Chain of thought is faster at d = 1, about equal at d = 2, and slower from d = 3.
+- The oracle stop raises chain of thought's accuracy slightly at d ≤ 3 (e.g. 0.982 → 0.988,
+  `cot_s0` at d = 2). Ending by itself, it writes 1.01–1.09 nodes at d = 1, so it sometimes
+  goes past the target.
+
+Per extra hop, (d = 4 − d = 1) / 3:
+
+| | serial layers | GFLOP | ms at batch 1 |
+|---|---|---|---|
+| latent, one n | 0 | 0 | 0.00 (`pilot_p1_s0`), +0.40 (`pilot4_s1`) |
+| latent, oracle | 2.00 | 2.09 | 1.66 (`pilot_p1_s0`), 1.74 (`pilot4_s1`) |
+| chain of thought, ending by itself | 3.84–3.93 | 0.015–0.022 | 3.77–4.15 |
+| chain of thought, oracle | 3.94–3.97 | 0.018–0.022 | 4.03–4.28 |
+
+- **Serial layers and FLOPs as predicted.**
+  - Latent: 12.34 GFLOP at n = 5.
+  - Chain of thought: 3.98–4.07 GFLOP. Its layer slope is just under 4, since a few depth-4
+    answers stop early (wrong).
+- **Latency per hop:** chain of thought pays about 2.4 times the loop's, more than the 2 times
+  of the layer count. That is about 0.85 ms per layer for the loop and about 1 ms for chain of
+  thought, the sync included.
+- **`pilot4_s1`'s latency rises with depth at a fixed n** (10.9, 11.4, 11.5, 12.1 ms).
+  - Unexplained: likely the mask (the run with the edge-isolation mask), not investigated.
+  - On the L40S (the failed measurement job of Dec 12, latent rows only) the same rows were
+    flat, 4.68–4.70 ms.
+- **Cache:** chain of thought keeps 1.63–1.66 MB per query. The loop keeps none, and 4.88 MB at
+  n = 5 if it went on generating.
+- **Peak memory beyond the weights:**
+  - batch 1: 12.2–12.3 MiB for the loop, 15.6 MiB for chain of thought;
+  - batch 1,024: 4.7–4.8 GiB for the loop, 7.8 GiB for chain of thought.
+
+Throughput at batch 1,024, queries per second:
+
+| | d = 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| `pilot_p1_s0`, n = 5 | 3,262 | 3,264 | 3,257 | 3,259 |
+| `pilot_p1_s0`, oracle | 6,561 | 3,916 | 4,912 | 3,252 |
+| `pilot4_s1`, n = 5 | 2,857 | 2,854 | 2,850 | 2,844 |
+| `pilot4_s1`, oracle | 5,672 | 4,264 | 3,417 | 2,853 |
+| `cot_s0`, ending by itself (oracle) | 5,416 (9,949) | 5,414 (5,372) | 7,029 (7,001) | 6,560 (6,509) |
+| `cot_s1`, ending by itself (oracle) | 5,755 (5,725) | 5,754 (5,720) | 5,752 (5,714) | 5,746 (5,728) |
+| `cot_s2`, ending by itself (oracle) | 7,042 (7,020) | 7,028 (7,022) | 7,039 (6,987) | 7,044 (7,016) |
+
+**Caveats:**
+- **Chain of thought's throughput is a lower bound (static batching).**
+  - A batch decodes until every row has ended, so one long or unended answer keeps the whole
+    batch going, up to `max_nodes` = depth_max + 4 = 8 nodes.
+  - Hence `cot_s1` and `cot_s2` are flat at every depth, in both settings, and `cot_s0` is
+    faster at d = 3 than at d = 1.
+  - Only `cot_s0`'s oracle at d = 1, where every row ends after the prefill, reaches 9,949.
+  - The measured 1.7–2.2 times the loop's throughput at n = 5 depends on that cap. It is not the
+    3 times of the FLOPs.
+  - No per-row early exit was measured.
+- **The batch-1 latencies belong to this machine.**
+  - In eager mode at batch 1 the time is mostly kernel launches and host overhead.
+  - The failed job of Dec 12 measured the same latent rows on an L40S at 4.0 ms (`pilot_p1_s0`,
+    n = 5), against 10.2 ms here.
+  - Comparisons within this job hold. The absolute ms and the ms per hop do not transfer; the
+    layer and FLOP slopes do.
+
 **Stage B** (only if asked after stage A): new latent seeds (`--n_offset 2`, a 60,000-step
 stage limit, 6 seeds), keeping the first 3 that pass by seed index, with the pass rate reported.
 
@@ -863,7 +982,7 @@ for s in 0 1 2; do
 done
 ```
 
-Cost stage A (not submitted). The chain-of-thought runs from the phase 1 checkpoints of pilot 2,
+Cost stage A. The chain-of-thought runs from the phase 1 checkpoints of pilot 2,
 with an optional bench first:
 
 ```bash
