@@ -18,6 +18,13 @@ track is closed.** Cost against chain of thought inside the trained range (stage
 - Per extra hop, the loop adds 2 serial layers and 2.1 GFLOP; chain of thought adds 4 layers and
   about 0.02 GFLOP.
 
+Frozen context with a handoff format (only the queries iterate, each handed a node format):
+- **H** (one node embedding, teacher-forced): every stage passed in 3 of 3 seeds, in 2,000–2,500
+  steps. Complete walks and n_start = d + 1 to d = 12 (3 × D_train), at 0.94–0.95 there.
+- **S** (a soft mix of node embeddings): 3 of 3 seeds passed, in 13,500–25,000 steps. One seed
+  extrapolates like H; two solve only to d = 4–5.
+- **L-frozen** (the latent state): 0 of 3.
+
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
 extrap/train_extrap.py  training of one run: python -m looped_lm.extrap.train_extrap
@@ -28,6 +35,7 @@ extrap/walk_diag.py     decode identity per iteration, and the clock test: pytho
 extrap/cot.py           chain of thought: the path_sep loss, greedy decoding with a KV cache
 extrap/cost.py          a looped walk against chain of thought, per query: python -m looped_lm.extrap.cost
 extrap/frozen.py        frozen context: only the query positions iterate, and their handoff (latent, soft, hard)
+extrap/soft_diag.py     soft-handoff runs read with the argmax handoff, and their soft distribution: python -m looped_lm.extrap.soft_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -867,7 +875,7 @@ Throughput at batch 1,024, queries per second:
 **Stage B** (only if asked after stage A): new latent seeds (`--n_offset 2`, a 60,000-step
 stage limit, 6 seeds), keeping the first 3 that pass by seed index, with the pass rate reported.
 
-## Frozen context and a handoff format (not submitted)
+## Frozen context and a handoff format (H 3 of 3, S 3 of 3, L-frozen 0 of 3)
 
 **Question.** Chain of thought hands each step a standard input, the token it wrote. Does giving
 the loop's step such a format make it train like chain of thought and extrapolate? And does a
@@ -923,6 +931,9 @@ reference for L with an iterating context.
     iterations 1 … d + 1 (reading x, then the d hops).
   - It also shows the accuracy at n = 36 against the product over every iteration, holding
     included (`grid.py report`, and `hop_products` in the grid's summary).
+  - **Replaced after the runs:** the product to n = 36 counts the hold step's failures up to 35
+    times. That step is the same computation at every holding iteration (the target handed over,
+    the target read). The report now gives the hold step's accuracy apart (Result).
 - **S and L-frozen:** reported as measured, against H and pilot 4.
 - **H trained on its own argmax** (no teacher forcing) is not planned. It runs only if S falls
   short of H.
@@ -982,6 +993,171 @@ reference for L with an iterating context.
   18,500–47,000 steps, about 15–50 minutes.
 - **At the limit in every stage** (120,000 steps): about 2.2 h with the checks and the grid.
 - **Total:** about 4 GPU-h expected; at most about 20 (9 runs at the limit).
+
+### Result
+
+**Training.** All runs on the A100 except `frozen_soft_s2` (L40S). Steps per stage at the passing
+check (stage limit 30,000).
+
+| run | status | stages 1 / 2 / 3 / 4 | steps | wall clock | ms per step, last stage |
+|---|---|---|---|---|---|
+| `frozen_hard_s0` | completed | 500 / 500 / 500 / 500 | 2,000 | 4 min | 113 |
+| `frozen_hard_s1` | completed | 1,000 / 500 / 500 / 500 | 2,500 | 4 min | 113 |
+| `frozen_hard_s2` | completed | 1,000 / 500 / 500 / 500 | 2,500 | 4 min | 113 |
+| `frozen_soft_s0` | completed | 500 / 17,500 / 6,500 / 500 | 25,000 | 38 min | 118 |
+| `frozen_soft_s1` | completed | 1,000 / 11,000 / 3,000 / 2,500 | 17,500 | 27 min | 112 |
+| `frozen_soft_s2` | completed | 1,000 / 8,500 / 1,500 / 2,500 | 13,500 | 20 min (L40S) | 99 |
+| `frozen_latent_s0` | failed at stage 3 (0.10) | 500 / 28,500 / failed | 59,000 | 91 min | 100 |
+| `frozen_latent_s1` | failed at stage 3 (0.11) | 500 / 5,500 / failed | 36,000 | 62 min | 105 |
+| `frozen_latent_s2` | failed at stage 2 (0.11) | 500 / failed | 30,500 | 44 min | 85 |
+
+- **The step cost 85–118 ms, against the 35–50 ms estimated.** Not investigated; the uncompiled
+  full pass with the explicit mask is the likely part.
+- **About 4.9 GPU-h in all:** L 3.3, S 1.4, H 0.2.
+- **For comparison:**
+  - chain of thought passed in 2,000–2,500 steps (3 of 3);
+  - pilot 4 (L with an iterating context) passed in 18,500 steps in 1 of 3 seeds.
+
+**H against its prediction: met.**
+- Every stage passed within 1,000 steps of entering it, in 3 of 3 seeds.
+- Complete walks at every depth to 12, not only to 8: `walk through k` = 36 at every depth and
+  seed. The walk reaches the target at iteration d + 1 and holds it to n = 36.
+- n_start = d + 1 at every depth (slope 1.00 in all three ranges), and every depth stays solved
+  to n = 36.
+
+**H: the accuracy against the product of its per-step accuracies** (seeds 0 / 1 / 2).
+- The per-step accuracies are measured with the true node handed over (`walk_tf`).
+- The hold step is the true-node step at the target, k = d + 2 … 36. Its mean and its lowest are
+  equal at every depth and seed: it gives the same prediction at every holding iteration.
+
+| d | accuracy at n = d + 1 | product, k = 1 … d + 1 | hold step |
+|---|---|---|---|
+| 1 | 0.999 / 0.995 / 0.997 | 0.999 / 0.995 / 0.997 | 0.998 / 1.000 / 0.998 |
+| 2 | 0.988 / 0.992 / 0.991 | 0.988 / 0.992 / 0.990 | 0.999 / 1.000 / 0.999 |
+| 3 | 0.988 / 0.989 / 0.987 | 0.988 / 0.989 / 0.987 | 1.000 / 1.000 / 0.999 |
+| 4 | 0.974 / 0.971 / 0.974 | 0.974 / 0.971 / 0.974 | 1.000 / 0.999 / 0.998 |
+| 5 | 0.981 / 0.986 / 0.971 | 0.981 / 0.985 / 0.970 | 1.000 / 1.000 / 0.999 |
+| 6 | 0.956 / 0.978 / 0.971 | 0.955 / 0.978 / 0.970 | 1.000 / 0.999 / 0.999 |
+| 7 | 0.978 / 0.962 / 0.975 | 0.976 / 0.963 / 0.975 | 1.000 / 1.000 / 0.999 |
+| 8 | 0.964 / 0.974 / 0.966 | 0.964 / 0.974 / 0.962 | 0.999 / 1.000 / 1.000 |
+| 9 | 0.966 / 0.965 / 0.961 | 0.966 / 0.962 / 0.960 | 1.000 / 0.999 / 0.999 |
+| 10 | 0.942 / 0.962 / 0.950 | 0.940 / 0.961 / 0.949 | 0.999 / 1.000 / 1.000 |
+| 11 | 0.938 / 0.945 / 0.962 | 0.937 / 0.944 / 0.956 | 1.000 / 0.998 / 0.997 |
+| 12 | 0.949 / 0.941 / 0.954 | 0.946 / 0.940 / 0.953 | 1.000 / 1.000 / 0.998 |
+
+- **The product matches the accuracy within 0.006 at every depth and seed.** The hops' errors
+  are close to independent within a sample.
+- Each step is right at about 0.99–0.998, so depth costs about 0.5% per hop.
+- The accuracy at n = 36 is within 0.003 of the accuracy at n = d + 1, as the hold step predicts.
+
+**S** (accuracy at n = d + 1, then `walk through k`; seeds 0 / 1 / 2):
+
+| d | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| s0 | 0.998 | 0.997 | 0.997 | 0.991 | 0.989 | 0.977 | 0.976 | 0.974 | 0.968 | 0.967 | 0.962 | 0.956 |
+| s1 | 0.981 | 0.956 | 0.931 | 0.909 | 0.882 | 0.868 | 0.837 | 0.817 | 0.782 | 0.763 | 0.744 | 0.738 |
+| s2 | 0.975 | 0.972 | 0.941 | 0.927 | 0.915 | 0.878 | 0.874 | 0.851 | 0.845 | 0.808 | 0.772 | 0.765 |
+| walk through, s0 | 36 | 36 | 36 | 36 | 36 | 36 | 36 | 36 | 36 | 36 | 36 | 36 |
+| walk through, s1 | 36 | 36 | 36 | 36 | 5 | 5 | 4 | 4 | 4 | 5 | 5 | 5 |
+| walk through, s2 | 36 | 36 | 36 | 36 | 36 | 5 | 6 | 5 | 6 | 5 | 5 | 6 |
+
+- **s0 extrapolates like H:**
+  - n_start = d + 1 at every depth, stays solved, and the walk is complete to d = 12;
+  - about 0.995 per hop (the ratio of successive current-node accuracies).
+- **s1 and s2 lose about 2–3% per hop** (ratios 0.97–0.98).
+  - They solve up to d = 4 (s1) and d = 5 (s2), each from n = d + 1, and stay solved.
+  - Deeper, the walk falls below 0.9 after 4–6 iterations. The answer is still read at n = d + 1
+    (its best n), and is 0.74–0.77 at d = 12.
+- At each depth, the accuracy at n = 36 is within 0.02 of the accuracy at n = d + 1.
+
+**L-frozen:**
+- **s0** walks x, a_1, a_2, then never a_3. d = 1–2 are solved from n = d + 1; d ≥ 3 is at chance
+  (0.10–0.14; walk through 3). Stage 3 sat at 0.10 for 30,000 steps.
+- **s2** never decodes a_2. d = 1 is solved; d ≥ 2 is at chance (walk through 2).
+- **s1 diverged, as observed (not investigated).**
+  - It passed stage 2 at step 6,000.
+  - At the stage 3 check of step 7,500 it was at 0.95 / 0.92 / 0.84 (d = 1 / 2 / 3).
+  - Between steps 7,500 and 9,000 the training loss rose from 0.6 to 3.4. From the check at step
+    10,000 on, every depth was at chance, d = 1 included.
+  - No recovery: the loss was still 2.8 at step 36,000.
+  - Its final grid is at chance at every depth at n = d + 1, below it at n = 36 (0.01–0.02). Walk
+    through 1: x is read, a_1 never.
+- **Against pilot 4** (L with an iterating context, 1 of 3, the others failing at depth 3 and 4):
+  L-frozen did worse. It differs in frozen context, the rescaling and the target-list route.
+
+**What it says:**
+- The step's format decides training here, under frozen context.
+  - Handed one node embedding (teacher-forced), the loop trains as fast as chain of thought.
+  - It walks one hop per iteration, to 3 × D_train, its errors independent and about 0.5% per hop.
+- **S passes every stage, but 5–12× slower than H.** Its per-hop error, and so its reach, varies
+  by seed.
+- **H against S is not settled.** H is hard and teacher-forced; S is soft and backpropagates
+  through every iteration. The two diagnostics below take that apart.
+
+### Diagnostic on the S checkpoints (no training; not submitted)
+
+`soft_diag.py`, on `frozen_soft_s0`, `_s1` and `_s2`: the grid's held-out sets (d 1–12, n 1–36,
+1,000 samples, the first query).
+
+**(a) The argmax handoff at inference** (the same weights; the argmax node's embedding handed
+over, rescaled as in training).
+- Per depth: the accuracy at every n, the current-node accuracy (`walk through k`), and the
+  per-step accuracy with the true node handed over (`walk_tf`, as H's).
+- The report sets beside S's own soft grid: the accuracy at n = d + 1, the walk through, the mean
+  per-hop accuracy (k = 2 … d + 1), the hop product, and the hold step.
+- **H's numbers** are in the table above.
+- **What it separates:**
+  - If argmax decoding matches or beats soft, the weights hold the one-hop step and the mixing
+    is what costs (s1, s2).
+  - If it is worse, S relies on the candidates the mix keeps.
+
+**(b) The soft distribution at the query** after every iteration k of the soft forward:
+softmax(head(h_k) over the node tokens), the vector the handoff mixes.
+- With j = min(k − 1, d), the current node's index on the path a_0 = x, …, a_d = the target, the
+  mass is split into categories. Each node counts once, in this order:
+  - the current node a_j;
+  - the previous path node a_{j−1};
+  - the next path node a_{j+1};
+  - another path node (added, so that the categories cover every node);
+  - another listed target (the target list without a_d);
+  - off the path.
+- **Reported per depth and k:**
+  - k = 1 … d + 1;
+  - holding, k = d + 2 … 36, as their mean.
+- **Means over every sample, and over the errors** (the samples whose argmax at k is not the
+  current node), with their count.
+
+**Cost:** per depth, three passes to n = 36 over 1,000 samples (argmax, true node, soft). A few
+minutes per run; one job of 30 minutes for the three.
+
+### Control: H on its own argmax (not submitted; after the diagnostic)
+
+**What it is:** H with one change, `--teacher_forcing false`. The handoff is the embedding of the
+node the query itself decoded (the argmax over the node tokens), in training as at inference.
+- **No gradient through the handoff:** the embedding is detached.
+- **Each iteration's loss reaches the weights** through that iteration and the context's keys and
+  values, not through earlier iterations.
+- **Unchanged from H:** frozen context, the rescaling, walk supervision (still the per-iteration
+  loss), the curriculum, the checks and the grid (with `walk_tf` and the hop products), and 3
+  seeds from the same phase 1 checkpoints.
+
+**Against H and S:**
+- **Against H**, it removes teacher forcing: it trains on its own errors, as at inference.
+- **Against S**, the handoff is hard, with no gradient across iterations.
+- **One more difference from H.** H's teacher embedding is not detached, so H's walk loss also
+  trains the embedding rows of the nodes handed over. Here nothing reaches the embedding through
+  the handoff.
+
+**Sizes:** as H. 4,854,784 parameters; batch 128; stages 1–4 at counts D + 1 … 2D + 1; a
+30,000-step stage limit; the grid twice per depth.
+
+**Cost** (from the measured step time, about 113 ms on the A100):
+- **Per run:**
+  - if it trains like H (about 2,500 steps), about 10 minutes with the checks and the grid;
+  - like S (13,500–25,000 steps), 25–50 minutes;
+  - at the limit in every stage (120,000 steps), about 3.5–4 h.
+- **Total:** 0.5–2.5 GPU-h expected; at most about 12 (3 runs at the limit).
+- The time limit is 5 h, for a run at the limit.
 
 ## Commands
 
@@ -1147,6 +1323,29 @@ The report, with the hard handoff's accuracy against the product of its per-step
 python -m looped_lm.extrap.grid report checkpoints/extrap/frozen_*_s? --cells
 ```
 
+The diagnostic on the S checkpoints, (a) and (b), into `checkpoints/extrap/soft_diag.json` (the
+tables in the log; `--report` prints them again from the JSON):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_soft_diag --time=00:30:00 slurm/extrap.sbatch soft_diag \
+    checkpoints/extrap/frozen_soft_s0 checkpoints/extrap/frozen_soft_s1 checkpoints/extrap/frozen_soft_s2 \
+    --out checkpoints/extrap/soft_diag.json
+python -m looped_lm.extrap.soft_diag checkpoints/extrap/frozen_soft_s? --out checkpoints/extrap/soft_diag.json --report
+```
+
+The control, H on its own argmax (after the diagnostic):
+
+```bash
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_frozen_hardown_s$s --time=05:00:00 slurm/extrap.sbatch train_extrap \
+        --preset pilot --run_name frozen_hardown_s$s --seed $s \
+        --n_offset 1 --self_loops true --edge_isolation true --walk_supervision true \
+        --frozen_context true --handoff hard --teacher_forcing false \
+        --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+done
+python -m looped_lm.extrap.grid report checkpoints/extrap/frozen_hardown_s? --cells
+```
+
 ## Tests
 
 `python tests/looped_lm/test_extrap.py` (CPU, about 2 minutes). It covers:
@@ -1229,10 +1428,17 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/frozen_*_s? --cells
     iteration k depends only on the node handed to it;
   - the loss of a late iteration has a gradient on the context's kept keys and values;
   - the handoff vectors: latent (s_1 unchanged at iteration 2), soft (the probability-weighted
-    node embedding at the RMS of s_1, with a gradient through the softmax), hard (the teacher's or
-    the argmax node's embedding);
+    node embedding at the RMS of s_1, with a gradient through the softmax), hard (the teacher's
+    embedding, with a gradient, or the argmax node's, detached);
   - a small model trained with the hard handoff on one batch walks to the target by iteration
     d + 1 on its own argmax and holds it;
+  - without teacher forcing the walk loss is the one of the forward on its own argmax;
   - a tiny run of each handoff (and an answer-only one) trains, checks and writes the grid; the
-    hard one's grid has `walk_tf` and the hop products, and the report prints them;
-  - the refused settings, and `walk_diag.py` refusing a frozen run.
+    hard one's grid has `walk_tf` and the hop products with the hold step apart, and the report
+    prints them;
+  - a tiny run of the hard handoff on its own argmax trains and writes `walk_tf`;
+  - `soft_diag.py` on the tiny soft run: the argmax handoff's grid, and per depth and k a soft
+    distribution whose categories sum to 1; the categories on a hand-made path (previous, next,
+    holding); a run that isn't soft refused;
+  - the refused settings (also teacher forcing off except for the hard handoff), and `walk_diag.py`
+    refusing a frozen run.

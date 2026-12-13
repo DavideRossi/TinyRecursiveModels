@@ -21,7 +21,9 @@ Runs with frozen context (frozen.py) are read through the frozen forward with th
 the hard handoff the grid also holds walk_tf, the current-node accuracy with the true node handed
 over at every iteration: the per-step accuracy. The summary then sets, per depth, the accuracy at
 n = d + 1 next to the product of the per-step accuracies of iterations 1 ... d + 1 (reading x,
-then the d hops), and the accuracy at n_max next to the product over every iteration.
+then the d hops), and, apart, the hold step: the per-step accuracy at k = d + 2 ... n_max, the
+target handed over and read back (its mean and its lowest). The hold step is the same computation at
+every such k, so a product over it would count one failure many times.
 """
 import argparse
 import json
@@ -106,13 +108,16 @@ def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, 
 
 def hop_products(first: dict, walk_tf: dict) -> dict:
     """Per depth d: the accuracy at n = d + 1 and the product of the per-step accuracies (walk_tf) of
-    iterations 1 ... d + 1; the accuracy at n_max and the product over every iteration."""
+    iterations 1 ... d + 1; the hold step's accuracy (walk_tf at k = d + 2 ... n_max: the target handed
+    over, the target read), its mean and lowest (None if n_max < d + 2)."""
     out = {}
     for key, accs in first.items():
         d, tf = int(key), walk_tf[key]
+        hold = tf[d + 1:]
         out[key] = {"acc_at_d_plus_1": accs[d] if d < len(accs) else None,
                     "product_to_d_plus_1": float(np.prod(tf[:d + 1])) if d < len(tf) else None,
-                    "acc_at_n_max": accs[-1], "product_to_n_max": float(np.prod(tf))}
+                    "hold_mean": float(np.mean(hold)) if hold else None,
+                    "hold_min": float(min(hold)) if hold else None}
     return out
 
 
@@ -219,11 +224,12 @@ def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.
     if "walk_tf" in g:
         hp = hop_products(g["first"], g["walk_tf"])
         print("\nhard handoff: accuracy against the product of the per-step accuracies (true node handed over)\n")
-        print("| d | acc at n = d + 1 | product, k = 1 ... d + 1 | acc at n_max | product, k = 1 ... n_max |")
+        print("| d | acc at n = d + 1 | product, k = 1 ... d + 1 | hold step, mean over k = d + 2 ... n_max "
+              "| hold step, lowest |")
         print("|---|---|---|---|---|")
         for d, r in hp.items():
             f = [("-" if x is None else f"{x:.3f}") for x in
-                 (r["acc_at_d_plus_1"], r["product_to_d_plus_1"], r["acc_at_n_max"], r["product_to_n_max"])]
+                 (r["acc_at_d_plus_1"], r["product_to_d_plus_1"], r["hold_mean"], r["hold_min"])]
             print(f"| {d} | " + " | ".join(f) + " |")
     if cells:
         n_max = g["n_max"]

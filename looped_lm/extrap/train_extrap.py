@@ -13,6 +13,8 @@
     ... --frozen_context true --handoff latent|soft|hard   (frozen.py: from iteration 2 on only the query
         positions iterate, over the context computed once; the query hands on its state, a soft mix of
         node embeddings, or one node embedding; training, checks and grid alike)
+    ... --handoff hard --teacher_forcing false   (the hard handoff on its own argmax in training too,
+        with no gradient through the handed-over embedding)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -89,6 +91,8 @@ class ExtrapTrainConfig:
     #                                      the loss on every answer token, the check by greedy decoding
     frozen_context: bool = False         # from iteration 2 on only the query positions iterate (frozen.py)
     handoff: str = "latent"              # latent | soft | hard: what the query passes on (frozen context only)
+    teacher_forcing: bool = True         # hard handoff in training: the true current node (true) or its own
+    #                                      argmax, with no gradient through the handoff (false)
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -161,12 +165,16 @@ class ExtrapTrainConfig:
 
     def check_frozen(self) -> None:
         """frozen_context (frozen.py) needs full backpropagation and refuses chain of thought; the soft
-        and hard handoffs need frozen context, and the hard one walk supervision (its teacher)."""
+        and hard handoffs need frozen context, and the hard one walk supervision (its teacher, and the
+        per-iteration loss); teacher_forcing false needs the hard handoff."""
         if self.handoff not in HANDOFFS:
             raise ValueError(f"handoff must be one of {HANDOFFS}, got {self.handoff!r}")
         if not self.frozen_context:
             if self.handoff != "latent":
                 raise ValueError(f"handoff {self.handoff} needs frozen_context true")
+        if not self.teacher_forcing and (self.handoff != "hard" or not self.frozen_context):
+            raise ValueError("teacher_forcing false needs frozen_context true and handoff hard")
+        if not self.frozen_context:
             return
         problems = [s for bad, s in ((self.bptt != "full", "bptt full"), (self.cot, "answer_format direct"),
                                      (self.handoff == "hard" and not self.walk_supervision,
@@ -213,14 +221,15 @@ def answer_loss(model, batch: dict, n: int, grad_last=None, isolate: bool = Fals
     return loss, logits[:, 0].argmax(-1) == batch["target"][:, 0]
 
 
-def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float = 0.5, frozen: str = None):
+def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float = 0.5, frozen: str = None,
+              teacher_forcing: bool = True):
     """(loss, first-query correct [B], {"final": answer loss, "walk": mean per-iteration loss}) after n
     iterations, with the coda and head read after every iteration k = 1 ... n at every query's
     position: the per-iteration target is the current node a_{k-1} of the query's path (x at k = 1,
     the target from k = d + 1 on; data.walk_nodes). loss = (1 - weight) final + weight walk, the walk
     term the mean over the n iterations with equal weights. Full backpropagation only. frozen: the
     handoff with frozen context (frozen.py); the hard one is handed the true current node (teacher
-    forcing)."""
+    forcing), or with teacher_forcing False its own argmax node (no gradient through it)."""
     tok, pos, walk = batch["tokens"], batch["pos"], batch["walk"]
     rows = torch.arange(len(tok), device=tok.device)[:, None]
     P = walk.shape[-1]
@@ -233,7 +242,7 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
             last["logits"] = logits
     if frozen:
         frozen_readout(model, tok, pos, n, readout, attention_mask(tok, isolate), frozen,
-                       walk if frozen == "hard" else None)
+                       walk if frozen == "hard" and teacher_forcing else None)
     else:
         model.readout_states(tok, n, readout, attention_mask(tok, isolate))
     logits = last["logits"]
@@ -401,7 +410,8 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             if cfg.cot:
                 loss, ok = cot_loss(model, batch)
             elif cfg.walk_supervision:
-                loss, ok, part = walk_loss(model, batch, n, cfg.edge_isolation, cfg.walk_weight, cfg.frozen)
+                loss, ok, part = walk_loss(model, batch, n, cfg.edge_isolation, cfg.walk_weight, cfg.frozen,
+                                           cfg.teacher_forcing)
                 parts.append(part)
             else:
                 loss, ok = answer_loss(model, batch, n, grad_last, cfg.edge_isolation, cfg.frozen)

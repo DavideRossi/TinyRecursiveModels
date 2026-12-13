@@ -862,7 +862,8 @@ def test_frozen_queries_independent_gradient_reaches_the_context():
 def test_frozen_handoff_vectors():
     """latent: s rescaled (at iteration 2 the state s_1 itself); soft: the probability-weighted node
     embedding at the RMS of s_1, with a gradient through the softmax; hard: one node embedding
-    (the teacher's, else the argmax over node tokens), at that RMS; refused names."""
+    (the teacher's, with a gradient into the embedding, else the argmax over node tokens, with
+    none), at that RMS; refused names."""
     from looped_lm.extrap.frozen import handoff_vector, node_ids, rms
     torch.manual_seed(3)
     m = LoopedLM(tiny_cfg())
@@ -880,10 +881,11 @@ def test_frozen_handoff_vectors():
     vh = handoff_vector(m, "hard", s, h, scale)
     top = ids[m.head(h)[..., ids].argmax(-1)]
     e = m.embed(top)
-    assert torch.allclose(vh, e * scale / rms(e), atol=1e-5)
+    assert torch.allclose(vh, e * scale / rms(e), atol=1e-5) and not vh.requires_grad
     walk = torch.randint(11, 200, (2, 3, 5))
     e = m.embed(walk[:, :, 1])
-    assert torch.allclose(handoff_vector(m, "hard", s, h, scale, walk, k=2), e * scale / rms(e), atol=1e-5)
+    vt = handoff_vector(m, "hard", s, h, scale, walk, k=2)
+    assert torch.allclose(vt, e * scale / rms(e), atol=1e-5) and vt.requires_grad
     try:
         handoff_vector(m, "mixed", s, h, scale)
         raise AssertionError("an unknown handoff was accepted")
@@ -910,14 +912,45 @@ def test_frozen_hard_fits_and_walks():
     assert loss.item() < 0.05 and r["walk"][:3] == [1.0, 1.0, 1.0] and r["first"][2:] == [1.0] * 4, (loss, r)
     tf = accuracy_by_n(m, b, 6, "cpu", False, frozen="hard", teacher=True)
     assert tf["walk"] == [1.0] * 6, tf
+    # without teacher forcing the loss is the one of the forward on its own argmax
+    from looped_lm.extrap.frozen import frozen_readout
+    from looped_lm.extrap.data import attention_mask as amask
+    own, _, part = walk_loss(m, b, 4, False, 0.5, "hard", teacher_forcing=False)
+    terms = []
+    frozen_readout(m, b["tokens"], b["pos"], 4, lambda k, h: terms.append(torch.nn.functional.cross_entropy(
+        m.head(h).float().flatten(0, 1), b["walk"][:, :, min(k - 1, b["walk"].shape[-1] - 1)].flatten())),
+        amask(b["tokens"], False), "hard")
+    assert torch.allclose(part["walk"], torch.stack(terms).mean(), atol=1e-5)
+
+
+def test_soft_diag_categories():
+    """soft_diag's node categories on a hand-made path a_0 ... a_3 and target list: the current node,
+    the previous and next path nodes, the other path nodes, the other listed targets (the true target
+    counted as a path node), everything else off the path; holding (k > d + 1) has no next node."""
+    from looped_lm.extrap.soft_diag import CATEGORIES, categories
+    walk0 = torch.tensor([[10, 11, 12, 13, 13, 13]])
+    targets = torch.tensor([[20, 13, 21]])
+    col = torch.arange(30)
+    name = lambda cat, i: CATEGORIES[int(cat[0, i])]
+    c = categories(walk0, targets, 3, 1, col, 30)
+    assert [name(c, i) for i in (10, 11, 12, 13, 20, 21, 5)] == \
+        ["current", "next", "other_path", "other_path", "other_target", "other_target", "off_path"]
+    c = categories(walk0, targets, 3, 3, col, 30)
+    assert [name(c, i) for i in (10, 11, 12, 13)] == ["other_path", "previous", "current", "next"]
+    c = categories(walk0, targets, 3, 6, col, 30)
+    assert [name(c, i) for i in (10, 11, 12, 13, 20)] == ["other_path", "other_path", "previous", "current",
+                                                          "other_target"]
 
 
 def test_frozen_training_runs():
     """A tiny run of each handoff with frozen context, mask, self-loops, n_offset 1 and walk
     supervision: checks and grid through the frozen forward; the hard one's grid also has the
-    per-step accuracy with the true node (walk_tf) and the hop products. Refused: soft or hard
-    without frozen context, hard without walk supervision, frozen context with chain of thought or
-    truncated backpropagation; walk_diag refuses a frozen run."""
+    per-step accuracy with the true node (walk_tf) and the hop products (the hold step apart). The
+    hard one on its own argmax (teacher_forcing false) trains too. soft_diag reads the soft run: the
+    argmax handoff's grid and the soft distribution by node category (summing to 1). Refused: soft
+    or hard without frozen context, hard without walk supervision, teacher_forcing false but for the
+    hard handoff, frozen context with chain of thought or truncated backpropagation; walk_diag
+    refuses a frozen run, soft_diag a run that isn't soft."""
     import contextlib
     import io
     from looped_lm.extrap import walk_diag
@@ -938,13 +971,33 @@ def test_frozen_training_runs():
         assert set(hp) == set(g["first"]) and hp["1"]["acc_at_d_plus_1"] == g["first"]["1"][1]
         tf2 = g["walk_tf"]["2"]
         assert abs(hp["2"]["product_to_d_plus_1"] - tf2[0] * tf2[1] * tf2[2]) < 1e-9
+        assert abs(hp["2"]["hold_mean"] - sum(tf2[3:]) / len(tf2[3:])) < 1e-9 and hp["2"]["hold_min"] == min(tf2[3:])
+        res = train(run_cfg(d, run_name="hard_own", handoff="hard", teacher_forcing=False, **base), tiny_cfg())
+        assert res["status"] == "completed" and "walk_tf" in json.load(open(os.path.join(d, "hard_own", "grid.json")))
+        from looped_lm.extrap import soft_diag
+        sd_out = os.path.join(d, "soft_diag.json")
+        with contextlib.redirect_stdout(io.StringIO()) as sd_log:
+            soft_diag.main([os.path.join(d, "soft"), "--samples", "6", "--device", "cpu", "--out", sd_out])
+        r = json.load(open(sd_out))["runs"][0]
+        dist = r["soft_distribution"]
+        assert r["categories"][0] == "current" and set(dist) == set(r["argmax"]["first"])
+        for key, x in dist.items():
+            assert len(x["all"]) == r["n_max"] and all(abs(sum(m) - 1) < 1e-4 for m in x["all"])
+        assert "walk_tf" in r["argmax"] and "soft distribution" in sd_log.getvalue()
+        try:
+            soft_diag.main([os.path.join(d, "hard"), "--samples", "6", "--device", "cpu", "--out", sd_out])
+            raise AssertionError("soft_diag accepted a hard run")
+        except ValueError:
+            pass
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             ex_grid.print_report(os.path.join(d, "hard"), 0.9, True)
         assert "product of the per-step accuracies" in out.getvalue() and "per-step accuracy" in out.getvalue()
         bad = [dict(handoff="soft"), dict(handoff="hard", frozen_context=True),
                dict(answer_format="path_sep", frozen_context=True),
-               dict(frozen_context=True, bptt="truncated:1"), dict(handoff="other", frozen_context=True)]
+               dict(frozen_context=True, bptt="truncated:1"), dict(handoff="other", frozen_context=True),
+               dict(teacher_forcing=False, handoff="soft", frozen_context=True, walk_supervision=True),
+               dict(teacher_forcing=False)]
         for kw in bad:
             try:
                 train(run_cfg(d, run_name="bad", **kw), tiny_cfg())
