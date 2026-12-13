@@ -1,6 +1,6 @@
 # Latent iteration on synthetic tasks: composition within depth, and repeating a step past training
 
-Covers `looped_lm/phop` (p-hop induction) and `looped_lm/extrap` (depth-extrapolation pilots 1–5). Numbers are from the run reports and were checked against both READMEs and the run files. Sections marked *Interpretation* are readings, not results.
+Covers `looped_lm/phop` (p-hop induction), `looped_lm/extrap` (depth-extrapolation pilots 1–5) and a cost comparison of a loop against chain of thought (stage A). Numbers are from the run reports and were checked against both READMEs and the run files. Sections marked *Interpretation* are readings, not results.
 
 ## 1. Questions
 
@@ -95,6 +95,7 @@ Thesis context: iterating in latent space, before the softmax, is cheaper than c
 - **Composition in latent space is real.** The doubling bound is met at depths 2–4, and by 300k steps at depth 5 in 2 of 6 runs; deeper bounds lie beyond the trained k. A single looped layer matches a fixed stack with a fraction of the parameters, given more training.
 - **Extrapolating in iterations is not free.** Expect looped models to work within their trained range of iteration counts.
   - **The loopedqwen retrofit points the same way** (Qwen3.8-27B, by their own small-sample reports). It is trained at T ∈ {2, 3, 4} and used at T = 2–3. A zero-shot T = 5 is stable, but no better than T = 4. Stability comes from rescaling the state at each pass and from pass-specific parameters clamped to the last trained slot.
+- **The economy argument holds for latency, not for compute or training** (section 6). Per extra step, a loop costs fewer serial layers (core depth instead of full depth) and keeps no cache. But it re-runs every prompt position at every iteration, and it is far harder to train than chain of thought.
 - **The missing ingredient is a training signal that rewards the same step from any starting state.**
 - **Two ends of a range.** p-hop with a fixed n is close to the worst case: the task needs a counter, n is fixed and there's no injection. The walk with every fix applied is close to the best-designed case we could build, and it still mostly failed.
 
@@ -107,12 +108,58 @@ Thesis context: iterating in latent space, before the softmax, is cheaper than c
 - **Set predictions and thresholds in advance, tight enough to fail.**
 - **Silent plateaus can be very long.** In p-hop, loop1x5 s0 had k = 14 and 15 at chance from step 60k to 286k (about 226k steps), then solved both within 2k. Results from runs stopped by a no-progress window are lower bounds.
 
-## 6. Open questions and next steps
+## 6. Cost: a loop against chain of thought, inside the trained range (stage A)
 
-**Next (agreed): cost of a loop vs CoT, inside the trained range, on the walk task.**
-- Measure serial depth, total compute, wall-clock time and cache memory at equal accuracy.
-- **Latent side:** about d+1 iterations, i.e. 2(d+1)+2 serial layer applications including the prelude and coda.
-- **CoT side:** one node per token failed in the graph work (plain path stayed at chance at depth 2). Only the `>`-separated format worked: 2d−1 tokens, or d forward passes if each separator is fed in with its node.
+### Setup
+
+- **Data:** the walk task at depths 1–4, with 1,000 held-out prompts per depth, cut after the first query's `?` (397 tokens). Every cell compared is at 0.9 accuracy or above.
+- **Loop:** two existing checkpoints, both 4.85 M parameters:
+  - pilot 2 s0, trained on the answer only, without the mask (the main model);
+  - pilot 4 s1, trained with the mask and per-iteration supervision.
+- **CoT:** the same network run once (4 layers; 4.72 M parameters, the same weights minus the injection map, which only the loop uses). It starts from the same phase-1 checkpoints and writes the path `a1 > a2 > … > t`, then an end token. Each separator is fed in with its node, so depth d takes d+1 forward passes.
+- **Main comparison:** the loop at one iteration count for all depths (n = 5), against CoT deciding for itself when to stop.
+- **Oracle comparison:** both with perfect halting. The loop runs at each depth's own count; CoT is stopped at the first listed target it writes.
+- **Hardware:** one A100 node, eager mode, bf16.
+
+### Inference
+
+| | loop | CoT |
+|---|---|---|
+| serial layers per extra hop | 2 | about 4 |
+| compute per extra hop | 2.09 GFLOP | about 0.02 GFLOP |
+| batch-1 latency per extra hop | about 1.7 ms | 3.8–4.3 ms |
+| compute per query (n = 5) | 12.3 GFLOP | 4.0–4.1 GFLOP |
+| batch-1 latency, main, d = 1 / d = 4 | 10.2 / 10.2 ms (pilot 2 s0) | 7.5–7.8 / 19.1–20.0 ms |
+| batch-1 latency, oracle, d = 1 / d = 4 | 5.2 / 10.2 ms | 4.1–4.2 / 16.2–16.9 ms |
+| KV cache per query | none (4.9 MB if it kept generating) | 1.6 MB |
+| throughput at batch 1,024 | 3,250 queries/s (pilot 2 s0) | 5,400–7,000 queries/s, a lower bound (static batching) |
+
+On latency, CoT is faster only at depth 1 in the main comparison. With both oracles, it is faster at depth 1, about equal at depth 2, and slower from depth 3.
+
+### Training
+
+| | supervision | seeds passing | steps to pass |
+|---|---|---|---|
+| CoT | every path token and the end token | 3 of 3 | 2,000–2,500 |
+| loop, pilot 2 setting | answer only | 0 of 3 (s0 would have passed at about step 27,500 under the n ≥ d+1 check used from pilot 3 on) | – |
+| loop, pilot 4 setting | answer plus the current node after every iteration, with the mask | 1 of 3 | 18,500 |
+
+### What carries over
+
+- **Portable:** the slopes in serial layers and compute.
+- **Not portable:** absolute milliseconds. The same latent rows took 4.0 ms on an L40S and 10.2 ms on the A100. At this size, latency is mostly kernel-launch and host overhead, and CoT's synchronization on every pass inflates its side.
+- **Latency in large models:** decoding is limited by reading weights from memory, so the portable proxy is the number of layers read per step. For a loop vs CoT, that is the ratio of full depth to core depth: 2 here, 4 for loopedqwen's 16-layer core in a 64-layer model.
+
+### Interpretation
+
+- **Per step, a loop buys latency and costs compute.** The latency factor is full depth over core depth. The compute penalty comes from re-running every prompt position at every iteration: about 100× CoT's compute per extra hop here, and 3× per query.
+- **Halting is worth up to about 2× in latency on shallow inputs** for the loop (10.2 to 5.2 ms at depth 1), and nothing at the deepest trained depth. CoT gets its halting for the price of one pass.
+- **Training is the largest cost.** Per-iteration supervision on the same intermediate nodes CoT is trained on (pilot 4) still needed about 8× the steps, and only one seed in three passed. The mask confounds this, so it isn't a clean control. It fits the framing in section 3: CoT feeds each decoded node back as a token, so every step starts from a standard format at a fresh position, while the loop has to keep its own format.
+
+## 7. Open questions and next steps
+
+- **Standard format vs keeping information.** Keep the loop, but between iterations replace the state with the embedding of the decoded node: either the argmax (hard, like CoT without writing tokens) or the probability-weighted mix of embeddings (soft, which keeps several candidates). Against the plain loop, this separates "a standard format" from "keeping information before the softmax". At branching 2, the soft version is the plural-states claim.
+- **Stage B of the cost comparison:** fresh latent seeds, only if a question needs them.
 
 **Other open directions:**
 - **TRM's recipe on the walk task:** supervision at every step from detached states, plus a separate answer state. It's the closest existing recipe to "the same step from any start", and it would also settle the H/L question.
