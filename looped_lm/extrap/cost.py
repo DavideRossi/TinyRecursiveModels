@@ -49,7 +49,7 @@ from torch.utils.flop_counter import FlopCounterMode
 
 from .cot import cot_accuracy, decode, listed_targets
 from .data import attention_mask, eval_set
-from .grid import accuracy_by_n, load_run
+from .grid import accuracy_by_n, load_run, refuse_frozen
 
 
 def _sync(device):
@@ -150,6 +150,7 @@ def measure(fn, prompts, args, device) -> dict:
 
 def latent_report(run_dir: str, args, device, amp: bool) -> dict:
     model, t, data, ck = load_run(run_dir, "latest", device)
+    refuse_frozen(t, "cost.py")
     model.eval()
     isolate = bool(t.get("edge_isolation", False))
     c = model.config

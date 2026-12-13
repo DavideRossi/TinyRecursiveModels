@@ -25,7 +25,7 @@ import torch
 from ..dataset_generation.generate import make_sample
 from ..dataset_generation.vocab import ARROW, BOS, TARGETS
 from .data import EVAL_SEED, attention_mask, encode, n_range
-from .grid import load_run
+from .grid import load_run, refuse_frozen
 
 
 def edge_positions(tokens) -> dict:
@@ -89,6 +89,7 @@ def split_table(patterns, ok: np.ndarray, d: int) -> dict:
 
 def analyze(run_dir: str, ckpt: str, depth: int, samples: int, n_max: int, device) -> dict:
     model, train, data, ck = load_run(run_dir, ckpt, device)
+    refuse_frozen(train, "edge_order.py")
     state = ck.get("state") or {}
     d = depth or (state["log"][-1]["max_depth"] if state.get("log") else
                   max(int(x) for x in train["stages"].split(",")))

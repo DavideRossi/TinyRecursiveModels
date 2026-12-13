@@ -27,6 +27,7 @@ extrap/edge_order.py    accuracy by listing order of the queried chain: python -
 extrap/walk_diag.py     decode identity per iteration, and the clock test: python -m looped_lm.extrap.walk_diag
 extrap/cot.py           chain of thought: the path_sep loss, greedy decoding with a KV cache
 extrap/cost.py          a looped walk against chain of thought, per query: python -m looped_lm.extrap.cost
+extrap/frozen.py        frozen context: only the query positions iterate, and their handoff (latent, soft, hard)
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -866,6 +867,122 @@ Throughput at batch 1,024, queries per second:
 **Stage B** (only if asked after stage A): new latent seeds (`--n_offset 2`, a 60,000-step
 stage limit, 6 seeds), keeping the first 3 that pass by seed index, with the pass rate reported.
 
+## Frozen context and a handoff format (not submitted)
+
+**Question.** Chain of thought hands each step a standard input, the token it wrote. Does giving
+the loop's step such a format make it train like chain of thought and extrapolate? And does a
+soft format that keeps several candidates work as well as a hard one?
+
+**Base:** pilot 4's setting.
+- Mask, self-loops, n_offset 1, walk supervision, phase 1 weights.
+- The curriculum to D_train = 4 and the stage checks.
+- The grid to d = 12 and n = 36 (the default, 4 × the largest training count 9), as pilot 4's.
+
+**Change 1: frozen context** (`--frozen_context true`, `frozen.py`).
+- **Iteration 1** runs over every position, as before: the prelude, the core, and the coda (the
+  readout).
+- **From iteration 2 on, only the 4 query positions iterate,** the `?` of each query (396, 401,
+  406, 411 in every sample).
+  - Each attends, in every core and coda layer, to the keys and values of the other positions,
+    computed in iteration 1 at that layer, and to itself at the current iteration.
+  - It does not attend to the other query positions, nor to its own earlier iterations.
+- **The context is computed once,** like chain of thought's prompt.
+  - That covers the edges, the target list (385–393, after the edges), and each query's `Q x`.
+  - It also covers the earlier queries' teacher-forced answers and `;`.
+  - In pilot 4 every position iterates, so the context the hop reads changes from one iteration to
+    the next: a clock built into the input.
+- **Gradients flow into the frozen keys and values** from every iteration (computed once, not
+  detached), as the prompt's do in chain of thought.
+
+**Change 2: the handoff at the query position between iterations** (`--handoff`). It comes after
+the readout h_k through the coda and head; the injection is unchanged, W [v ; e].
+- **L** (`latent`): the state s_k.
+- **S** (`soft`): the probability-weighted mix of input embeddings, softmax(head(h_k) over the
+  node tokens) · their embeddings, trained end to end (gradients through the softmax).
+- **H** (`hard`): one input embedding.
+  - In training, the true current node (teacher forcing: walk[k − 1] after iteration k);
+  - at inference, the argmax over the node tokens.
+- **Scale, for all three:** v is rescaled to the RMS of the query's own state after iteration 1,
+  s_1, with no gradient through the scale.
+  - The core then sees the same scale at every iteration, and the scale the injection map was
+    trained on.
+  - L, S and H differ only in what is handed over.
+
+**Conditions:** L, S and H, all with frozen context, 3 seeds each (9 runs). Pilot 4 is the
+reference for L with an iterating context.
+
+**Predictions, stated before running:**
+- **H** passes every stage within 5,000 steps of entering it in 3 of 3 seeds.
+  - It gives complete walks, `walk through k` ≥ d + 1 at ≥ 0.9, for every d ≤ 8.
+  - Beyond that, accuracy is limited by per-hop errors compounding.
+- **Reported for H next to that prediction:** at each depth, the accuracy against the product of
+  its per-hop accuracies.
+  - The per-hop accuracies are measured with the true node handed over at every iteration (the
+    grid's `walk_tf`), so each iteration's step is read alone.
+  - At each depth d the report shows the accuracy at n = d + 1 against the product over
+    iterations 1 … d + 1 (reading x, then the d hops).
+  - It also shows the accuracy at n = 36 against the product over every iteration, holding
+    included (`grid.py report`, and `hop_products` in the grid's summary).
+- **S and L-frozen:** reported as measured, against H and pilot 4.
+- **H trained on its own argmax** (no teacher forcing) is not planned. It runs only if S falls
+  short of H.
+
+**What the conditions are, and what they confound:**
+- **H is a Markov step.**
+  - From iteration 2 on, the query's input is the node embedding (rescaled) and e at `?`, the
+    same at every iteration, over a fixed context.
+  - Nothing tells iterations apart, so there is no clock. Holding at the target is a fixed point,
+    the self-loop hop.
+  - It is chain of thought with a window of one token: it does not see the path written so far.
+    With branching 1 the path is Markov, so nothing is lost.
+- **H against S mixes two differences.**
+  - H is teacher-forced, so its iterations are trained as independent one-hop problems with no
+    gradient across iterations, as chain of thought is.
+  - S backpropagates through every iteration, as L does.
+  - A difference between them is hardness or teacher forcing; H on its own argmax would
+    separate them.
+- **L-frozen against pilot 4 differs in three ways:**
+  - frozen context (no input clock);
+  - the rescaling;
+  - the target-list route: the target list attends to every edge and, iterating, could chain
+    backwards from the targets.
+- **The product of per-hop accuracies equals the accuracy only if the hops' errors are
+  independent within a sample.** A gap between the two shows correlated errors.
+
+**The code** (`frozen.py`; `LoopedLM` unchanged):
+- **Iteration 1** over the whole sequence keeps every core and coda layer's keys and values.
+- **Then, per iteration,** the core and coda run on the [B, 4] query states only.
+  - Attention runs over [context keys ; its own key], with the iteration-1 mask's rows at the
+    query positions, minus the query columns, plus the diagonal.
+  - Rotary positions are the query positions, which must be the same in every sample.
+- **The training step, the checks and the grid** read through it.
+  - The hard handoff gets the batch's `walk` as its teacher in training, and argmax in the checks
+    and the grid.
+  - For H the grid adds `walk_tf`.
+- **Flags:** `--frozen_context true --handoff latent | soft | hard`.
+  - Refused: soft or hard without frozen context; hard without walk supervision; frozen context
+    with chain of thought or truncated backpropagation.
+  - `walk_diag.py`, `edge_order.py` and `cost.py` refuse frozen runs: they read the plain loop.
+
+**Sizes:**
+- The model of pilot 4: 4,854,784 parameters, with W used by all three conditions. S and H add
+  no parameters.
+- Batch 128; the curriculum stages 1–4 at counts D + 1 … 2D + 1 (5–9 in stage 4); a
+  30,000-step stage limit.
+- The grid: d 1–12, n 1–36, 1,000 samples; for H it runs twice per depth (with `walk_tf`).
+
+**Cost** (estimates, no bench):
+- A step costs about one full 4-layer pass (iteration 1 with the coda), which is chain of
+  thought's step: 22 ms on the A100. Add the mask (about 5%) and n small iterations on the
+  [128, 4] query states, uncompiled, about 1.5–3 ms each.
+- The full pass is uncompiled here too, since its keys and values are kept.
+- So about 35–50 ms per step in stage 4 on the A100, 45–65 ms on the L40S, against pilot 4's
+  161 ms.
+- **Per run:** H, if the prediction holds, under 20 minutes. L and S, if they take pilot 4's
+  18,500–47,000 steps, about 15–50 minutes.
+- **At the limit in every stage** (120,000 steps): about 2.2 h with the checks and the grid.
+- **Total:** about 4 GPU-h expected; at most about 20 (9 runs at the limit).
+
 ## Commands
 
 From the repo root on the cluster. Pilot 1 (from scratch):
@@ -1009,9 +1126,30 @@ sbatch -p "${PART:-l40s}" -J extrap_cost_stageA --time=01:00:00 slurm/extrap.sba
     --out checkpoints/extrap/cost_stageA.json
 ```
 
+Frozen context and handoff: the 9 runs, L, S and H by 3 seeds, from the phase 1 checkpoints. No
+bench; the time limit leaves room for the step-time estimate being off.
+
+```bash
+for h in latent soft hard; do
+    for s in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_frozen_${h}_s$s --time=04:00:00 slurm/extrap.sbatch train_extrap \
+            --preset pilot --run_name frozen_${h}_s$s --seed $s \
+            --n_offset 1 --self_loops true --edge_isolation true --walk_supervision true \
+            --frozen_context true --handoff $h \
+            --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+    done
+done
+```
+
+The report, with the hard handoff's accuracy against the product of its per-step accuracies:
+
+```bash
+python -m looped_lm.extrap.grid report checkpoints/extrap/frozen_*_s? --cells
+```
+
 ## Tests
 
-`python tests/looped_lm/test_extrap.py` (CPU, 1–1.5 minutes). It covers:
+`python tests/looped_lm/test_extrap.py` (CPU, about 2 minutes). It covers:
 - **`uniform_shape`:**
   - every component at the sample's depth, and 414 tokens at every depth;
   - the answer d hops from the queried source, no other target reachable from it, every target
@@ -1081,3 +1219,20 @@ sbatch -p "${PART:-l40s}" -J extrap_cost_stageA --time=01:00:00 slurm/extrap.sba
   extra hop (checked on hand-made rows too).
   - A missing checkpoint is refused before anything is written.
   - A later failure leaves the finished model in the JSON, marked incomplete.
+- **Frozen context:**
+  - at n = 1 the frozen forward equals the model's at the query positions, with and without the
+    mask, for every handoff;
+  - the latent handoff over 4 iterations equals a slow reference written with the model's own
+    blocks (each query alone, appended as one extra position that sees the context's mask row and
+    itself), with and without the mask;
+  - from iteration 2 on a query's outputs don't depend on the nodes handed to another query, and
+    iteration k depends only on the node handed to it;
+  - the loss of a late iteration has a gradient on the context's kept keys and values;
+  - the handoff vectors: latent (s_1 unchanged at iteration 2), soft (the probability-weighted
+    node embedding at the RMS of s_1, with a gradient through the softmax), hard (the teacher's or
+    the argmax node's embedding);
+  - a small model trained with the hard handoff on one batch walks to the target by iteration
+    d + 1 on its own argmax and holds it;
+  - a tiny run of each handoff (and an answer-only one) trains, checks and writes the grid; the
+    hard one's grid has `walk_tf` and the hop products, and the report prints them;
+  - the refused settings, and `walk_diag.py` refusing a frozen run.

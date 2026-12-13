@@ -16,6 +16,12 @@ of its path (x at k = 1, the target from k = d + 1 on); walk_through is the last
 stays at >= threshold, so a walk past the trained depth shows the hop where it breaks. The training
 counts of the last stage are D_train ... 2 D_train (each + n_offset): the readout at n below a
 stage's lowest count was never trained.
+
+Runs with frozen context (frozen.py) are read through the frozen forward with their handoff. For
+the hard handoff the grid also holds walk_tf, the current-node accuracy with the true node handed
+over at every iteration: the per-step accuracy. The summary then sets, per depth, the accuracy at
+n = d + 1 next to the product of the per-step accuracies of iterations 1 ... d + 1 (reading x,
+then the d hops), and the accuracy at n_max next to the product over every iteration.
 """
 import argparse
 import json
@@ -27,14 +33,31 @@ import torch
 
 from ..model import LoopedLM, ModelConfig
 from .data import ExtrapData, attention_mask, eval_set, n_range
+from .frozen import frozen_readout
+
+
+def frozen_handoff(train: dict):
+    """The handoff of a run trained with frozen context, else None."""
+    return train.get("handoff", "latent") if train.get("frozen_context", False) else None
+
+
+def refuse_frozen(train: dict, what: str) -> None:
+    """Diagnostics that read the iterations of the plain loop refuse frozen-context runs."""
+    if train.get("frozen_context", False):
+        raise ValueError(f"{what} does not support runs with frozen context (frozen.py)")
 
 
 @torch.no_grad()
-def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256, isolate: bool = False) -> dict:
+def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256, isolate: bool = False,
+                  frozen: str = None, teacher: bool = False) -> dict:
     """{"first": [accuracy of query 0 at n = 1 ... n_max], "all": [over every query], "walk": [query 0's
     current-node accuracy after iteration k = 1 ... n_max: the decoded node is a_{k-1} of its path,
     the target from k = d + 1 on (data.walk_nodes)], "samples": N}. isolate: with the edge-isolation
-    mask (data.attention_mask), as the run was trained."""
+    mask (data.attention_mask), as the run was trained. frozen: the handoff of a frozen-context run
+    (frozen.py), None for the plain loop; teacher (hard handoff only): the true node handed over at
+    every iteration."""
+    if teacher and frozen != "hard":
+        raise ValueError("teacher forcing needs the hard handoff")
     was = model.training
     model.eval()
     ok_first = torch.zeros(n_max, dtype=torch.long, device=device)
@@ -45,26 +68,51 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
         rows = torch.arange(len(tok), device=device)[:, None]
 
         def readout(k, h):
-            pred = model.head(h[rows, pos]).argmax(-1)  # [b, Q]
+            pred = model.head(h if frozen else h[rows, pos]).argmax(-1)  # [b, Q]
             ok = pred == tgt
             ok_first[k - 1] += ok[:, 0].sum()
             ok_all[k - 1] += ok.sum()
             ok_walk[k - 1] += (pred[:, 0] == walk[:, 0, min(k - 1, walk.shape[-1] - 1)]).sum()
         with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
-            model.readout_states(tok, n_max, readout, attention_mask(tok, isolate))
+            if frozen:
+                frozen_readout(model, tok, pos, n_max, readout, attention_mask(tok, isolate), frozen,
+                               walk if teacher else None)
+            else:
+                model.readout_states(tok, n_max, readout, attention_mask(tok, isolate))
     model.train(was)
     return {"first": (ok_first.float() / N).tolist(), "all": (ok_all.float() / (N * Q)).tolist(),
             "walk": (ok_walk.float() / N).tolist(), "samples": N}
 
 
 def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, amp: bool, bs: int = 256,
-             isolate: bool = False) -> dict:
+             isolate: bool = False, frozen: str = None) -> dict:
     out = {"depths": list(depths), "n_max": n_max, "samples": samples, "first": {}, "all": {}, "walk": {}}
+    if frozen:
+        out["frozen_handoff"] = frozen
+    if frozen == "hard":
+        out["walk_tf"] = {}
     for d in depths:
-        r = accuracy_by_n(model, eval_set(data, d, samples), n_max, device, amp, bs, isolate)
+        s = eval_set(data, d, samples)
+        r = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen)
         out["first"][str(d)], out["all"][str(d)], out["walk"][str(d)] = r["first"], r["all"], r["walk"]
         print(f"grid d = {d}: " + " ".join(f"{a:.2f}" for a in r["first"]), flush=True)
         print(f"grid walk d = {d}: " + " ".join(f"{a:.2f}" for a in r["walk"]), flush=True)
+        if frozen == "hard":
+            tf = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen, teacher=True)["walk"]
+            out["walk_tf"][str(d)] = tf
+            print(f"grid walk, true node handed over, d = {d}: " + " ".join(f"{a:.2f}" for a in tf), flush=True)
+    return out
+
+
+def hop_products(first: dict, walk_tf: dict) -> dict:
+    """Per depth d: the accuracy at n = d + 1 and the product of the per-step accuracies (walk_tf) of
+    iterations 1 ... d + 1; the accuracy at n_max and the product over every iteration."""
+    out = {}
+    for key, accs in first.items():
+        d, tf = int(key), walk_tf[key]
+        out[key] = {"acc_at_d_plus_1": accs[d] if d < len(accs) else None,
+                    "product_to_d_plus_1": float(np.prod(tf[:d + 1])) if d < len(tf) else None,
+                    "acc_at_n_max": accs[-1], "product_to_n_max": float(np.prod(tf))}
     return out
 
 
@@ -135,9 +183,11 @@ def write_grid(run_dir: str, model, train: dict, data: ExtrapData, device, amp: 
     depth_max, n_max = depth_max or d_max, n_max or n_def
     samples = samples or train.get("grid_samples", 1000)
     g = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp,
-                 isolate=train.get("edge_isolation", False))
+                 isolate=train.get("edge_isolation", False), frozen=frozen_handoff(train))
     g.update(checkpoint=ckpt, step=step, d_train=d_train,
              summary=summarize_grid(g["first"], train.get("threshold", 0.9), d_train, g["walk"]))
+    if "walk_tf" in g:
+        g["summary"]["hop_products"] = hop_products(g["first"], g["walk_tf"])
     name = "grid.json" if ckpt == "latest" else f"grid_{ckpt}.json"
     with open(os.path.join(run_dir, name), "w") as f:
         json.dump(g, f, indent=1)
@@ -166,11 +216,22 @@ def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.
     for k, v in s["slopes"].items():
         sl = "-" if v["slope"] is None else f"{v['slope']:.2f}"
         print(f"slope of n_start against d, {k}: {sl} ({v['depths_solved']} of {v['depths']} depths solved)")
+    if "walk_tf" in g:
+        hp = hop_products(g["first"], g["walk_tf"])
+        print("\nhard handoff: accuracy against the product of the per-step accuracies (true node handed over)\n")
+        print("| d | acc at n = d + 1 | product, k = 1 ... d + 1 | acc at n_max | product, k = 1 ... n_max |")
+        print("|---|---|---|---|---|")
+        for d, r in hp.items():
+            f = [("-" if x is None else f"{x:.3f}") for x in
+                 (r["acc_at_d_plus_1"], r["product_to_d_plus_1"], r["acc_at_n_max"], r["product_to_n_max"])]
+            print(f"| {d} | " + " | ".join(f) + " |")
     if cells:
         n_max = g["n_max"]
         tables = [("first-query accuracy", g["first"])]
         if walk:
             tables.append(("current-node accuracy (first query: a_{k-1}, the target from k = d + 1)", walk))
+        if "walk_tf" in g:
+            tables.append(("per-step accuracy, the true node handed over at every iteration", g["walk_tf"]))
         for title, t in tables:
             print(f"\n{title} x 100, rows d, columns n:\n")
             print("| d | " + " | ".join(str(n) for n in range(1, n_max + 1)) + " |")

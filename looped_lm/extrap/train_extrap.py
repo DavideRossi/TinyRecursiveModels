@@ -10,6 +10,9 @@
     ... --walk_supervision true    (also a loss after every iteration: the current node of each query's path)
     ... --answer_format path_sep   (chain of thought, cot.py: the plain stack at n = 1 writes a_1 > ... > t;
         the loss on every answer token; the check: first-query answer accuracy by greedy decoding)
+    ... --frozen_context true --handoff latent|soft|hard   (frozen.py: from iteration 2 on only the query
+        positions iterate, over the context computed once; the query hands on its state, a soft mix of
+        node embeddings, or one node embedding; training, checks and grid alike)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -54,6 +57,7 @@ from ..model import LoopedLM, ModelConfig
 from ..model.layers import Block
 from ..train import _add_fields, param_groups
 from .cot import cot_accuracy, cot_loss
+from .frozen import HANDOFFS, frozen_readout
 from .data import ExtrapData, StageStream, attention_mask, eval_set, n_for_step, n_range
 from .grid import accuracy_by_n, write_grid
 
@@ -83,6 +87,8 @@ class ExtrapTrainConfig:
     walk_weight: float = 0.5             # the loss: (1 - w) final answer + w mean over the iterations
     answer_format: str = "direct"        # direct | path_sep: chain of thought (cot.py): one pass at n = 1,
     #                                      the loss on every answer token, the check by greedy decoding
+    frozen_context: bool = False         # from iteration 2 on only the query positions iterate (frozen.py)
+    handoff: str = "latent"              # latent | soft | hard: what the query passes on (frozen context only)
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -153,6 +159,26 @@ class ExtrapTrainConfig:
         if problems:
             raise ValueError("walk_supervision needs " + ", ".join(problems))
 
+    def check_frozen(self) -> None:
+        """frozen_context (frozen.py) needs full backpropagation and refuses chain of thought; the soft
+        and hard handoffs need frozen context, and the hard one walk supervision (its teacher)."""
+        if self.handoff not in HANDOFFS:
+            raise ValueError(f"handoff must be one of {HANDOFFS}, got {self.handoff!r}")
+        if not self.frozen_context:
+            if self.handoff != "latent":
+                raise ValueError(f"handoff {self.handoff} needs frozen_context true")
+            return
+        problems = [s for bad, s in ((self.bptt != "full", "bptt full"), (self.cot, "answer_format direct"),
+                                     (self.handoff == "hard" and not self.walk_supervision,
+                                      "walk_supervision true (handoff hard)")) if bad]
+        if problems:
+            raise ValueError("frozen_context needs " + ", ".join(problems))
+
+    @property
+    def frozen(self):
+        """The handoff with frozen context, else None."""
+        return self.handoff if self.frozen_context else None
+
     def check_cot(self) -> None:
         """answer_format path_sep (chain of thought) is a plain pass with causal attention: it refuses
         the walk supervision, the edge-isolation mask and branching other than 1."""
@@ -172,34 +198,44 @@ def lr_at(step: int, cfg: ExtrapTrainConfig) -> float:
     return cfg.lr * min(1.0, (step + 1) / cfg.warmup_steps)
 
 
-def answer_loss(model, batch: dict, n: int, grad_last=None, isolate: bool = False):
+def answer_loss(model, batch: dict, n: int, grad_last=None, isolate: bool = False, frozen: str = None):
     """(mean cross-entropy over every query's answer, first-query correct [B]) after n iterations;
-    isolate: with the edge-isolation mask."""
+    isolate: with the edge-isolation mask; frozen: the handoff with frozen context (frozen.py)."""
     tok = batch["tokens"]
-    hidden = model(tok, attn_mask=attention_mask(tok, isolate), n_loops=n, grad_last=grad_last)
-    rows = torch.arange(len(hidden), device=hidden.device)[:, None]
-    logits = model.head(hidden[rows, batch["pos"]]).float()  # [B, Q, V]
+    if frozen:
+        logits = model.head(frozen_readout(model, tok, batch["pos"], n, None, attention_mask(tok, isolate),
+                                           frozen)).float()
+    else:
+        hidden = model(tok, attn_mask=attention_mask(tok, isolate), n_loops=n, grad_last=grad_last)
+        rows = torch.arange(len(hidden), device=hidden.device)[:, None]
+        logits = model.head(hidden[rows, batch["pos"]]).float()  # [B, Q, V]
     loss = F.cross_entropy(logits.flatten(0, 1), batch["target"].flatten())
     return loss, logits[:, 0].argmax(-1) == batch["target"][:, 0]
 
 
-def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float = 0.5):
+def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float = 0.5, frozen: str = None):
     """(loss, first-query correct [B], {"final": answer loss, "walk": mean per-iteration loss}) after n
     iterations, with the coda and head read after every iteration k = 1 ... n at every query's
     position: the per-iteration target is the current node a_{k-1} of the query's path (x at k = 1,
     the target from k = d + 1 on; data.walk_nodes). loss = (1 - weight) final + weight walk, the walk
-    term the mean over the n iterations with equal weights. Full backpropagation only."""
+    term the mean over the n iterations with equal weights. Full backpropagation only. frozen: the
+    handoff with frozen context (frozen.py); the hard one is handed the true current node (teacher
+    forcing)."""
     tok, pos, walk = batch["tokens"], batch["pos"], batch["walk"]
     rows = torch.arange(len(tok), device=tok.device)[:, None]
     P = walk.shape[-1]
     terms, last = [], {}
 
     def readout(k, h):
-        logits = model.head(h[rows, pos]).float()  # [B, Q, V]
+        logits = model.head(h if frozen else h[rows, pos]).float()  # [B, Q, V]
         terms.append(F.cross_entropy(logits.flatten(0, 1), walk[:, :, min(k - 1, P - 1)].flatten()))
         if k == n:
             last["logits"] = logits
-    model.readout_states(tok, n, readout, attention_mask(tok, isolate))
+    if frozen:
+        frozen_readout(model, tok, pos, n, readout, attention_mask(tok, isolate), frozen,
+                       walk if frozen == "hard" else None)
+    else:
+        model.readout_states(tok, n, readout, attention_mask(tok, isolate))
     logits = last["logits"]
     final = F.cross_entropy(logits.flatten(0, 1), batch["target"].flatten())
     w = torch.stack(terms).mean()
@@ -208,12 +244,12 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
 
 
 def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, n_offset: int = 0,
-          isolate: bool = False) -> dict:
+          isolate: bool = False, frozen: str = None) -> dict:
     """The stage check: accuracy (first query) at every depth 1 ... max_depth and count 1 ... hi; value:
     the lowest over depths and the training counts lo ... hi; walk: the current-node accuracy at every
     depth and count (grid.accuracy_by_n)."""
     lo, hi = n_range(max_depth, n_ratio, n_offset)
-    r = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate) for d in range(1, max_depth + 1)}
+    r = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate, frozen=frozen) for d in range(1, max_depth + 1)}
     acc = {d: x["first"] for d, x in r.items()}
     per_depth = {d: min(a[lo - 1:hi]) for d, a in acc.items()}
     return {"value": min(per_depth.values()), "per_depth": per_depth, "acc": acc, "n_lo": lo, "n_hi": hi,
@@ -287,6 +323,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     grad_last = cfg.grad_last()
     cfg.check_walk()
     cfg.check_cot()
+    cfg.check_frozen()
     n_hi = cfg.counts(depths[-1])[1]
     if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
         print(f"note: the edge budget holds depths up to {data.max_depth()}, less than 3 D_train", flush=True)
@@ -364,10 +401,10 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             if cfg.cot:
                 loss, ok = cot_loss(model, batch)
             elif cfg.walk_supervision:
-                loss, ok, part = walk_loss(model, batch, n, cfg.edge_isolation, cfg.walk_weight)
+                loss, ok, part = walk_loss(model, batch, n, cfg.edge_isolation, cfg.walk_weight, cfg.frozen)
                 parts.append(part)
             else:
-                loss, ok = answer_loss(model, batch, n, grad_last, cfg.edge_isolation)
+                loss, ok = answer_loss(model, batch, n, grad_last, cfg.edge_isolation, cfg.frozen)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -411,7 +448,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             if outcome in ("passed", "completed"):
                 save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
         elif (step - state["stage_start"]) % cfg.check_interval == 0:
-            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.edge_isolation)
+            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.edge_isolation, cfg.frozen)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
                  "check/acc": {str(d): v for d, v in c["acc"].items()},
@@ -466,7 +503,7 @@ def parse_args(argv=None):
     a = vars(p.parse_args(argv))
     cfg = ExtrapTrainConfig(**{f.name: a[f.name] for f in dataclasses.fields(ExtrapTrainConfig)})
     model_cfg = ModelConfig(**{f.name: a[f.name] for f in dataclasses.fields(ModelConfig)})
-    cfg.stage_depths(), cfg.grad_last(), cfg.check_walk(), cfg.check_cot()  # checks
+    cfg.stage_depths(), cfg.grad_last(), cfg.check_walk(), cfg.check_cot(), cfg.check_frozen()  # checks
     return cfg, model_cfg
 
 

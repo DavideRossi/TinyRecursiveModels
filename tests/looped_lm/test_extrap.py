@@ -742,6 +742,222 @@ def test_cot_init_from_looped_checkpoint():
             assert "inject.weight" in str(e)
 
 
+def _frozen_batch(iso=False, depth=2, size=3):
+    data = ExtrapData(edges=32, num_targets=4, num_queries=3, self_loops=True)
+    b = eval_set(data, depth, size)
+    return b, attention_mask(b["tokens"], iso)
+
+
+def test_frozen_n1_equals_the_model():
+    """At n = 1 the frozen forward is the model's forward read at the query positions, with and
+    without the mask, for every handoff (none is used at n = 1)."""
+    from looped_lm.extrap.frozen import HANDOFFS, frozen_readout
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg()).eval()
+    for iso in (False, True):
+        b, mask = _frozen_batch(iso)
+        rows = torch.arange(len(b["tokens"]))[:, None]
+        ref = m(b["tokens"], attn_mask=mask, n_loops=1)[rows, b["pos"]]
+        for h in HANDOFFS:
+            out = frozen_readout(m, b["tokens"], b["pos"], 1, None, mask, h, b["walk"] if h == "hard" else None)
+            assert torch.allclose(out, ref, atol=1e-5), (iso, h)
+
+
+def _slow_frozen_latent(m, tok, pos, n, mask):
+    """A reference for the latent handoff written with the model's own blocks: each query alone,
+    at each iteration, appended to the sequence as one extra position (its own rotary position) that
+    sees the context's rows of the iteration-1 mask (without the query columns) and itself; the
+    context runs with its iteration-1 inputs and never sees the extra position. Returns the states
+    and readouts [n][B, Q, W]."""
+    from looped_lm.extrap.frozen import rms
+    B, S = tok.shape
+    qpos = pos[0]
+    e, cos, sin = m.inputs(tok)
+    for blk in m.prelude:
+        e = blk(e, cos, sin, mask)
+    s1 = e
+    for blk in m.core:
+        s1 = blk(s1, cos, sin, mask)
+    y = s1
+    for blk in m.coda:
+        y = blk(y, cos, sin, mask)
+    states, outs = [s1[:, qpos]], [m.final_norm(y)[:, qpos]]
+    base = (torch.ones(S, S, dtype=torch.bool).tril()[None, None].expand(B, 1, S, S) if mask is None
+            else mask.expand(B, 1, S, S))
+    for k in range(2, n + 1):
+        s_k, h_k = [], []
+        for j, p in enumerate(qpos.tolist()):
+            row = base[:, :, p:p + 1, :].clone()
+            row[..., qpos] = False
+            ext = torch.zeros(B, 1, S + 1, S + 1, dtype=torch.bool)
+            ext[:, :, :S, :S] = base
+            ext[:, :, S:, :S] = row
+            ext[:, :, S, S] = True
+            c2, s2 = torch.cat([cos, cos[p:p + 1]]), torch.cat([sin, sin[p:p + 1]])
+            prev = states[-1][:, j:j + 1]
+            v = prev * (rms(states[0][:, j:j + 1]) / rms(prev))
+            x = torch.cat([e, m.inject_input(v, e[:, p:p + 1])], dim=1)
+            for blk in m.core:
+                x = blk(x, c2, s2, ext)
+            yq = torch.cat([s1, x[:, S:]], dim=1)
+            for blk in m.coda:
+                yq = blk(yq, c2, s2, ext)
+            s_k.append(x[:, S:])
+            h_k.append(m.final_norm(yq)[:, S:])
+        states.append(torch.cat(s_k, 1))
+        outs.append(torch.cat(h_k, 1))
+    return states, outs
+
+
+def test_frozen_latent_matches_a_slow_reference():
+    """The latent handoff over n = 4 iterations equals the slow reference (each query alone, the
+    model's own blocks), with and without the mask: frozen context, no attention between queries,
+    rescaling to the RMS of s_1."""
+    from looped_lm.extrap.frozen import frozen_readout
+    torch.manual_seed(1)
+    m = LoopedLM(tiny_cfg()).eval()
+    for iso in (False, True):
+        b, mask = _frozen_batch(iso, depth=3)
+        hs, keep = [], {}
+        frozen_readout(m, b["tokens"], b["pos"], 4, lambda k, h: hs.append(h), mask, "latent", keep=keep)
+        states, outs = _slow_frozen_latent(m, b["tokens"], b["pos"], 4, mask)
+        for k in range(4):
+            assert torch.allclose(keep["states"][k], states[k], atol=1e-5), (iso, k)
+            assert torch.allclose(hs[k], outs[k], atol=1e-5), (iso, k)
+
+
+def test_frozen_queries_independent_gradient_reaches_the_context():
+    """Hard handoff with a teacher: changing the nodes handed to query 1 leaves query 0 unchanged at
+    every iteration; iteration k depends only on the node handed to it (a different node at
+    iteration 2 changes iteration 2, not iteration 3); the loss of iteration 3 alone has a gradient
+    on the kept keys and values of the context (not detached)."""
+    from looped_lm.extrap.frozen import frozen_readout
+    torch.manual_seed(2)
+    m = LoopedLM(tiny_cfg()).eval()
+    b, mask = _frozen_batch(True, depth=3)
+    tok, pos, walk = b["tokens"], b["pos"], b["walk"]
+
+    def run(teacher):
+        hs = []
+        frozen_readout(m, tok, pos, 4, lambda k, h: hs.append(h), mask, "hard", teacher)
+        return hs
+    ref = run(walk)
+    w1 = walk.clone()
+    w1[:, 1] = walk[:, 2]  # query 1 handed query 2's nodes
+    alt = run(w1)
+    for k in range(4):
+        assert torch.allclose(alt[k][:, 0], ref[k][:, 0], atol=1e-6) and torch.allclose(alt[k][:, 2], ref[k][:, 2])
+    assert not torch.allclose(alt[1][:, 1], ref[1][:, 1])
+    w2 = walk.clone()
+    w2[:, :, 0] = walk[:, :, 2]  # another node handed over after iteration 1 only
+    alt = run(w2)
+    assert not torch.allclose(alt[1], ref[1]) and torch.allclose(alt[2], ref[2], atol=1e-6)
+    keep, hs = {}, []
+    frozen_readout(m, tok, pos, 3, lambda k, h: hs.append(h), mask, "hard", walk, keep=keep)
+    k_ctx = keep["core"][0][0]
+    g = torch.autograd.grad(m.head(hs[2]).logsumexp(-1).sum(), k_ctx)[0]
+    assert k_ctx.requires_grad and g[..., :int(pos[0, 0]), :].abs().sum() > 0
+
+
+def test_frozen_handoff_vectors():
+    """latent: s rescaled (at iteration 2 the state s_1 itself); soft: the probability-weighted node
+    embedding at the RMS of s_1, with a gradient through the softmax; hard: one node embedding
+    (the teacher's, else the argmax over node tokens), at that RMS; refused names."""
+    from looped_lm.extrap.frozen import handoff_vector, node_ids, rms
+    torch.manual_seed(3)
+    m = LoopedLM(tiny_cfg())
+    s = torch.randn(2, 3, 32)
+    h = torch.randn(2, 3, 32, requires_grad=True)
+    scale = rms(s) * 2
+    assert torch.allclose(handoff_vector(m, "latent", s, h, rms(s)), s, atol=1e-5)
+    ids = node_ids(m.config.vocab_size, "cpu")
+    assert len(ids) == 2048 and all(VOCAB.is_node(int(i)) for i in ids[:5])
+    v = handoff_vector(m, "soft", s, h, scale)
+    p = torch.softmax(m.head(h)[..., ids], -1)
+    ref = p @ m.embed.weight[ids]
+    assert torch.allclose(v, ref * scale / rms(ref), atol=1e-5) and torch.allclose(rms(v), scale, atol=1e-4)
+    assert torch.autograd.grad(v.sum(), h)[0].abs().sum() > 0
+    vh = handoff_vector(m, "hard", s, h, scale)
+    top = ids[m.head(h)[..., ids].argmax(-1)]
+    e = m.embed(top)
+    assert torch.allclose(vh, e * scale / rms(e), atol=1e-5)
+    walk = torch.randint(11, 200, (2, 3, 5))
+    e = m.embed(walk[:, :, 1])
+    assert torch.allclose(handoff_vector(m, "hard", s, h, scale, walk, k=2), e * scale / rms(e), atol=1e-5)
+    try:
+        handoff_vector(m, "mixed", s, h, scale)
+        raise AssertionError("an unknown handoff was accepted")
+    except ValueError:
+        pass
+
+
+def test_frozen_hard_fits_and_walks():
+    """A small model trained with the hard handoff (teacher forcing, walk_loss) on one batch walks
+    at inference (its own argmax handed over): every current node right through iteration d + 1,
+    the answer right at n = d + 1, held by the self-loop after."""
+    from looped_lm.extrap.grid import accuracy_by_n
+    torch.manual_seed(4)
+    data = ExtrapData(edges=16, num_targets=4, num_queries=2, self_loops=True)
+    b = eval_set(data, 2, 8)
+    m = LoopedLM(tiny_cfg(width=64, head_dim=32, mlp_hidden=128))
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    for step in range(300):
+        loss, ok, _ = walk_loss(m, b, 3 + step % 3, False, 0.5, "hard")
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    r = accuracy_by_n(m, b, 6, "cpu", False, frozen="hard")
+    assert loss.item() < 0.05 and r["walk"][:3] == [1.0, 1.0, 1.0] and r["first"][2:] == [1.0] * 4, (loss, r)
+    tf = accuracy_by_n(m, b, 6, "cpu", False, frozen="hard", teacher=True)
+    assert tf["walk"] == [1.0] * 6, tf
+
+
+def test_frozen_training_runs():
+    """A tiny run of each handoff with frozen context, mask, self-loops, n_offset 1 and walk
+    supervision: checks and grid through the frozen forward; the hard one's grid also has the
+    per-step accuracy with the true node (walk_tf) and the hop products. Refused: soft or hard
+    without frozen context, hard without walk supervision, frozen context with chain of thought or
+    truncated backpropagation; walk_diag refuses a frozen run."""
+    import contextlib
+    import io
+    from looped_lm.extrap import walk_diag
+    with tempfile.TemporaryDirectory() as d:
+        base = dict(n_offset=1, self_loops=True, edge_isolation=True, walk_supervision=True, frozen_context=True)
+        for h in ("latent", "soft", "hard"):
+            res = train(run_cfg(d, run_name=h, handoff=h, **base), tiny_cfg())
+            assert res["status"] == "completed" and "grid_summary" in res, (h, res)
+            g = json.load(open(os.path.join(d, h, "grid.json")))
+            assert g["frozen_handoff"] == h and ("walk_tf" in g) == (h == "hard")
+            rows = [json.loads(l) for l in open(os.path.join(d, h, "metrics.jsonl"))]
+            assert any("check/walk" in r for r in rows) and any("train/loss_walk" in r for r in rows)
+        res = train(run_cfg(d, run_name="answer_only", handoff="soft", frozen_context=True, n_offset=1,
+                            self_loops=True, grid=False), tiny_cfg())  # answer_loss through the frozen forward
+        assert res["status"] == "completed"
+        g = json.load(open(os.path.join(d, "hard", "grid.json")))
+        hp = g["summary"]["hop_products"]
+        assert set(hp) == set(g["first"]) and hp["1"]["acc_at_d_plus_1"] == g["first"]["1"][1]
+        tf2 = g["walk_tf"]["2"]
+        assert abs(hp["2"]["product_to_d_plus_1"] - tf2[0] * tf2[1] * tf2[2]) < 1e-9
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ex_grid.print_report(os.path.join(d, "hard"), 0.9, True)
+        assert "product of the per-step accuracies" in out.getvalue() and "per-step accuracy" in out.getvalue()
+        bad = [dict(handoff="soft"), dict(handoff="hard", frozen_context=True),
+               dict(answer_format="path_sep", frozen_context=True),
+               dict(frozen_context=True, bptt="truncated:1"), dict(handoff="other", frozen_context=True)]
+        for kw in bad:
+            try:
+                train(run_cfg(d, run_name="bad", **kw), tiny_cfg())
+                raise AssertionError(f"{kw} was accepted")
+            except ValueError:
+                pass
+        try:
+            walk_diag.analyze(os.path.join(d, "latent"), "latest", 2, 4, 4, 4, torch.device("cpu"))
+            raise AssertionError("walk_diag accepted a frozen run")
+        except ValueError as e:
+            assert "frozen" in str(e)
+
+
 def test_cost_harness():
     """The latent side's prompt cut after the first "?" gives the grid's first-query state (with and
     without the mask); cost.main measures a tiny latent run and a tiny chain-of-thought run on CPU

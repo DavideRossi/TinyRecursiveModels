@@ -41,7 +41,7 @@ import torch.nn.functional as F
 from ..dataset_generation.generate import make_sample
 from ..dataset_generation.vocab import QUERY, TARGETS, VOCAB
 from .data import EVAL_SEED, attention_mask, encode
-from .grid import grid_defaults, load_run
+from .grid import grid_defaults, load_run, refuse_frozen
 
 CATEGORIES = ("expected", "x", "lag 1", "lag 2+", "ahead", "other target", "off path", "non-node")
 PROBE_DEPTH, PROBE_KS = 1, tuple(range(3, 10))
@@ -158,6 +158,7 @@ def clock_probe(model, data, train: dict, samples: int, probe_samples: int, devi
 
 def analyze(run_dir: str, ckpt: str, depth_max: int, k_max: int, samples: int, probe_samples: int, device) -> dict:
     model, train, data, ck = load_run(run_dir, ckpt, device)
+    refuse_frozen(train, "walk_diag.py")
     amp = device.type == "cuda"
     depth_max = depth_max or grid_defaults(train, data)[0]
     isolate = train.get("edge_isolation", False)
