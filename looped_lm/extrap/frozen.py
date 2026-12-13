@@ -15,8 +15,8 @@ core input is the injection W [v ; e] (e: the prelude's output at the query), wi
 - soft: softmax(head(h_k) over the node tokens) @ the node embeddings, trained end to end;
 - hard: the embedding of one node: the true current node walk[k - 1] when a teacher (the batch's
   walk) is given (training with teacher forcing), else the argmax of head(h_k) over the node tokens,
-  with no gradient through it (detached: in training on its own argmax, nothing reaches the
-  embedding through the handoff).
+  in training too without teacher forcing. The argmax is discrete, so no gradient reaches earlier
+  iterations through it; the embedding row handed over still trains, as the teacher's does.
 v is rescaled to the RMS of the query's own s_1, with no gradient through that scale, so that the
 core sees the same scale at every iteration (for every handoff, latent included).
 """
@@ -114,7 +114,7 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1):
             if handoff == "soft":
                 v = torch.softmax(logits, dim=-1).to(s.dtype) @ model.embed.weight[ids].to(s.dtype)
             else:
-                v = model.embed(ids[logits.argmax(-1)]).detach()
+                v = model.embed(ids[logits.argmax(-1)])
     else:
         raise ValueError(f"handoff must be one of {HANDOFFS}, got {handoff!r}")
     return (v.float() * (scale.detach() / rms(v))).to(s.dtype)

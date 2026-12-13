@@ -14,7 +14,7 @@
         positions iterate, over the context computed once; the query hands on its state, a soft mix of
         node embeddings, or one node embedding; training, checks and grid alike)
     ... --handoff hard --teacher_forcing false   (the hard handoff on its own argmax in training too,
-        with no gradient through the handed-over embedding)
+        no gradient to earlier iterations through the discrete index; the embedding row still trains)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -92,7 +92,7 @@ class ExtrapTrainConfig:
     frozen_context: bool = False         # from iteration 2 on only the query positions iterate (frozen.py)
     handoff: str = "latent"              # latent | soft | hard: what the query passes on (frozen context only)
     teacher_forcing: bool = True         # hard handoff in training: the true current node (true) or its own
-    #                                      argmax, with no gradient through the handoff (false)
+    #                                      argmax (false; the embedding row trains, as the teacher's)
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -229,7 +229,8 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
     the target from k = d + 1 on; data.walk_nodes). loss = (1 - weight) final + weight walk, the walk
     term the mean over the n iterations with equal weights. Full backpropagation only. frozen: the
     handoff with frozen context (frozen.py); the hard one is handed the true current node (teacher
-    forcing), or with teacher_forcing False its own argmax node (no gradient through it)."""
+    forcing), or with teacher_forcing False its own argmax node (no gradient to earlier
+    iterations through the discrete index; the embedding row handed over trains, as the teacher's)."""
     tok, pos, walk = batch["tokens"], batch["pos"], batch["walk"]
     rows = torch.arange(len(tok), device=tok.device)[:, None]
     P = walk.shape[-1]

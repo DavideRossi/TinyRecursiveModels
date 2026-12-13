@@ -1134,9 +1134,9 @@ minutes per run; one job of 30 minutes for the three.
 
 **What it is:** H with one change, `--teacher_forcing false`. The handoff is the embedding of the
 node the query itself decoded (the argmax over the node tokens), in training as at inference.
-- **No gradient through the handoff:** the embedding is detached.
-- **Each iteration's loss reaches the weights** through that iteration and the context's keys and
-  values, not through earlier iterations.
+- **No gradient to earlier iterations:** the argmax index is discrete. Each iteration's loss
+  reaches the weights through that iteration and the context's keys and values.
+- **The embedding row handed over still trains,** as H's teacher row does (not detached).
 - **Unchanged from H:** frozen context, the rescaling, walk supervision (still the per-iteration
   loss), the curriculum, the checks and the grid (with `walk_tf` and the hop products), and 3
   seeds from the same phase 1 checkpoints.
@@ -1144,9 +1144,8 @@ node the query itself decoded (the argmax over the node tokens), in training as 
 **Against H and S:**
 - **Against H**, it removes teacher forcing: it trains on its own errors, as at inference.
 - **Against S**, the handoff is hard, with no gradient across iterations.
-- **One more difference from H.** H's teacher embedding is not detached, so H's walk loss also
-  trains the embedding rows of the nodes handed over. Here nothing reaches the embedding through
-  the handoff.
+- **It differs from H only in which node is handed over:** the true node, or its own decode.
+  In both, the embedding row handed over trains through the walk loss.
 
 **Sizes:** as H. 4,854,784 parameters; batch 128; stages 1–4 at counts D + 1 … 2D + 1; a
 30,000-step stage limit; the grid twice per depth.
@@ -1429,7 +1428,7 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/frozen_hardown_s? --ce
   - the loss of a late iteration has a gradient on the context's kept keys and values;
   - the handoff vectors: latent (s_1 unchanged at iteration 2), soft (the probability-weighted
     node embedding at the RMS of s_1, with a gradient through the softmax), hard (the teacher's
-    embedding, with a gradient, or the argmax node's, detached);
+    embedding or the argmax node's, each with a gradient into the embedding);
   - a small model trained with the hard handoff on one batch walks to the target by iteration
     d + 1 on its own argmax and holds it;
   - without teacher forcing the walk loss is the one of the forward on its own argmax;

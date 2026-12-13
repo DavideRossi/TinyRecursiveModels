@@ -862,8 +862,8 @@ def test_frozen_queries_independent_gradient_reaches_the_context():
 def test_frozen_handoff_vectors():
     """latent: s rescaled (at iteration 2 the state s_1 itself); soft: the probability-weighted node
     embedding at the RMS of s_1, with a gradient through the softmax; hard: one node embedding
-    (the teacher's, with a gradient into the embedding, else the argmax over node tokens, with
-    none), at that RMS; refused names."""
+    (the teacher's, else the argmax over node tokens; both with a gradient into the embedding),
+    at that RMS; refused names."""
     from looped_lm.extrap.frozen import handoff_vector, node_ids, rms
     torch.manual_seed(3)
     m = LoopedLM(tiny_cfg())
@@ -881,7 +881,8 @@ def test_frozen_handoff_vectors():
     vh = handoff_vector(m, "hard", s, h, scale)
     top = ids[m.head(h)[..., ids].argmax(-1)]
     e = m.embed(top)
-    assert torch.allclose(vh, e * scale / rms(e), atol=1e-5) and not vh.requires_grad
+    assert torch.allclose(vh, e * scale / rms(e), atol=1e-5) and vh.requires_grad
+    assert torch.autograd.grad(vh.sum(), m.embed.weight)[0].abs().sum() > 0
     walk = torch.randint(11, 200, (2, 3, 5))
     e = m.embed(walk[:, :, 1])
     vt = handoff_vector(m, "hard", s, h, scale, walk, k=2)
