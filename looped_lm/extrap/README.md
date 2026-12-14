@@ -2277,9 +2277,12 @@ Exact over the shapes:
   the snapped handoff, τ = 0.1, fixed.
 - **Chain of thought:** `b2_mf_cot_s0`–`_s2`, from `b2_cot_s<seed>`, `dfs_dead` over the tree.
 - **H:** the analytic baselines above.
-- **The curriculum:** stages 1–4 to D_train = 4, the same counts. **A fixed budget of 6,000 steps
-  per stage;** the checks are logged and do not gate (the prediction itself puts d = 4 below 0.9).
-  The grid is the last stage's at the end of its budget.
+- **The curriculum:** stages 3 and 4 only (`--stages 3,4`; each samples d = 1 … D_s), D_train = 4,
+  the same counts, from the single-fork checkpoints, for both conditions. Stage 3 doubles as a
+  warm-up on the longer sequences. Stages 1–2 would hold no fork (d ≤ 2 is a chain).
+- **A fixed budget of 6,000 steps per stage** (`--stage_budget true --stage_steps 6000`): the checks
+  are logged and do not gate (the prediction itself puts d = 4 below 0.9). The grid is the last
+  stage's at the end of its budget.
 - **The grid** to d = 8 and n = 36, and for S `halt_diag.py` on the final checkpoints (4,000
   samples per depth): halting by fixed point, survival per hop by type, width and k, the width
   test, the tilt.
@@ -2296,16 +2299,14 @@ multi pool). Rerun on `b2_stfsnap_s0`–`_s2`, 4,000 samples per depth.
 - **The cell:** d = 4, the hop after the fork at x (k = 3): the same depth, iteration and hop type,
   the same two-node blend {a_1, c_1} handed over, F_2 of width 2, 3 or 4. About 1,000–1,300 hops
   per width per seed at 4,000 samples (SE about 0.01 per rate at 0.9).
-- **Width 2 against width 3,** per seed and pooled:
-  - **wider frontiers cost more per hop:** width 3 below width 2 by more than 0.03 pooled, and below
-    it in each of the 3 seeds;
-  - **no width cost at this resolution:** within 0.03 pooled;
+- **Width 3 and width 4 against width 2,** each per seed and pooled, reported separately:
+  - **wider frontiers cost more per hop:** width 3 or width 4 below width 2 by more than 0.03
+    pooled, and below it in each of the 3 seeds;
+  - **no width cost at this resolution:** both within 0.03 pooled;
   - otherwise unresolved.
-- **Width 4,** in the same cell, reported descriptively with its counts. It is not rare there (S4b,
-  a third of the queries at d = 4; past d = 4 about 0.4–0.5 after hops and 0.1–0.35 multi hops per
-  query).
-- **Next to it:** the path node's mean probability by width (against 1/width, the even mix), and
-  the same widths pooled over d ≤ 4 and over d = 5–8, per hop type.
+- **Next to it:** the path node's mean probability by width (against 1/width, the even mix).
+- **Secondary:** later hops with wider inputs, the same widths pooled over d ≤ 4 and over d = 5–8,
+  per hop type.
 
 **Secondary: the single-fork-based prediction.** S-TF's accuracy at n = d + 1, per depth and seed,
 against the product of its single-fork survival per hop type (step 0, the same depth), mapped onto
@@ -2326,10 +2327,10 @@ child apart.
 
 ### Plan check: what is ill-defined or confounded
 
-- **Stages 1 and 2 have no fork.** A fork needs depth ≤ d − 3, so d ≤ 2 is a chain (one fork at x
-  in the single-fork task). With the fixed budget, 12,000 of the 24,000 steps train on chains, from
-  checkpoints trained on plural states; their handling of blends may degrade before stage 3. Stages
-  3–4 only (`--stages 3,4`; each stage still samples d = 1 … D_s) would avoid it. Open.
+- **Stages 1 and 2 would hold no fork.** A fork needs depth ≤ d − 3, so d ≤ 2 is a chain (one fork
+  at x in the single-fork task). With the fixed budget they would have trained 12,000 steps on
+  chains only, so the runs start at stage 3. Stage 3 holds forks only at d = 3 (a third of its
+  samples), stage 4 at d = 3–4 (half).
 - **The prediction is biased toward "no extra cost".** It uses the single-fork model's survival;
   the multi-fork runs train 12,000 steps more at d = 3–4. Falling more than 0.05 below it is
   informative, staying within it weak evidence; hence the primary test inside the multi-fork model.
@@ -2350,7 +2351,7 @@ child apart.
 
 ### Implementation
 
-Done (with tests):
+All done, with tests:
 - **Generator:** `fork_tree` (`fork_tree.py`: the shapes, the draws, the exact outcomes, the edge
   budget), the tree's edges and metadata (the leaves' routes as branches), `dfs_dead_tree`.
 - **Extrap data:** the frontier deduplicated over shared prefixes, `forks` (every path fork),
@@ -2359,19 +2360,21 @@ Done (with tests):
 - **`halt_diag.py`:** step 0's counts by hop type, k and width, the path node's probability, the
   width test and its primary cell, the tilt, `fork_tree_prediction`.
 
-To do before the bench:
-- **`train_extrap.py`:** a fixed stage budget (each stage runs `stage_steps` steps, checks logged,
-  the next stage at the budget's end, the run completed after the last).
-- **The grid:** the single-fork branch table (first hop by ℓ) left out for fork trees.
+- **`train_extrap.py`:** `--stage_budget true`, a fixed stage budget (each stage runs `stage_steps`
+  steps, a multiple of `check_interval`; checks logged; the next stage at the budget's end, reason
+  `budget` with whether the last check reached the threshold; the run completed after the last).
+- **The grid:** for fork trees the single-fork entries left out (first hop by ℓ, the accuracy given
+  the first hop and its guessing baseline; the trace grid's 2d + ℓ + 1 and accuracy by ℓ), a frontier
+  table in their place.
 
 ### Cost (estimates; the bench first)
 
 - **Step time:** S-TF 93 ms and chain of thought 38 ms at 438 tokens (L40S); at 774–960, perhaps
   150–170 and 60–70 ms.
-- **Per run, 24,000 steps:** S-TF about 1–1.2 h, chain of thought about 25–30 minutes, with checks
-  and the grid.
+- **Per run, 12,000 steps:** S-TF about 30–40 minutes, chain of thought about 15 minutes, with
+  checks and the grid.
 - **Step 0, halt_diag on the S runs:** about 10–20 minutes each.
-- **Total:** about 5–6 GPU-h.
+- **Total:** about 3–4 GPU-h.
 
 ### Commands
 
@@ -2383,9 +2386,9 @@ sbatch -p "${PART:-l40s}" -J extrap_halt_diag2 --time=01:00:00 slurm/extrap.sbat
 # 0b. the shortcut audit (CPU; done, passed); exit status 1 if a heuristic is flagged
 python -m looped_lm.extrap.audit --preset pilot --branching 2 --fork_tree true --dead_end_shorter true \
     --dead_end_terminals true --self_loops true --edges 248
-# once the fixed stage budget is implemented:
 MF="--preset pilot --branching 2 --fork_tree true --dead_end_shorter true --dead_end_terminals true --edges 248 \
-    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true --stage_budget true --stage_steps 6000"
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true --stages 3,4 \
+    --stage_budget true --stage_steps 6000"
 # 1. the step time of the last stage (writes nothing)
 sbatch -p "${PART:-l40s}" -J extrap_mf_bench --time=00:20:00 slurm/extrap.sbatch train_extrap $MF \
     --walk_supervision true --walk_target frontier --frozen_context true --handoff soft --eval_snap 0.1 \
@@ -2394,11 +2397,11 @@ sbatch -p "${PART:-l40s}" -J extrap_mf_bench_cot --time=00:20:00 slurm/extrap.sb
     --answer_format dfs_dead --init_from checkpoints/extrap/b2_cot_s0/ckpt_latest.pt --bench_steps 200
 # 2. the 6 runs
 for s in 0 1 2; do
-    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_stf_s$s --time=03:00:00 slurm/extrap.sbatch train_extrap $MF \
+    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_stf_s$s --time=02:00:00 slurm/extrap.sbatch train_extrap $MF \
         --run_name b2_mf_stf_s$s --seed $s --walk_supervision true --walk_target frontier \
         --frozen_context true --handoff soft --eval_snap 0.1 \
         --init_from checkpoints/extrap/b2_stfsnap_s$s/ckpt_latest.pt
-    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_cot_s$s --time=02:00:00 slurm/extrap.sbatch train_extrap $MF \
+    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_cot_s$s --time=01:00:00 slurm/extrap.sbatch train_extrap $MF \
         --run_name b2_mf_cot_s$s --seed $s --answer_format dfs_dead \
         --init_from checkpoints/extrap/b2_cot_s$s/ckpt_latest.pt
 done

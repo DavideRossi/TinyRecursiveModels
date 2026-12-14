@@ -37,6 +37,12 @@ equals F_{k-1} (overall and where F_{k-1} has two nodes), and keeps the own soft
 walk and branch table under "own". Chain of thought with backtracking (dfs_dead) has a decoding grid instead
 (write_trace_grid): per depth the answer accuracy, the trace's exact match, and the tokens written
 (one pass each) against the data's trace length, 2d + l + 1 in expectation.
+
+Fork trees (fork_tree; README "More forks"): the single-fork parts are left out, as l (the longest
+dead end) and the guessing baseline describe one fork: the first hop by l, the accuracy given the
+first hop and the baseline (branch), and the trace grid's 2d + l + 1 and accuracy by l. The
+frontier masses stay ("dead": every frontier node but the path's). Survival per hop by width and
+halting: halt_diag.py.
 """
 import argparse
 import json
@@ -271,12 +277,20 @@ def write_grid(run_dir: str, model, train: dict, data: ExtrapData, device, amp: 
              summary=summarize_grid(g["first"], train.get("threshold", 0.9), d_train, g["walk"]))
     if "walk_tf" in g:
         g["summary"]["hop_products"] = hop_products(g["first"], g["walk_tf"])
+    if train.get("fork_tree"):
+        g["fork_tree"] = True
+        for b in list(g.get("branch", {}).values()) + list(g.get("own", {}).get("branch", {}).values()):
+            for key in FORK_TREE_DROPPED:
+                b.pop(key, None)
     if "branch" in g:
         g["summary"]["branch"] = branch_summary(g)
     name = "grid.json" if ckpt == "latest" else f"grid_{ckpt}.json"
     with open(os.path.join(run_dir, name), "w") as f:
         json.dump(g, f, indent=1)
     return g
+
+
+FORK_TREE_DROPPED = ("first_hop_by_ell", "acc_given_first_hop")  # single-fork entries (module docstring)
 
 
 def branch_summary(g: dict) -> dict:
@@ -290,11 +304,12 @@ def branch_summary(g: dict) -> dict:
         if d < 2 or not b["first_hop"][1]:
             continue
         frac = lambda x: x[0] / x[1] if x[1] else None  # noqa: E731
-        right, wrong = frac(b["acc_given_first_hop"]["right"]), frac(b["acc_given_first_hop"]["wrong"])
+        given = b.get("acc_given_first_hop")
+        right, wrong = (frac(given["right"]), frac(given["wrong"])) if given else (None, None)
         opn = [k for k in range(d + 1) if b["open"][k]]
         w = np.asarray([b["open"][k] for k in opn], dtype=float)
         out[key] = {"acc_at_d_plus_1": g["first"][key][d], "first_hop": frac(b["first_hop"]),
-                    "first_hop_by_ell": {e: frac(x) for e, x in b["first_hop_by_ell"].items()},
+                    "first_hop_by_ell": {e: frac(x) for e, x in b.get("first_hop_by_ell", {}).items()},
                     "acc_first_hop_right": right, "acc_first_hop_wrong": wrong,
                     "guessing_baseline": None if right is None or wrong is None else (right + wrong) / 2,
                     "frontier_mass_min": min(b["frontier_mass"][:d + 1]),
@@ -314,15 +329,22 @@ def write_trace_grid(run_dir: str, model, train: dict, data: ExtrapData, device,
     samples = samples or train.get("grid_samples", 1000)
     g = {"kind": "trace", "depths": list(range(1, depth_max + 1)), "samples": samples, "checkpoint": ckpt,
          "step": step, "d_train": d_train, "per_depth": {}}
+    if train.get("fork_tree"):
+        g["fork_tree"] = True
     for d in g["depths"]:
         s = eval_set(data, d, samples)
         r = trace_accuracy(model, s, device, amp, trace_budget(d), isolate=isolation(train))
-        ell = s["ell"][:, 0].double() if "ell" in s else torch.zeros(len(s["tokens"]), dtype=torch.float64)
-        r["expected_tokens"] = float(torch.where(ell > 0, 2 * d + ell + 1, torch.full_like(ell, 2 * d)).mean())
+        if train.get("fork_tree"):
+            r.pop("by_ell", None)
+            r["expected_tokens"] = None
+        else:
+            ell = s["ell"][:, 0].double() if "ell" in s else torch.zeros(len(s["tokens"]), dtype=torch.float64)
+            r["expected_tokens"] = float(torch.where(ell > 0, 2 * d + ell + 1, torch.full_like(ell, 2 * d)).mean())
         g["per_depth"][str(d)] = r
+        ex = "" if r["expected_tokens"] is None else f", 2d + l + 1: {r['expected_tokens']:.2f}"
         print(f"trace grid d = {d}: answer {r['acc']:.3f}, exact {r['exact']:.3f}, mean tokens "
               f"{r['mean_tokens'] if r['mean_tokens'] is None else round(r['mean_tokens'], 2)} "
-              f"(data {r['ref_tokens']:.2f}, 2d + l + 1: {r['expected_tokens']:.2f})", flush=True)
+              f"(data {r['ref_tokens']:.2f}{ex})", flush=True)
     th = train.get("threshold", 0.9)
     g["summary"] = {"threshold": th, "solved": [d for d in g["depths"] if g["per_depth"][str(d)]["acc"] >= th],
                     "acc": {str(d): g["per_depth"][str(d)]["acc"] for d in g["depths"]}}
@@ -340,8 +362,9 @@ def print_trace_report(run_dir: str, g: dict, threshold: float) -> None:
     for d in g["depths"]:
         r = g["per_depth"][str(d)]
         mt = "-" if r["mean_tokens"] is None else f"{r['mean_tokens']:.2f}"
+        et = "-" if r.get("expected_tokens") is None else f"{r['expected_tokens']:.2f}"
         print(f"| {d} | {r['acc']:.3f}{' *' if r['acc'] >= threshold else ''} | {r['exact']:.3f} | {r['ended']:.3f} | "
-              f"{mt} | {r['ref_tokens']:.2f} | {r['expected_tokens']:.2f} | {d + 1} |")
+              f"{mt} | {r['ref_tokens']:.2f} | {et} | {d + 1} |")
     print(f"\n(* at >= {threshold})")
     by = {d: g["per_depth"][str(d)].get("by_ell") for d in g["depths"]}
     ells = sorted({int(e) for x in by.values() if x for e in x})
@@ -418,23 +441,33 @@ def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.
             print(f"| {d} | " + " | ".join(f) + " |")
     if "branch" in g:
         bs = branch_summary(g)
-        ells = sorted({int(e) for r in bs.values() for e in r["first_hop_by_ell"]})
         f3 = lambda x: "-" if x is None else f"{x:.3f}"  # noqa: E731
         fwd = (f"the snapped handoff, tau = {g['eval_snap']:g}; the own handoff's accuracy is in the table below"
                if "eval_snap" in g else "the model's own forward")
-        print(f"\nbranching 2: the branch point and the frontier ({fwd})\n")
-        print("| d | acc at n = d + 1 | first hop | " + " | ".join(f"first hop, l = {e}" for e in ells)
-              + " | acc, first hop right | acc, first hop wrong | guessing baseline | frontier mass, lowest k <= d + 1 "
-              "| path mass, open | dead-end mass, open |")
-        print("|---|---|---|" + "---|" * len(ells) + "---|---|---|---|---|---|")
-        for d, r in bs.items():
-            cols = [f3(r["acc_at_d_plus_1"]), f3(r["first_hop"])]
-            cols += [f3(r["first_hop_by_ell"].get(str(e))) for e in ells]
-            cols += [f3(r["acc_first_hop_right"]), f3(r["acc_first_hop_wrong"]), f3(r["guessing_baseline"]),
-                     f3(r["frontier_mass_min"]), f3(r["path_mass_open"]), f3(r["dead_mass_open"])]
-            print(f"| {d} | " + " | ".join(cols) + " |")
-        print("\n(guessing baseline: 1/2 (acc given the first hop right) + 1/2 (acc given it wrong); open: the "
-              "iterations whose true frontier has the path node and the dead end's node)")
+        if g.get("fork_tree"):
+            print(f"\nfork trees: the frontier ({fwd}; survival per hop by width and halting: halt_diag.py)\n")
+            print("| d | acc at n = d + 1 | frontier mass, lowest k <= d + 1 | path mass, open | dead-end mass, open |")
+            print("|---|---|---|---|---|")
+            for d, r in bs.items():
+                print(f"| {d} | " + " | ".join(f3(r[x]) for x in ("acc_at_d_plus_1", "frontier_mass_min",
+                                                                   "path_mass_open", "dead_mass_open")) + " |")
+            print("\n(open: the iterations whose true frontier has two or more nodes; dead-end mass: every node "
+                  "but the path's)")
+        else:
+            ells = sorted({int(e) for r in bs.values() for e in r["first_hop_by_ell"]})
+            print(f"\nbranching 2: the branch point and the frontier ({fwd})\n")
+            print("| d | acc at n = d + 1 | first hop | " + " | ".join(f"first hop, l = {e}" for e in ells)
+                  + " | acc, first hop right | acc, first hop wrong | guessing baseline | frontier mass, lowest k <= d + 1 "
+                  "| path mass, open | dead-end mass, open |")
+            print("|---|---|---|" + "---|" * len(ells) + "---|---|---|---|---|---|")
+            for d, r in bs.items():
+                cols = [f3(r["acc_at_d_plus_1"]), f3(r["first_hop"])]
+                cols += [f3(r["first_hop_by_ell"].get(str(e))) for e in ells]
+                cols += [f3(r["acc_first_hop_right"]), f3(r["acc_first_hop_wrong"]), f3(r["guessing_baseline"]),
+                         f3(r["frontier_mass_min"]), f3(r["path_mass_open"]), f3(r["dead_mass_open"])]
+                print(f"| {d} | " + " | ".join(cols) + " |")
+            print("\n(guessing baseline: 1/2 (acc given the first hop right) + 1/2 (acc given it wrong); open: the "
+                  "iterations whose true frontier has the path node and the dead end's node)")
     if "eval_snap" in g:
         print_snap(g)
     if cells:

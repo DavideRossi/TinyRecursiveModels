@@ -25,7 +25,11 @@ round(n_ratio * D_s) + n_offset (data.n_for_step; n_offset 0 by default). The lo
 iteration. Every check_interval steps of a stage, the check: first-query accuracy on the held-out
 set of every depth 1 ... D_s (check_samples each), read after every iteration; the stage passes
 when every depth is at >= threshold at every training count of the stage (the lowest over depths
-and counts). A stage that hasn't passed after stage_steps steps fails the run. The model is the
+and counts). A stage that hasn't passed after stage_steps steps fails the run. --stage_budget
+true: a fixed budget instead, every stage runs exactly stage_steps steps (a multiple of
+check_interval); the checks are logged and don't gate; at the budget's end the stage ends (reason
+"budget", with whether its last check reached the threshold) and the next begins; the run completes
+after the last. The model is the
 looped LM with linear injection (prelude 1, core 2, coda 1 by default), its n_loops set to the
 largest training count. --bptt full: gradients through every iteration; truncated:k: through the
 last k only. --edge_isolation true: every attention layer (prelude, core at every iteration, coda)
@@ -116,6 +120,7 @@ class ExtrapTrainConfig:
     beta2: float = 0.95
     grad_clip: float = 1.0
     stage_steps: int = 30000             # a stage still short of the threshold after this many steps fails the run
+    stage_budget: bool = False           # every stage runs exactly stage_steps steps; checks logged, not gating
     check_interval: int = 500
     check_samples: int = 1000
     threshold: float = 0.9
@@ -159,6 +164,9 @@ class ExtrapTrainConfig:
         ds = [int(x) for x in self.stages.split(",")]
         if not ds or ds[0] < 1 or any(b <= a for a, b in zip(ds, ds[1:])):
             raise ValueError(f"stages must be increasing depths >= 1, got {self.stages!r}")
+        if self.stage_budget and (self.stage_steps < 1 or self.stage_steps % self.check_interval):
+            raise ValueError(f"stage_budget needs stage_steps a positive multiple of check_interval "
+                             f"({self.stage_steps}, {self.check_interval})")
         return ds
 
     def grad_last(self):
@@ -336,6 +344,17 @@ def after_check(state: dict, value: float, step: int, cfg: ExtrapTrainConfig, nu
     entry = state["log"][-1]
     entry["check"] = value
     k = state["stage"]
+    if cfg.stage_budget:
+        if step - state["stage_start"] < cfg.stage_steps:
+            return None
+        last = k + 1 == num_stages
+        entry.update(end_step=step, reason="budget", check_passed=value >= cfg.threshold)
+        if last:
+            state["status"] = "completed"
+            return "completed"
+        state.update(stage=k + 1, stage_start=step)
+        state["log"].append(stage_entry(k + 1, cfg.stage_depths()[k + 1], step))
+        return "passed"
     if value >= cfg.threshold:
         last = k + 1 == num_stages
         entry.update(end_step=step, reason="completed" if last else "passed")
@@ -551,7 +570,8 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
         rows = [json.loads(line) for line in f]
     checks = [r for r in rows if "check/value" in r]
     res = {"run": cfg.run_name, "status": state["status"], "end_step": step, "stages": state["log"],
-           "stages_passed": sum(e["reason"] in ("passed", "completed") for e in state["log"]),
+           "stages_passed": sum(e["reason"] in ("passed", "completed") or bool(e.get("check_passed"))
+                                for e in state["log"]),
            "num_stages": len(depths), "d_train": depths[-1], "bptt": cfg.bptt,
            "last_check": checks[-1] if checks else None}
     if cfg.grid and not cfg.cot:  # (path_sep chain of thought: no iteration count; cost.py evaluates it)

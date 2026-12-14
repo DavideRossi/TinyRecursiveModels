@@ -340,7 +340,9 @@ def run_cfg(d, **kw):
 def test_training_runs_resumes_and_writes_the_grid():
     """A tiny run: threshold 0 passes every stage at its first check (stage checkpoints, result,
     grid of depths 1-4 by counts 1-16); an interrupted run resumed from its checkpoint ends with
-    the same weights and logs as the uninterrupted one; threshold > 1 fails at the stage limit."""
+    the same weights and logs as the uninterrupted one; threshold > 1 fails at the stage limit;
+    stage_budget runs every stage to stage_steps whatever the checks (logged at every interval),
+    and refuses a budget that isn't a positive multiple of check_interval."""
     with tempfile.TemporaryDirectory() as d:
         mc = tiny_cfg()
         res = train(run_cfg(d), mc)
@@ -376,6 +378,22 @@ def test_training_runs_resumes_and_writes_the_grid():
         res = train(run_cfg(d, run_name="fail", threshold=1.01, grid=False), mc)
         assert res["status"] == "failed" and res["stages_passed"] == 0 and res["end_step"] == 4
         assert res["stages"][0]["reason"] == "max_steps"
+
+        # stage_budget: every stage runs its budget, threshold 0 (passing at once) or 1.01 (never)
+        for th, passed in ((0.0, 2), (1.01, 0)):
+            res = train(run_cfg(d, run_name=f"budget{th}", threshold=th, stage_budget=True, grid=False), mc)
+            assert res["status"] == "completed" and res["end_step"] == 8 and res["stages_passed"] == passed, res
+            assert [(e["start_step"], e["end_step"], e["reason"], e["check_passed"]) for e in res["stages"]] == \
+                [(0, 4, "budget", passed > 0), (4, 8, "budget", passed > 0)]
+            checks = [json.loads(l)["step"] for l in open(os.path.join(d, f"budget{th}", "metrics.jsonl"))
+                      if "check/value" in l]
+            assert checks == [2, 4, 6, 8]
+        for kw in (dict(stage_steps=5), dict(stage_steps=0)):
+            try:
+                run_cfg(d, stage_budget=True, **kw).stage_depths()
+                raise AssertionError(f"accepted {kw}")
+            except ValueError:
+                pass
 
         # counts D_s + 1 ... 2 D_s + 1 (check and training), self-loops and reverse order in the data
         res = train(run_cfg(d, run_name="off", n_offset=1, self_loops=True, edge_order="reverse", grid_n_max=6), mc)
@@ -1808,7 +1826,9 @@ def test_halt_diag():
     whole decode; the snapped support's agreement equals branch_diag's; kept >= equal at every k; the
     errors and the accuracy sum to 1; the grid's readout at n = d + 1 equals the grid's; the report
     prints; on a tiny fork-tree S run, the tilt counted at every path fork with a leaf child and a
-    forking child (none at d <= 3) and its tables print; refused runs."""
+    forking child (none at d <= 3) and its tables print, and its grid without the single-fork
+    entries (the frontier table instead); a fork-tree chain-of-thought run's trace grid without
+    2d + l + 1 and the accuracy by l; refused runs."""
     import contextlib
     import io
     from looped_lm.extrap import branch_diag as bd
@@ -1867,6 +1887,26 @@ def test_halt_diag():
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             hd.print_run(r)
         assert "the width test" in rep.getvalue() and "the tilt" in rep.getvalue()
+        # its grid: the single-fork entries left out, the frontier table instead of the branch table
+        g = json.load(open(os.path.join(d, "tree", "grid.json")))
+        assert g["fork_tree"] and g["branch"] and g["own"]["branch"]
+        assert all(k not in b for b in list(g["branch"].values()) + list(g["own"]["branch"].values())
+                   for k in ex_grid.FORK_TREE_DROPPED)
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            ex_grid.print_report(os.path.join(d, "tree"), 0.9, False)
+        assert "fork trees: the frontier" in rep.getvalue() and "first hop" not in rep.getvalue()
+        # a fork-tree chain-of-thought run: its trace grid without 2d + l + 1 and the accuracy by l
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="tree_cot", stages="1,2", edges=248, grid_depth_max=4, answer_format="dfs_dead",
+                          fork_tree=True, edge_isolation=True, isolate_targets=True,
+                          **{k: v for k, v in B2.items() if k != "answer_format"}),
+                  tiny_cfg(vocab_size=data2.vocab_size))
+        g = json.load(open(os.path.join(d, "tree_cot", "grid.json")))
+        assert g["kind"] == "trace" and g["fork_tree"] and set(g["per_depth"]) == {"1", "2", "3", "4"}
+        assert all(x["expected_tokens"] is None and "by_ell" not in x for x in g["per_depth"].values())
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            ex_grid.print_report(os.path.join(d, "tree_cot"), 0.9, False)
+        assert "answer accuracy by the dead end" not in rep.getvalue()
         for kind, rd in (("h", "snap"), ("snap", "hard")):
             try:
                 hd.diagnose(os.path.join(d, rd), kind, "cpu", samples=4)
