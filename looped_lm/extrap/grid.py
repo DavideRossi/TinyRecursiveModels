@@ -419,7 +419,9 @@ def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.
         bs = branch_summary(g)
         ells = sorted({int(e) for r in bs.values() for e in r["first_hop_by_ell"]})
         f3 = lambda x: "-" if x is None else f"{x:.3f}"  # noqa: E731
-        print("\nbranching 2: the branch point and the frontier (the model's own forward)\n")
+        fwd = (f"the snapped handoff, tau = {g['eval_snap']:g}; the own handoff's accuracy is in the table below"
+               if "eval_snap" in g else "the model's own forward")
+        print(f"\nbranching 2: the branch point and the frontier ({fwd})\n")
         print("| d | acc at n = d + 1 | first hop | " + " | ".join(f"first hop, l = {e}" for e in ells)
               + " | acc, first hop right | acc, first hop wrong | guessing baseline | frontier mass, lowest k <= d + 1 "
               "| path mass, open | dead-end mass, open |")

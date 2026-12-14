@@ -44,7 +44,12 @@ The diagnostic on the S-TF checkpoints (no training):
 - **S's split is even only on average,** and core layer 1's lookup amplifies the imbalance.
 - **Stage A's chain of thought stops by length,** on correct path nodes, while H walks to d = 12.
 
-S-TF resumed at stage 2 with the snapped handoff in its checks and grid: planned, not run.
+S-TF resumed at stage 2 with the snapped handoff in its checks and grid (training unchanged):
+- **3 of 3 seeds pass stages 2–4,** in 3,000–6,000 steps in all. Stage 2 passes at its first check.
+- **Snapped:** 0.901–0.916 at d = 4, 0.769–0.784 at d = 8 (untrained past d = 4). Own soft
+  handoff: 0.696–0.731 and 0.598–0.618.
+- **The support goes wrong while the dead end is open:** at d = 8 it matches the frontier on
+  0.66–0.69 of those hops, against 0.86–0.87 of the one-node hops.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -1913,7 +1918,7 @@ to d = 12):
   a true frontier node at the branch in about 20% of samples.
 - It is not tuned again.
 
-### S-TF resumed with the snapped handoff (planned, not run)
+### S-TF resumed with the snapped handoff (3 of 3)
 
 **What follows by the reading above:** resume S-TF's curriculum from its checkpoints, with the
 snapped handoff in the stage checks and at inference. No design change.
@@ -1971,6 +1976,56 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.grid report checkpoints/extrap/b2_stfsnap_s{0,1,2}
 ```
+
+**Result.** Seeds 0 / 1 / 2; 7 / 6 / 4 minutes on an H100, about 0.3 GPU-h in all, below the
+estimate.
+
+**Both predictions are met.** Stage checks on the snapped handoff (threshold 0.90):
+
+| stage | passed at step | check |
+|---|---|---|
+| 2 (d ≤ 2) | 500 / 500 / 500, the first check | 0.994 / 0.989 / 0.987 |
+| 3 (d ≤ 3) | 3,000 / 2,500 / 1,500 | 0.900 / 0.912 / 0.902 |
+| 4 (d ≤ 4) | 6,000 / 4,500 / 3,000 | 0.916 / 0.905 / 0.901 |
+
+- Stages 3 and 4 took 1,000–3,000 steps each, against the 30,000-step limit.
+- Each passed at the first check that reached 0.90, after a steady climb. The margins are small,
+  and each run stopped when stage 4 passed.
+
+**Accuracy at n = d + 1** (ranges over the seeds; the earlier rows from the S-TF result and the
+diagnostic):
+
+| d | snapped | own soft handoff | S-TF before: own | diagnostic: snapped |
+|---|---|---|---|---|
+| 2 | 0.990–0.997 | 0.929–0.934 | 0.834–0.868 | 0.970–0.979 |
+| 3 | 0.945–0.959 | 0.788–0.804 | 0.639–0.651 | 0.757–0.776 |
+| 4 | 0.901–0.916 | 0.696–0.731 | 0.590–0.595 | 0.654–0.672 |
+| 5 | 0.846–0.865 | 0.641–0.682 | – | – |
+| 6 | 0.816–0.839 | 0.611–0.626 | – | – |
+| 7 | 0.771–0.794 | 0.589–0.615 | – | – |
+| 8 | 0.769–0.784 | 0.598–0.618 | 0.536–0.551 | 0.518–0.552 |
+
+- **Past d = 4 (untrained)** the snapped accuracy falls about 0.03 per depth. None of d = 5–8
+  reaches the threshold.
+- **Holding works:** at n = 36, d = 8 gives 0.784–0.792.
+- **The own handoff improved too,** but stays 0.14–0.22 below the snapped one from d = 3 on.
+
+**How often the snapped support equals F_{k−1}:**
+
+| d | k = 2 | k = 3 | k = 4 | k = 5 | k = 6 | k = 7 | k = 8 | k = 9 | two-node hops | one-node hops |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 4 | 0.993–0.999 | 0.847–0.863 | 0.829–0.855 | 0.899–0.915 | | | | | 0.859–0.878 | 0.950–0.956 |
+| 8 | 0.991–0.996 | 0.801–0.820 | 0.696–0.731 | 0.656–0.682 | 0.649–0.671 | 0.677–0.683 | 0.715–0.719 | 0.768–0.784 | 0.664–0.687 | 0.858–0.865 |
+
+- **The match is lowest in the middle hops and recovers at the end.** The errors pile up while the
+  dead end is open.
+- **At d ≤ 8, the accuracy at n = d + 1 is within 0.01 of the match at the last hop.**
+- **At the trained d = 4,** the match at k = 3–4 is 0.83–0.86, while the accuracy is 0.90–0.92.
+  So some wrong supports still end at t; a dropped dead-end node, for example, does no harm. The
+  exact match is the stricter measure. Which errors do no harm was not measured.
+
+**Not a clean resume,** as planned: the original runs had spent 30,000 steps at stage 2 before
+this.
 
 ## Open directions
 

@@ -1498,6 +1498,8 @@ def test_eval_snap_resumed_run():
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             ex_grid.print_report(os.path.join(d, "snap"), 0.9, False)
         assert "snapped handoff (tau = 0.1)" in rep.getvalue()
+        assert "frontier (the snapped handoff, tau = 0.1;" in rep.getvalue()
+        assert "own forward" not in rep.getvalue()
     for kw in (dict(eval_snap=0.1, handoff="hard", walk_supervision=True, n_offset=1, frozen_context=True),
                dict(eval_snap=0.1), dict(eval_snap=1.5, handoff="soft", frozen_context=True)):
         try:
