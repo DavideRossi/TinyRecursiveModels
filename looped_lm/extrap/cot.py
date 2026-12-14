@@ -14,11 +14,18 @@ query at the first node it writes that the prompt lists as a target, without the
 predict the end: d passes. With cache=True (the default) every pass after the prefill runs on the
 two new tokens only, attending to the cached keys and values of every layer; cache=False recomputes
 the whole sequence (the reference the tests compare it with).
+
+dfs_dead traces (README "Branching 2": every branch of the queried source in edge order, a dead end
+as "b_1 > ... > b_l > ⊥ <bt>", the target's branch as "a_1 > ... > t", then the end token):
+decode_trace writes one token per pass, greedily, until an end token (";" or <eos>): a trace of N
+tokens (the end included) takes N passes, the prefill included. The answer is the last node written
+before the end. The prompt (and the training pass) can carry the run's mask (data.attention_mask);
+the trace's own tokens attend causally, as the mask's rows after the first query do.
 """
 import torch
 import torch.nn.functional as F
 
-from ..dataset_generation.vocab import ARROW, TARGETS
+from ..dataset_generation.vocab import ARROW, EOS, SEP, TARGETS, VOCAB
 from ..model.layers import apply_rotary_pos_emb
 
 
@@ -29,11 +36,13 @@ def plain_blocks(model) -> list:
     return list(model.prelude) + list(model.core) + list(model.coda)
 
 
-def cot_loss(model, batch: dict):
+def cot_loss(model, batch: dict, isolate=False):
     """(mean cross-entropy over every answer token and end token of every query, first query's
-    answer entirely right under teacher forcing [B]): one pass at n_loops = 1."""
+    answer entirely right under teacher forcing [B]): one pass at n_loops = 1, with the mask isolate
+    (data.attention_mask)."""
+    from .data import attention_mask
     tok, lm_pos, lm_tgt = batch["tokens"], batch["lm_pos"], batch["lm_tgt"]
-    hidden = model(tok, n_loops=1)
+    hidden = model(tok, attn_mask=attention_mask(tok, isolate), n_loops=1)
     rows = torch.arange(len(tok), device=tok.device)[:, None]
     logits = model.head(hidden[rows, lm_pos]).float()  # [B, N, V]
     loss = F.cross_entropy(logits.flatten(0, 1), lm_tgt.flatten(), ignore_index=-100)
@@ -42,10 +51,10 @@ def cot_loss(model, batch: dict):
     return loss, ok
 
 
-def _block_step(block, x, cos, sin, kv: list, i: int):
+def _block_step(block, x, cos, sin, kv: list, i: int, attn_mask=None):
     """One block on the new positions x [B, S, W] (rotary tables of their absolute positions),
-    attending to the cached keys and values of block i and to the new positions causally; appends
-    the new keys and values to the cache."""
+    attending to the cached keys and values of block i and to the new positions causally (the
+    prefill: with attn_mask [B, 1, S, S] if given); appends the new keys and values to the cache."""
     a = block.attn
     B, S, _ = x.shape
     q, k, v = a.qkv_proj(block.attn_norm(x)).view(B, S, 3, a.num_heads, a.head_dim).unbind(2)
@@ -55,7 +64,9 @@ def _block_step(block, x, cos, sin, kv: list, i: int):
         k, v = torch.cat([kv[i][0], k], dim=2), torch.cat([kv[i][1], v], dim=2)
     kv[i] = (k, v)
     T = k.shape[2]
-    if T == S:
+    if T == S and attn_mask is not None:
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+    elif T == S:
         out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
     else:  # new position j (absolute T - S + j) sees every key up to itself
         mask = torch.ones(S, T, dtype=torch.bool, device=x.device).tril(T - S)
@@ -64,15 +75,16 @@ def _block_step(block, x, cos, sin, kv: list, i: int):
     return x + block.mlp(block.mlp_norm(x))
 
 
-def cached_pass(model, blocks: list, tokens: torch.Tensor, kv: list, start: int) -> torch.Tensor:
+def cached_pass(model, blocks: list, tokens: torch.Tensor, kv: list, start: int, attn_mask=None) -> torch.Tensor:
     """Hidden states (after the final norm) of tokens [B, S] at absolute positions start ... start + S - 1,
-    with the cache kv (one entry per block, None before the prefill) extended in place."""
+    with the cache kv (one entry per block, None before the prefill) extended in place; attn_mask:
+    the prefill's mask (start 0 only)."""
     S = tokens.shape[1]
     cos, sin = model.rotary(start + S)
     cos, sin = cos[start:], sin[start:]
     x = model.embed(tokens)
     for i, block in enumerate(blocks):
-        x = _block_step(block, x, cos, sin, kv, i)
+        x = _block_step(block, x, cos, sin, kv, i, attn_mask)
     return model.final_norm(x)
 
 
@@ -173,3 +185,107 @@ def cot_accuracy(model, batch: dict, device, amp: bool, max_nodes: int, bs: int 
     return {"acc": acc / N, "exact": exact / N, "ended": ended / N,
             "mean_nodes": nodes_sum / ended if ended else None, "mean_passes": passes_sum / ended if ended else None,
             "mean_tokens": tokens_sum / ended if ended else None, "samples": N}
+
+
+def trace_budget(depth: int) -> int:
+    """The most tokens a dfs_dead trace decode may write at a depth: the worst trace (a dead end of
+    depth - 1 first: 2 (depth - 1) + 2, then 2 depth - 1, then the end token) and 4 more."""
+    return 4 * depth + 5
+
+
+@torch.no_grad()
+def decode_trace(model, prompts: torch.Tensor, max_tokens: int, isolate=False, cache: bool = True) -> dict:
+    """Greedy decoding of dfs_dead traces (module docstring) for prompts [B, P] that end with the
+    query's "?", one token per pass, with the run's mask on the prompt (isolate). Returns tokens
+    [B, max_tokens] (written, -1 after the end), length [B] (tokens written, the end included; 0 if
+    it never ended), answer [B] (the last node written before the end, -1 if none or never ended)
+    and passes (run; a query of N tokens took N)."""
+    from .data import attention_mask
+    B, P = prompts.shape
+    blocks = plain_blocks(model)
+    kv = [None] * len(blocks)
+    mask = attention_mask(prompts, isolate)
+    if cache:
+        h = cached_pass(model, blocks, prompts, kv, 0, mask)[:, -1]
+    else:
+        h = model(prompts, attn_mask=mask, n_loops=1)[:, -1]
+    dev = prompts.device
+    out = torch.full((B, max_tokens), -1, dtype=torch.long, device=dev)
+    length = torch.zeros(B, dtype=torch.long, device=dev)
+    answer = torch.full((B,), -1, dtype=torch.long, device=dev)
+    ended = torch.zeros(B, dtype=torch.bool, device=dev)
+    is_node = torch.tensor([VOCAB.is_node(i) for i in range(model.config.vocab_size)], device=dev)
+    seq, passes = prompts, 1
+    for t in range(max_tokens):
+        tok = model.head(h).argmax(-1)
+        out[~ended, t] = tok[~ended]
+        node = ~ended & is_node[tok]
+        answer[node] = tok[node]
+        stop = ~ended & ((tok == SEP) | (tok == EOS))
+        length[stop] = t + 1
+        ended |= stop
+        if bool(ended.all()) or t + 1 == max_tokens:
+            break
+        if cache:
+            h = cached_pass(model, blocks, tok[:, None], kv, P + t)[:, -1]
+        else:
+            seq = torch.cat([seq, tok[:, None]], dim=1)
+            full = attention_mask(seq, isolate)
+            h = model(seq, attn_mask=full, n_loops=1)[:, -1]
+        passes += 1
+    answer[~ended] = -1
+    return {"tokens": out, "length": length, "answer": answer, "passes": passes}
+
+
+@torch.no_grad()
+def trace_accuracy(model, batch: dict, device, amp: bool, max_tokens: int, bs: int = 256, isolate=False) -> dict:
+    """Greedy dfs_dead decoding of the first query of every sample of a held-out set (one depth):
+    acc (ended, and the answer is the target), exact (the whole trace and its end, as the data's),
+    ended, and over those that ended mean_tokens (written, the end included) and mean_passes (the
+    same: one per token); ref_tokens: the data's trace length (the end included), over every sample.
+    With ell in the batch, also acc and mean_tokens by the dead end's length (by_ell)."""
+    was = model.training
+    model.eval()
+    P = int(batch["pos"][0, 0]) + 1
+    if not bool((batch["pos"][:, 0] + 1 == P).all()):
+        raise ValueError("first-query prompts of different lengths")
+    N = len(batch["tokens"])
+    acc = exact = ended = tokens_sum = ref_sum = 0
+    by = {}
+    for i in range(0, N, bs):
+        prompts = batch["tokens"][i:i + bs, :P].to(device)
+        tgt = batch["target"][i:i + bs, 0].to(device)
+        lm_pos, lm_tgt = batch["lm_pos"][i:i + bs].to(device), batch["lm_tgt"][i:i + bs].to(device)
+        first = (lm_tgt != -100) & (lm_pos < batch["pos"][i:i + bs, 1:2].to(device) if batch["pos"].shape[1] > 1
+                                    else lm_tgt != -100)
+        ref_len = first.sum(-1)
+        with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
+            r = decode_trace(model, prompts, max_tokens, isolate=isolate)
+        done = r["length"] > 0
+        ok = done & (r["answer"] == tgt)
+        acc += int(ok.sum())
+        ended += int(done.sum())
+        tokens_sum += int(r["length"][done].sum())
+        ref_sum += int(ref_len.sum())
+        for j in range(len(prompts)):
+            L = int(ref_len[j])
+            if bool(done[j]) and int(r["length"][j]) == L and L <= max_tokens:
+                exact += int(bool((r["tokens"][j, :L] == lm_tgt[j][first[j]]).all()))
+        if "ell" in batch:
+            ell = batch["ell"][i:i + bs, 0]
+            for e in ell.unique().tolist():
+                m = (ell == e).to(device)
+                x = by.setdefault(str(e), {"n": 0, "acc": 0, "ended": 0, "tokens": 0})
+                x["n"] += int(m.sum())
+                x["acc"] += int((ok & m).sum())
+                x["ended"] += int((done & m).sum())
+                x["tokens"] += int(r["length"][done & m].sum())
+    model.train(was)
+    out = {"acc": acc / N, "exact": exact / N, "ended": ended / N,
+           "mean_tokens": tokens_sum / ended if ended else None, "mean_passes": tokens_sum / ended if ended else None,
+           "ref_tokens": ref_sum / N, "samples": N}
+    if by:
+        out["by_ell"] = {e: {"samples": x["n"], "acc": x["acc"] / x["n"],
+                             "mean_tokens": x["tokens"] / x["ended"] if x["ended"] else None}
+                         for e, x in sorted(by.items(), key=lambda kv: int(kv[0]))}
+    return out

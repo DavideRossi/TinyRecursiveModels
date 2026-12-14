@@ -12,7 +12,9 @@ computed once; gradients reach it from every iteration (nothing is detached).
 Between iterations, after the readout h_k (coda and final norm) of iteration k, the query's next
 core input is the injection W [v ; e] (e: the prelude's output at the query), with v the handoff:
 - latent: the state s_k (the core's output);
-- soft: softmax(head(h_k) over the node tokens) @ the node embeddings, trained end to end;
+- soft: softmax(head(h_k) over the node tokens) @ the node embeddings, trained end to end; with a
+  teacher (the batch's frontier [B, Q, P, F], branching 2: README "Branching 2"), the even mix of
+  the embeddings of the true frontier F_{k-1} instead (⊥ is never in it: not a node token);
 - hard: the embedding of one node: the true current node walk[k - 1] when a teacher (the batch's
   walk) is given (training with teacher forcing), else the argmax of head(h_k) over the node tokens,
   in training too without teacher forcing. The argmax is discrete, so no gradient reaches earlier
@@ -102,13 +104,19 @@ def rms(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
 def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1):
     """v for the iteration after k (module docstring), rescaled to `scale` (the RMS of s_1, [B, Q, 1],
     no gradient). s: the state s_k [B, Q, W]; h: the readout h_k; teacher: the batch's walk [B, Q, P]
-    (hard handoff in training) or None."""
+    (hard handoff in training), its frontier [B, Q, P, F] (soft handoff in training, the frontier
+    teacher: the mean of the embeddings of F_{k-1}'s nodes, -1 slots left out) or None."""
     if handoff == "latent":
         v = s
     elif handoff in ("soft", "hard"):
         ids = node_ids(model.config.vocab_size, s.device)
         if handoff == "hard" and teacher is not None:
             v = model.embed(teacher[:, :, min(k - 1, teacher.shape[-1] - 1)])
+        elif handoff == "soft" and teacher is not None:
+            f = teacher[:, :, min(k - 1, teacher.shape[2] - 1)]  # [B, Q, F]
+            valid = (f >= 0).to(s.dtype)
+            e = model.embed(f.clamp(min=0)).to(s.dtype) * valid[..., None]
+            v = e.sum(-2) / valid.sum(-1, keepdim=True).clamp(min=1)
         else:
             logits = model.head(h)[..., ids].float()
             if handoff == "soft":

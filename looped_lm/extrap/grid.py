@@ -24,6 +24,16 @@ n = d + 1 next to the product of the per-step accuracies of iterations 1 ... d +
 then the d hops), and, apart, the hold step: the per-step accuracy at k = d + 2 ... n_max, the
 target handed over and read back (its mean and its lowest). The hold step is the same computation at
 every such k, so a product over it would count one failure many times.
+
+Branching 2 (README "Branching 2: plural states"; the batch has frontier and ell): the grid also
+holds, per depth, "branch": the first hop's accuracy (iteration 2 decodes a_1, not the dead end's
+first node) overall and by the dead end's length l; the accuracy at n = d + 1 given the first hop
+right and given it wrong, and the guessing baseline 1/2 (right) + 1/2 (wrong); and the mass of the
+softmax over the node tokens (the soft handoff's distribution) on the true frontier F_{k-1} after
+every iteration k, with its split between the path node and the dead end's node where the frontier
+has both. Chain of thought with backtracking (dfs_dead) has a decoding grid instead
+(write_trace_grid): per depth the answer accuracy, the trace's exact match, and the tokens written
+(one pass each) against the data's trace length, 2d + l + 1 in expectation.
 """
 import argparse
 import json
@@ -34,8 +44,9 @@ import numpy as np
 import torch
 
 from ..model import LoopedLM, ModelConfig
-from .data import ExtrapData, attention_mask, eval_set, n_range
-from .frozen import frozen_readout
+from .data import ExtrapData, attention_mask, eval_set, n_range, isolation
+from .cot import trace_accuracy, trace_budget
+from .frozen import frozen_readout, node_ids
 
 
 def frozen_handoff(train: dict):
@@ -65,16 +76,42 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
     ok_first = torch.zeros(n_max, dtype=torch.long, device=device)
     ok_all, ok_walk = torch.zeros_like(ok_first), torch.zeros_like(ok_first)
     N, Q = batch["pos"].shape
+    branch = not teacher and "frontier" in batch and batch["frontier"].shape[-1] >= 2
+    if branch:
+        ids = node_ids(model.config.vocab_size, device)
+        col = torch.full((model.config.vocab_size,), -1, dtype=torch.long, device=device)
+        col[ids] = torch.arange(len(ids), device=device)
+        mass = {k: torch.zeros(n_max, dtype=torch.float64, device=device) for k in ("frontier", "path", "dead")}
+        n_open = torch.zeros(n_max, dtype=torch.long, device=device)
+        hop_ok = torch.zeros(N, dtype=torch.bool, device=device)
+        ans_ok = torch.zeros(N, dtype=torch.bool, device=device)
     for i in range(0, N, bs):
         tok, pos, tgt, walk = (batch[k][i:i + bs].to(device) for k in ("tokens", "pos", "target", "walk"))
         rows = torch.arange(len(tok), device=device)[:, None]
+        if branch:
+            front, depth = batch["frontier"][i:i + bs, 0].to(device), batch["depth"][i:i + bs].to(device)
 
         def readout(k, h):
-            pred = model.head(h if frozen else h[rows, pos]).argmax(-1)  # [b, Q]
+            logits = model.head(h if frozen else h[rows, pos])  # [b, Q, V]
+            pred = logits.argmax(-1)
             ok = pred == tgt
             ok_first[k - 1] += ok[:, 0].sum()
             ok_all[k - 1] += ok.sum()
             ok_walk[k - 1] += (pred[:, 0] == walk[:, 0, min(k - 1, walk.shape[-1] - 1)]).sum()
+            if branch:
+                sl = slice(i, i + len(tok))
+                if k == 2:
+                    hop_ok[sl] = pred[:, 0] == walk[:, 0, 1]
+                at = depth + 1 == k
+                ans_ok[sl] = torch.where(at, ok[:, 0], ans_ok[sl])
+                p = torch.softmax(logits[:, 0][..., ids].float(), -1)  # [b, nodes]
+                f = front[:, min(k - 1, front.shape[1] - 1)]  # [b, F]
+                pf = torch.where(f >= 0, p.gather(1, col[f.clamp(min=0)].clamp(min=0)), torch.zeros_like(f, dtype=p.dtype))
+                mass["frontier"][k - 1] += pf.sum().double()
+                both = (f[:, 1:] >= 0).any(-1)
+                n_open[k - 1] += both.sum()
+                mass["path"][k - 1] += pf[both, 0].sum().double()
+                mass["dead"][k - 1] += pf[both, 1:].sum().double()
         with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
             if frozen:
                 frozen_readout(model, tok, pos, n_max, readout, attention_mask(tok, isolate), frozen,
@@ -82,8 +119,21 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
             else:
                 model.readout_states(tok, n_max, readout, attention_mask(tok, isolate))
     model.train(was)
-    return {"first": (ok_first.float() / N).tolist(), "all": (ok_all.float() / (N * Q)).tolist(),
-            "walk": (ok_walk.float() / N).tolist(), "samples": N}
+    out = {"first": (ok_first.float() / N).tolist(), "all": (ok_all.float() / (N * Q)).tolist(),
+           "walk": (ok_walk.float() / N).tolist(), "samples": N}
+    if branch:
+        ell, depth = batch["ell"][:, 0].to(device), batch["depth"].to(device)
+        two = depth >= 2
+        by = {str(e): [int((hop_ok & (ell == e) & two).sum()), int(((ell == e) & two).sum())]
+              for e in sorted(set(ell[two].tolist()))}
+        given = {"right": [int((ans_ok & hop_ok & two).sum()), int((hop_ok & two).sum())],
+                 "wrong": [int((ans_ok & ~hop_ok & two).sum()), int((~hop_ok & two).sum())]}
+        out["branch"] = {"first_hop": [int((hop_ok & two).sum()), int(two.sum())], "first_hop_by_ell": by,
+                         "acc_given_first_hop": given, "frontier_mass": (mass["frontier"] / N).tolist(),
+                         "open": n_open.tolist(),
+                         "path_mass_open": (mass["path"] / n_open.clamp(min=1)).tolist(),
+                         "dead_mass_open": (mass["dead"] / n_open.clamp(min=1)).tolist()}
+    return out
 
 
 def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, amp: bool, bs: int = 256,
@@ -97,6 +147,8 @@ def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, 
         s = eval_set(data, d, samples)
         r = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen)
         out["first"][str(d)], out["all"][str(d)], out["walk"][str(d)] = r["first"], r["all"], r["walk"]
+        if "branch" in r:
+            out.setdefault("branch", {})[str(d)] = r["branch"]
         print(f"grid d = {d}: " + " ".join(f"{a:.2f}" for a in r["first"]), flush=True)
         print(f"grid walk d = {d}: " + " ".join(f"{a:.2f}" for a in r["walk"]), flush=True)
         if frozen == "hard":
@@ -169,7 +221,9 @@ def load_run(run_dir: str, ckpt: str = "latest", device="cpu"):
     t = ck["train_config"]
     data = ExtrapData(edges=t["edges"], num_targets=t["num_targets"], num_queries=t["num_queries"],
                       branching=t["branching"], edge_order=t.get("edge_order", "random"),
-                      self_loops=t.get("self_loops", False), answer_format=t.get("answer_format", "direct"))
+                      self_loops=t.get("self_loops", False), answer_format=t.get("answer_format", "direct"),
+                      dead_end_shorter=t.get("dead_end_shorter", False),
+                      dead_end_terminals=t.get("dead_end_terminals", False))
     return model, t, data, ck
 
 
@@ -188,20 +242,99 @@ def write_grid(run_dir: str, model, train: dict, data: ExtrapData, device, amp: 
     depth_max, n_max = depth_max or d_max, n_max or n_def
     samples = samples or train.get("grid_samples", 1000)
     g = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp,
-                 isolate=train.get("edge_isolation", False), frozen=frozen_handoff(train))
+                 isolate=isolation(train), frozen=frozen_handoff(train))
     g.update(checkpoint=ckpt, step=step, d_train=d_train,
              summary=summarize_grid(g["first"], train.get("threshold", 0.9), d_train, g["walk"]))
     if "walk_tf" in g:
         g["summary"]["hop_products"] = hop_products(g["first"], g["walk_tf"])
+    if "branch" in g:
+        g["summary"]["branch"] = branch_summary(g)
     name = "grid.json" if ckpt == "latest" else f"grid_{ckpt}.json"
     with open(os.path.join(run_dir, name), "w") as f:
         json.dump(g, f, indent=1)
     return g
 
 
+def branch_summary(g: dict) -> dict:
+    """Per depth >= 2 of a grid with "branch": the accuracy at n = d + 1, the first hop (overall and
+    by l), the accuracy given the first hop right / wrong, the guessing baseline 1/2 (right) + 1/2
+    (wrong), the lowest frontier mass over k = 1 ... d + 1, and the path and dead-end mass averaged
+    over the iterations where the frontier has both."""
+    out = {}
+    for key, b in g["branch"].items():
+        d = int(key)
+        if d < 2 or not b["first_hop"][1]:
+            continue
+        frac = lambda x: x[0] / x[1] if x[1] else None  # noqa: E731
+        right, wrong = frac(b["acc_given_first_hop"]["right"]), frac(b["acc_given_first_hop"]["wrong"])
+        opn = [k for k in range(d + 1) if b["open"][k]]
+        w = np.asarray([b["open"][k] for k in opn], dtype=float)
+        out[key] = {"acc_at_d_plus_1": g["first"][key][d], "first_hop": frac(b["first_hop"]),
+                    "first_hop_by_ell": {e: frac(x) for e, x in b["first_hop_by_ell"].items()},
+                    "acc_first_hop_right": right, "acc_first_hop_wrong": wrong,
+                    "guessing_baseline": None if right is None or wrong is None else (right + wrong) / 2,
+                    "frontier_mass_min": min(b["frontier_mass"][:d + 1]),
+                    "path_mass_open": float(np.average([b["path_mass_open"][k] for k in opn], weights=w)) if opn else None,
+                    "dead_mass_open": float(np.average([b["dead_mass_open"][k] for k in opn], weights=w)) if opn else None}
+    return out
+
+
+def write_trace_grid(run_dir: str, model, train: dict, data: ExtrapData, device, amp: bool, ckpt: str = "latest",
+                     depth_max: int = 0, samples: int = 0, step: int = None) -> dict:
+    """The decoding grid of a dfs_dead chain-of-thought run (grid.json): per depth 1 ... depth_max
+    (default as the loops' grid), cot.trace_accuracy of the first query with the run's mask, and
+    expected_tokens, the mean of 2d + l + 1 over the set (the trace length expected over the order
+    of the two branches)."""
+    d_max, _, d_train = grid_defaults(train, data)
+    depth_max = depth_max or d_max
+    samples = samples or train.get("grid_samples", 1000)
+    g = {"kind": "trace", "depths": list(range(1, depth_max + 1)), "samples": samples, "checkpoint": ckpt,
+         "step": step, "d_train": d_train, "per_depth": {}}
+    for d in g["depths"]:
+        s = eval_set(data, d, samples)
+        r = trace_accuracy(model, s, device, amp, trace_budget(d), isolate=isolation(train))
+        ell = s["ell"][:, 0].double() if "ell" in s else torch.zeros(len(s["tokens"]), dtype=torch.float64)
+        r["expected_tokens"] = float(torch.where(ell > 0, 2 * d + ell + 1, torch.full_like(ell, 2 * d)).mean())
+        g["per_depth"][str(d)] = r
+        print(f"trace grid d = {d}: answer {r['acc']:.3f}, exact {r['exact']:.3f}, mean tokens "
+              f"{r['mean_tokens'] if r['mean_tokens'] is None else round(r['mean_tokens'], 2)} "
+              f"(data {r['ref_tokens']:.2f}, 2d + l + 1: {r['expected_tokens']:.2f})", flush=True)
+    th = train.get("threshold", 0.9)
+    g["summary"] = {"threshold": th, "solved": [d for d in g["depths"] if g["per_depth"][str(d)]["acc"] >= th],
+                    "acc": {str(d): g["per_depth"][str(d)]["acc"] for d in g["depths"]}}
+    name = "grid.json" if ckpt == "latest" else f"grid_{ckpt}.json"
+    with open(os.path.join(run_dir, name), "w") as f:
+        json.dump(g, f, indent=1)
+    return g
+
+
+def print_trace_report(run_dir: str, g: dict, threshold: float) -> None:
+    print(f"\n## {run_dir} (chain of thought, dfs_dead; step {g.get('step')}, D_train {g['d_train']}, "
+          f"{g['samples']} samples per depth)\n")
+    print("| d | answer | exact trace | ended | mean tokens (= passes) | data's trace | 2d + l + 1 | S's iterations d + 1 |")
+    print("|---|---|---|---|---|---|---|---|")
+    for d in g["depths"]:
+        r = g["per_depth"][str(d)]
+        mt = "-" if r["mean_tokens"] is None else f"{r['mean_tokens']:.2f}"
+        print(f"| {d} | {r['acc']:.3f}{' *' if r['acc'] >= threshold else ''} | {r['exact']:.3f} | {r['ended']:.3f} | "
+              f"{mt} | {r['ref_tokens']:.2f} | {r['expected_tokens']:.2f} | {d + 1} |")
+    print(f"\n(* at >= {threshold})")
+    by = {d: g["per_depth"][str(d)].get("by_ell") for d in g["depths"]}
+    ells = sorted({int(e) for x in by.values() if x for e in x})
+    if ells:
+        print("\nanswer accuracy by the dead end's length l:\n")
+        print("| d | " + " | ".join(f"l = {e}" for e in ells) + " |")
+        print("|---|" + "---|" * len(ells))
+        for d in g["depths"]:
+            x = by[d] or {}
+            print(f"| {d} | " + " | ".join(f"{x[str(e)]['acc']:.3f}" if str(e) in x else "-" for e in ells) + " |")
+
+
 def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.json") -> None:
     with open(os.path.join(run_dir, name)) as f:
         g = json.load(f)
+    if g.get("kind") == "trace":
+        return print_trace_report(run_dir, g, threshold)
     walk = g.get("walk")  # grids written before the walk readout have none
     s = summarize_grid(g["first"], threshold, g["d_train"], walk)
     print(f"\n## {run_dir} ({name}, step {g.get('step')}, D_train {g['d_train']}, {g['samples']} samples per depth)\n")
@@ -231,6 +364,23 @@ def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.
             f = [("-" if x is None else f"{x:.3f}") for x in
                  (r["acc_at_d_plus_1"], r["product_to_d_plus_1"], r["hold_mean"], r["hold_min"])]
             print(f"| {d} | " + " | ".join(f) + " |")
+    if "branch" in g:
+        bs = branch_summary(g)
+        ells = sorted({int(e) for r in bs.values() for e in r["first_hop_by_ell"]})
+        f3 = lambda x: "-" if x is None else f"{x:.3f}"  # noqa: E731
+        print("\nbranching 2: the branch point and the frontier (the model's own forward)\n")
+        print("| d | acc at n = d + 1 | first hop | " + " | ".join(f"first hop, l = {e}" for e in ells)
+              + " | acc, first hop right | acc, first hop wrong | guessing baseline | frontier mass, lowest k <= d + 1 "
+              "| path mass, open | dead-end mass, open |")
+        print("|---|---|---|" + "---|" * len(ells) + "---|---|---|---|---|---|")
+        for d, r in bs.items():
+            cols = [f3(r["acc_at_d_plus_1"]), f3(r["first_hop"])]
+            cols += [f3(r["first_hop_by_ell"].get(str(e))) for e in ells]
+            cols += [f3(r["acc_first_hop_right"]), f3(r["acc_first_hop_wrong"]), f3(r["guessing_baseline"]),
+                     f3(r["frontier_mass_min"]), f3(r["path_mass_open"]), f3(r["dead_mass_open"])]
+            print(f"| {d} | " + " | ".join(cols) + " |")
+        print("\n(guessing baseline: 1/2 (acc given the first hop right) + 1/2 (acc given it wrong); open: the "
+              "iterations whose true frontier has the path node and the dead end's node)")
     if cells:
         n_max = g["n_max"]
         tables = [("first-query accuracy", g["first"])]
@@ -266,8 +416,12 @@ def main(argv=None):
     if a.cmd == "eval":
         device = torch.device(a.device if a.device != "cuda" or torch.cuda.is_available() else "cpu")
         model, train, data, ck = load_run(a.run_dir, a.ckpt, device)
-        write_grid(a.run_dir, model, train, data, device, device.type == "cuda", a.ckpt, a.depth_max, a.n_max,
-                   a.samples, ck.get("step"))
+        if train.get("answer_format") == "dfs_dead":
+            write_trace_grid(a.run_dir, model, train, data, device, device.type == "cuda", a.ckpt, a.depth_max,
+                             a.samples, ck.get("step"))
+        else:
+            write_grid(a.run_dir, model, train, data, device, device.type == "cuda", a.ckpt, a.depth_max, a.n_max,
+                       a.samples, ck.get("step"))
         print_report(a.run_dir, train.get("threshold", 0.9), True,
                      "grid.json" if a.ckpt == "latest" else f"grid_{a.ckpt}.json")
     else:

@@ -24,7 +24,7 @@ import torch
 
 from ..dataset_generation.generate import make_sample
 from ..dataset_generation.vocab import ARROW, BOS, TARGETS
-from .data import EVAL_SEED, attention_mask, encode, n_range
+from .data import EVAL_SEED, attention_mask, encode, n_range, isolation
 from .grid import load_run, refuse_frozen
 
 
@@ -99,7 +99,7 @@ def analyze(run_dir: str, ckpt: str, depth: int, samples: int, n_max: int, devic
     ss = [make_sample(task, EVAL_SEED, i, "eval", stream=d) for i in range(samples)]
     patterns = [chain_pattern(s) for s in ss]
     ok = correct_by_n(model, encode(ss), n_max, device, device.type == "cuda",
-                      isolate=train.get("edge_isolation", False))
+                      isolate=isolation(train))
     cols = ok[:, [d - 1, d]]  # n = d, n = d + 1
     unsolved = ~ok.any(1)
     res = {"run": run_dir, "ckpt": ckpt, "step": ck.get("step"), "depth": d, "samples": samples, "n_max": n_max,

@@ -58,10 +58,10 @@ from torch.utils.data import DataLoader
 from ..model import LoopedLM, ModelConfig
 from ..model.layers import Block
 from ..train import _add_fields, param_groups
-from .cot import cot_accuracy, cot_loss
+from .cot import cot_accuracy, cot_loss, trace_accuracy, trace_budget
 from .frozen import HANDOFFS, frozen_readout
 from .data import ExtrapData, StageStream, attention_mask, eval_set, n_for_step, n_range
-from .grid import accuracy_by_n, write_grid
+from .grid import accuracy_by_n, write_grid, write_trace_grid
 
 PRESETS = {
     "pilot": {"stages": "1,2,3,4", "edges": 128, "batch_size": 128},
@@ -80,15 +80,21 @@ class ExtrapTrainConfig:
     num_targets: int = 8
     num_queries: int = 4
     branching: int = 1
+    dead_end_shorter: bool = False       # dead ends of lengths 1 ... d - 1 (branching 1 at d = 1; data.py)
+    dead_end_terminals: bool = False     # "x > ⊥" after every dead end (the vocabulary gains ⊥)
     edge_order: str = "random"           # random | reverse (each chain's edges after their successors)
     self_loops: bool = False             # an edge "t > t" on every target, counted in the edges
     n_ratio: float = 2.0                 # training counts D_s + n_offset ... round(n_ratio * D_s) + n_offset
     n_offset: int = 0
     edge_isolation: bool = False         # edge-list positions attend only within their own edge (data.attention_mask)
+    isolate_targets: bool = False        # (with edge_isolation) the target list attends only to BOS and itself
     walk_supervision: bool = False       # also a loss after every iteration k: the current node a_{k-1} (walk_loss)
     walk_weight: float = 0.5             # the loss: (1 - w) final answer + w mean over the iterations
-    answer_format: str = "direct"        # direct | path_sep: chain of thought (cot.py): one pass at n = 1,
-    #                                      the loss on every answer token, the check by greedy decoding
+    walk_target: str = "path"            # path: the current node on the path | frontier: the uniform
+    #                                      distribution over the true frontier F_{k-1} (soft labels; the soft
+    #                                      handoff then teacher-forced on the frontier's even mix)
+    answer_format: str = "direct"        # direct | path_sep | dfs_dead: chain of thought (cot.py): one pass at
+    #                                      n = 1, the loss on every answer token, the check by greedy decoding
     frozen_context: bool = False         # from iteration 2 on only the query positions iterate (frozen.py)
     handoff: str = "latent"              # latent | soft | hard: what the query passes on (frozen context only)
     teacher_forcing: bool = True         # hard handoff in training: the true current node (true) or its own
@@ -126,11 +132,17 @@ class ExtrapTrainConfig:
     def data(self) -> ExtrapData:
         return ExtrapData(edges=self.edges, num_targets=self.num_targets, num_queries=self.num_queries,
                           branching=self.branching, edge_order=self.edge_order, self_loops=self.self_loops,
-                          answer_format=self.answer_format)
+                          answer_format=self.answer_format, dead_end_shorter=self.dead_end_shorter,
+                          dead_end_terminals=self.dead_end_terminals)
 
     @property
     def cot(self) -> bool:
-        return self.answer_format == "path_sep"
+        return self.answer_format in ("path_sep", "dfs_dead")
+
+    @property
+    def isolation(self):
+        """The mask (data.attention_mask): False, True (the edges) or "targets" (and the target list)."""
+        return "targets" if self.edge_isolation and self.isolate_targets else self.edge_isolation
 
     def counts(self, max_depth: int) -> tuple:
         """The training counts (lo, hi) of a stage of maximum depth max_depth (chain of thought: 1, 1)."""
@@ -154,11 +166,20 @@ class ExtrapTrainConfig:
     def check_walk(self) -> None:
         """walk_supervision needs: n_offset >= 1 (at n = d the final answer would be the target and the
         iteration's node a_{d-1}); full backpropagation (every iteration's loss reaches the core);
-        branching 1 (the path is then the only walk from x); 0 < walk_weight <= 1."""
+        branching 1 (the path is then the only walk from x), or dead_end_shorter (the path is the one
+        branch that reaches the target, and the frontier is defined); 0 < walk_weight <= 1. Also:
+        isolate_targets needs edge_isolation; walk_target path or frontier."""
+        if self.isolate_targets and not self.edge_isolation:
+            raise ValueError("isolate_targets needs edge_isolation true (it extends the edge mask)")
+        if self.walk_target not in ("path", "frontier"):
+            raise ValueError(f"walk_target must be path or frontier, got {self.walk_target!r}")
         if not self.walk_supervision:
+            if self.walk_target != "path":
+                raise ValueError("walk_target frontier needs walk_supervision true")
             return
         problems = [s for bad, s in ((self.n_offset < 1, "n_offset >= 1"), (self.bptt != "full", "bptt full"),
-                                     (self.branching != 1, "branching 1"),
+                                     (self.branching != 1 and not self.dead_end_shorter,
+                                      "branching 1 or dead_end_shorter"),
                                      (not 0 < self.walk_weight <= 1, "0 < walk_weight <= 1")) if bad]
         if problems:
             raise ValueError("walk_supervision needs " + ", ".join(problems))
@@ -166,7 +187,8 @@ class ExtrapTrainConfig:
     def check_frozen(self) -> None:
         """frozen_context (frozen.py) needs full backpropagation and refuses chain of thought; the soft
         and hard handoffs need frozen context, and the hard one walk supervision (its teacher, and the
-        per-iteration loss); teacher_forcing false needs the hard handoff."""
+        per-iteration loss); teacher_forcing false needs the hard handoff; walk_target frontier needs
+        the soft handoff with teacher forcing (its teacher: the frontier's even mix)."""
         if self.handoff not in HANDOFFS:
             raise ValueError(f"handoff must be one of {HANDOFFS}, got {self.handoff!r}")
         if not self.frozen_context:
@@ -174,6 +196,9 @@ class ExtrapTrainConfig:
                 raise ValueError(f"handoff {self.handoff} needs frozen_context true")
         if not self.teacher_forcing and (self.handoff != "hard" or not self.frozen_context):
             raise ValueError("teacher_forcing false needs frozen_context true and handoff hard")
+        if self.walk_target == "frontier" and (self.handoff != "soft" or not self.frozen_context
+                                               or not self.teacher_forcing):
+            raise ValueError("walk_target frontier needs frozen_context true, handoff soft and teacher_forcing true")
         if not self.frozen_context:
             return
         problems = [s for bad, s in ((self.bptt != "full", "bptt full"), (self.cot, "answer_format direct"),
@@ -188,17 +213,19 @@ class ExtrapTrainConfig:
         return self.handoff if self.frozen_context else None
 
     def check_cot(self) -> None:
-        """answer_format path_sep (chain of thought) is a plain pass with causal attention: it refuses
-        the walk supervision, the edge-isolation mask and branching other than 1."""
+        """Chain of thought (answer_format path_sep or dfs_dead) is a plain pass at n = 1: it refuses
+        the walk supervision; path_sep needs branching 1, dfs_dead dead_end_terminals. The mask is
+        allowed (README "Branching 2": the same mask as the loops; stage A ran without)."""
         if not self.cot:
             if self.answer_format != "direct":
-                raise ValueError(f"answer_format must be direct or path_sep, got {self.answer_format!r}")
+                raise ValueError(f"answer_format must be direct, path_sep or dfs_dead, got {self.answer_format!r}")
             return
         problems = [s for bad, s in ((self.walk_supervision, "walk_supervision false"),
-                                     (self.edge_isolation, "edge_isolation false"),
-                                     (self.branching != 1, "branching 1")) if bad]
+                                     (self.answer_format == "path_sep" and self.branching != 1, "branching 1"),
+                                     (self.answer_format == "dfs_dead" and not self.dead_end_terminals,
+                                      "dead_end_terminals true")) if bad]
         if problems:
-            raise ValueError("answer_format path_sep needs " + ", ".join(problems))
+            raise ValueError(f"answer_format {self.answer_format} needs " + ", ".join(problems))
 
 
 def lr_at(step: int, cfg: ExtrapTrainConfig) -> float:
@@ -222,7 +249,7 @@ def answer_loss(model, batch: dict, n: int, grad_last=None, isolate: bool = Fals
 
 
 def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float = 0.5, frozen: str = None,
-              teacher_forcing: bool = True):
+              teacher_forcing: bool = True, walk_target: str = "path"):
     """(loss, first-query correct [B], {"final": answer loss, "walk": mean per-iteration loss}) after n
     iterations, with the coda and head read after every iteration k = 1 ... n at every query's
     position: the per-iteration target is the current node a_{k-1} of the query's path (x at k = 1,
@@ -230,20 +257,30 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
     term the mean over the n iterations with equal weights. Full backpropagation only. frozen: the
     handoff with frozen context (frozen.py); the hard one is handed the true current node (teacher
     forcing), or with teacher_forcing False its own argmax node (no gradient to earlier
-    iterations through the discrete index; the embedding row handed over trains, as the teacher's)."""
+    iterations through the discrete index; the embedding row handed over trains, as the teacher's).
+    walk_target "frontier" (branching 2): the per-iteration target is the uniform distribution over
+    the true frontier F_{k-1} (batch["frontier"]; cross-entropy against soft labels over the
+    vocabulary, its floor the labels' entropy), and the soft handoff is handed the frontier's even mix
+    (frozen.handoff_vector)."""
     tok, pos, walk = batch["tokens"], batch["pos"], batch["walk"]
     rows = torch.arange(len(tok), device=tok.device)[:, None]
     P = walk.shape[-1]
     terms, last = [], {}
+    front = batch["frontier"] if walk_target == "frontier" else None
 
     def readout(k, h):
         logits = model.head(h if frozen else h[rows, pos]).float()  # [B, Q, V]
-        terms.append(F.cross_entropy(logits.flatten(0, 1), walk[:, :, min(k - 1, P - 1)].flatten()))
+        if front is None:
+            terms.append(F.cross_entropy(logits.flatten(0, 1), walk[:, :, min(k - 1, P - 1)].flatten()))
+        else:
+            f = front[:, :, min(k - 1, front.shape[2] - 1)]  # [B, Q, F]
+            q = torch.zeros_like(logits).scatter_add_(-1, f.clamp(min=0), (f >= 0).float())
+            terms.append(F.cross_entropy(logits.flatten(0, 1), (q / q.sum(-1, keepdim=True)).flatten(0, 1)))
         if k == n:
             last["logits"] = logits
     if frozen:
-        frozen_readout(model, tok, pos, n, readout, attention_mask(tok, isolate), frozen,
-                       walk if frozen == "hard" and teacher_forcing else None)
+        teacher = (walk if frozen == "hard" and teacher_forcing else front if frozen == "soft" else None)
+        frozen_readout(model, tok, pos, n, readout, attention_mask(tok, isolate), frozen, teacher)
     else:
         model.readout_states(tok, n, readout, attention_mask(tok, isolate))
     logits = last["logits"]
@@ -266,10 +303,15 @@ def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, 
             "walk": {d: x["walk"] for d, x in r.items()}}
 
 
-def cot_check(model, sets: dict, max_depth: int, device, amp: bool) -> dict:
+def cot_check(model, sets: dict, max_depth: int, device, amp: bool, fmt: str = "path_sep", isolate=False) -> dict:
     """The stage check of chain of thought: greedy decoding of the first query at every depth
-    1 ... max_depth (cot.cot_accuracy, at most max_depth + 4 nodes); value: the lowest answer accuracy."""
-    r = {d: cot_accuracy(model, sets[d], device, amp, max_depth + 4) for d in range(1, max_depth + 1)}
+    1 ... max_depth (path_sep: cot.cot_accuracy, at most max_depth + 4 nodes; dfs_dead:
+    cot.trace_accuracy, at most trace_budget(max_depth) tokens); value: the lowest answer accuracy."""
+    if fmt == "dfs_dead":
+        r = {d: trace_accuracy(model, sets[d], device, amp, trace_budget(max_depth), isolate=isolate)
+             for d in range(1, max_depth + 1)}
+    else:
+        r = {d: cot_accuracy(model, sets[d], device, amp, max_depth + 4) for d in range(1, max_depth + 1)}
     per_depth = {d: x["acc"] for d, x in r.items()}
     return {"value": min(per_depth.values()), "per_depth": per_depth, "cot": r}
 
@@ -305,14 +347,25 @@ def load_init(model: LoopedLM, path: str, model_cfg: ModelConfig) -> None:
     e.g. a phase 1 induction run, or this trainer's). The model configs must agree except in n_loops,
     which only sets the initialization scale here (each call sets its own count). A model without
     the injection map W (n_loops = 1: chain of thought) takes every weight but W, which only the loop
-    uses; nothing else may be left out."""
+    uses; nothing else may be left out. A larger vocabulary here (⊥, dead_end_terminals) takes the
+    checkpoint's embedding rows and keeps its own initialization for the new ones, with a log line."""
     saved = torch.load(path, map_location="cpu", weights_only=False)
     theirs, ours = dict(saved["model_config"]), model_cfg.to_dict()
-    diff = sorted(k for k in set(theirs) | set(ours) if k != "n_loops" and theirs.get(k) != ours.get(k))
+    grow = theirs.get("vocab_size", ours["vocab_size"]) < ours["vocab_size"]
+    diff = sorted(k for k in set(theirs) | set(ours) if k != "n_loops" and not (grow and k == "vocab_size")
+                  and theirs.get(k) != ours.get(k))
     if diff:
         raise ValueError(f"--init_from {path}: model config differs in " +
                          ", ".join(f"{k} ({theirs.get(k)} there, {ours.get(k)} here)" for k in diff))
     state = dict(saved["model"])
+    if grow:
+        own = model.embed.weight.detach().clone()
+        old = state["embed.weight"]
+        own[:len(old)] = old.to(own.dtype)
+        state["embed.weight"] = own
+        print(f"--init_from {path}: vocabulary {theirs['vocab_size']} there, {ours['vocab_size']} here: "
+              f"{ours['vocab_size'] - theirs['vocab_size']} new embedding row(s), initialized as the model's",
+              flush=True)
     if not model_cfg.linear_injection and "inject.weight" in state and "inject.weight" not in model.state_dict():
         w = state.pop("inject.weight")
         print(f"--init_from {path}: dropped inject.weight ({w.numel():,} parameters), the injection map: "
@@ -337,7 +390,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     n_hi = cfg.counts(depths[-1])[1]
     if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
         print(f"note: the edge budget holds depths up to {data.max_depth()}, less than 3 D_train", flush=True)
-    model_cfg = dataclasses.replace(model_cfg, n_loops=n_hi)
+    model_cfg = dataclasses.replace(model_cfg, n_loops=n_hi, vocab_size=data.vocab_size)
     bench = cfg.bench_steps > 0
     result_path = os.path.join(cfg.run_dir, "result.json")
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
@@ -409,13 +462,13 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             g["lr"] = lr_at(step, cfg)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
             if cfg.cot:
-                loss, ok = cot_loss(model, batch)
+                loss, ok = cot_loss(model, batch, cfg.isolation)
             elif cfg.walk_supervision:
-                loss, ok, part = walk_loss(model, batch, n, cfg.edge_isolation, cfg.walk_weight, cfg.frozen,
-                                           cfg.teacher_forcing)
+                loss, ok, part = walk_loss(model, batch, n, cfg.isolation, cfg.walk_weight, cfg.frozen,
+                                           cfg.teacher_forcing, cfg.walk_target)
                 parts.append(part)
             else:
-                loss, ok = answer_loss(model, batch, n, grad_last, cfg.edge_isolation, cfg.frozen)
+                loss, ok = answer_loss(model, batch, n, grad_last, cfg.isolation, cfg.frozen)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -444,7 +497,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             log(row)
             losses, accs, ns, times, parts = [], [], [], [], []
         if (step - state["stage_start"]) % cfg.check_interval == 0 and cfg.cot:
-            c = cot_check(model, sets, depths[k], device, amp)
+            c = cot_check(model, sets, depths[k], device, amp, cfg.answer_format, cfg.isolation)
             log({"step": step, "stage": k, "check/value": c["value"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
                  "check/cot": {str(d): v for d, v in c["cot"].items()}})
@@ -453,13 +506,14 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                   + " ".join(f"d{d} {v:.2f}" for d, v in c["per_depth"].items()) + "]"
                   + (f" -> {outcome}" if outcome else ""), flush=True)
             for d, x in c["cot"].items():
-                print(f"    d{d}: answer {x['acc']:.2f}, exact path {x['exact']:.2f}, ended {x['ended']:.2f}, "
-                      f"mean nodes {x['mean_nodes'] if x['mean_nodes'] is None else round(x['mean_nodes'], 2)}",
-                      flush=True)
+                mean = x.get("mean_nodes", x.get("mean_tokens"))
+                print(f"    d{d}: answer {x['acc']:.2f}, exact {x['exact']:.2f}, ended {x['ended']:.2f}, "
+                      f"mean {'nodes' if 'mean_nodes' in x else 'tokens'} "
+                      f"{mean if mean is None else round(mean, 2)}", flush=True)
             if outcome in ("passed", "completed"):
                 save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
         elif (step - state["stage_start"]) % cfg.check_interval == 0:
-            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.edge_isolation, cfg.frozen)
+            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.isolation, cfg.frozen)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
                  "check/acc": {str(d): v for d, v in c["acc"].items()},
@@ -488,9 +542,13 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
            "stages_passed": sum(e["reason"] in ("passed", "completed") for e in state["log"]),
            "num_stages": len(depths), "d_train": depths[-1], "bptt": cfg.bptt,
            "last_check": checks[-1] if checks else None}
-    if cfg.grid and not cfg.cot:  # (chain of thought: no iteration count; cost.py evaluates it)
+    if cfg.grid and not cfg.cot:  # (path_sep chain of thought: no iteration count; cost.py evaluates it)
         g = write_grid(cfg.run_dir, model, dataclasses.asdict(cfg), data, device, amp, step=step,
                        depth_max=cfg.grid_depth_max, n_max=cfg.grid_n_max, samples=cfg.grid_samples)
+        res["grid_summary"] = g["summary"]
+    elif cfg.grid and cfg.answer_format == "dfs_dead":  # decoding per depth, with tokens and passes
+        g = write_trace_grid(cfg.run_dir, model, dataclasses.asdict(cfg), data, device, amp, step=step,
+                             depth_max=cfg.grid_depth_max, samples=cfg.grid_samples)
         res["grid_summary"] = g["summary"]
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)

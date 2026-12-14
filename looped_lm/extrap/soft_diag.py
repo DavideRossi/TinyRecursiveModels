@@ -30,7 +30,7 @@ import numpy as np
 import torch
 
 from .cot import listed_targets
-from .data import attention_mask, eval_set
+from .data import attention_mask, eval_set, isolation
 from .frozen import frozen_readout, node_ids
 from .grid import accuracy_by_n, frozen_handoff, grid_defaults, hop_products, load_run, walk_through
 
@@ -103,7 +103,7 @@ def diagnose(run_dir: str, device, depth_max: int = 0, n_max: int = 0, samples: 
     d_max, n_def, d_train = grid_defaults(train, data)
     depth_max, n_max = depth_max or d_max, n_max or n_def
     samples = samples or train.get("grid_samples", 1000)
-    amp, isolate = torch.device(device).type == "cuda", train.get("edge_isolation", False)
+    amp, isolate = torch.device(device).type == "cuda", isolation(train)
     out = {"run": run_dir, "step": ck.get("step"), "depths": list(range(1, depth_max + 1)), "n_max": n_max,
            "samples": samples, "categories": list(CATEGORIES), "argmax": {"first": {}, "walk": {}, "walk_tf": {}},
            "soft_distribution": {}}

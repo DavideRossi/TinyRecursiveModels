@@ -692,7 +692,8 @@ def test_cot_cache_decode_and_loss():
 
 def test_cot_training_run():
     """A tiny chain-of-thought run: n = 1 at every step, the check by greedy decoding (check/cot),
-    no grid; path_sep refuses the edge-isolation mask."""
+    no grid; the edge-isolation mask is accepted; path_sep refuses walk supervision and branching 2,
+    dfs_dead a task without dead-end terminals."""
     with tempfile.TemporaryDirectory() as d:
         res = train(run_cfg(d, run_name="cot", answer_format="path_sep"), tiny_cfg())
         rd = os.path.join(d, "cot")
@@ -705,10 +706,13 @@ def test_cot_training_run():
         assert json.load(open(os.path.join(rd, "config.json")))["model"]["n_loops"] == 1
         model, t, data, _ = ex_grid.load_run(rd)
         assert data.answer_format == "path_sep"
-        for kw in (dict(edge_isolation=True), dict(walk_supervision=True, n_offset=1)):
+        run_cfg(d, answer_format="path_sep", edge_isolation=True).check_cot()
+        for kw in (dict(answer_format="path_sep", walk_supervision=True, n_offset=1),
+                   dict(answer_format="path_sep", branching=2, dead_end_shorter=True, dead_end_terminals=True),
+                   dict(answer_format="dfs_dead", branching=2, dead_end_shorter=True)):
             try:
-                train(run_cfg(d, run_name="bad", answer_format="path_sep", **kw), tiny_cfg())
-                raise AssertionError(f"path_sep with {kw} was accepted")
+                train(run_cfg(d, run_name="bad", **kw), tiny_cfg())
+                raise AssertionError(f"{kw} was accepted")
             except ValueError:
                 pass
 
@@ -1111,6 +1115,235 @@ def test_cost_harness():
     assert s["serial_layers"] == 2 and abs(s["flops"] - 2.1e9) < 1 and s["latency_ms"] == 0.5
     assert cost.slopes({"1": {"n": None}}, 1, 4)["serial_layers"] is None
 
+
+B2 = dict(branching=2, dead_end_shorter=True, dead_end_terminals=True, self_loops=True)
+
+
+def test_branching2_generator_and_checker():
+    """Branching 2 with dead ends shorter than the path, each ending in "> ⊥" (README "Branching
+    2"): at every depth 1-8 the same 438 tokens with 136 edges; per query (d >= 2) the target's
+    branch of length d and a dead end of length 1 ... d - 1, its last node's only edge "> ⊥" (b = 1
+    at d = 1); ⊥ never from a target or an inner node; branches in the order of their first edge;
+    the checker accepts the samples and refuses a dead end as long as the path; dfs_dead writes
+    the dead ends before the target's branch with "> ⊥ <bt>"; refused configs."""
+    from looped_lm.dataset_generation.vocab import ARROW, BACKTRACK, DEAD_END
+    data = ExtrapData(edges=136, **B2)
+    assert data.max_depth() == 8 and data.vocab_size == DEAD_END + 1
+    ells = {}
+    for d in range(1, 9):
+        task = data.task(d)
+        for i in range(6):
+            s = make_sample(task, 0, i, "debug")
+            assert len(s) == 438 and s.num_edges == 136, (d, len(s))
+            check_sample(s, "direct", num_edges=136, num_targets=8, target_self_loops=True,
+                         dead_end_shorter=True, dead_end_terminals=True)
+            p = parse(s.tokens)
+            out = {}
+            for u, v in p.edges:
+                out.setdefault(u, []).append(v)
+            pos = {e: k for k, e in enumerate(p.edges)}
+            for q in s.queries:
+                br, tb = q["branches"], q["target_branch"]
+                assert len(br) == (2 if d >= 2 else 1) and br[tb] == list(q["path"]) and len(br[tb]) == d
+                assert out[q["target"]] == [q["target"]]
+                order = [pos[(q["source"], b[0])] for b in br]
+                assert order == sorted(order)
+                for k, b in enumerate(br):
+                    if k != tb:
+                        assert 1 <= len(b) <= d - 1 and out[b[-1]] == [DEAD_END]
+                        assert all(out[u] == [v] for u, v in zip(b, b[1:]))
+                        ells.setdefault(d, set()).add(len(b))
+    assert all(ells[d] == set(range(1, d)) for d in (2, 3, 4)), ells
+    # refused: branches of equal length (b = 2 without dead_end_shorter), dead ends without "> ⊥"
+    for kw, check in ((dict(branching=2), dict(dead_end_shorter=True)),
+                      (dict(branching=2, dead_end_shorter=True), dict(dead_end_terminals=True))):
+        s = make_sample(TaskConfig.from_dict(dict(BASE, depth=3, **kw)), 0, 0, "debug")
+        try:
+            check_sample(s, "direct", **check)
+            raise AssertionError(f"{kw} accepted as {check}")
+        except CheckError:
+            pass
+    dfs = ExtrapData(edges=136, answer_format="dfs_dead", **B2)
+    for d in (1, 3):
+        for i in range(6):
+            s = make_sample(dfs.task(d), 0, i, "debug")
+            check_sample(s, "dfs_dead", target_self_loops=True, dead_end_shorter=True, dead_end_terminals=True)
+            q = s.queries[0]
+            want = []
+            for k, b in enumerate(q["branches"]):
+                want += [x for u in b for x in (ARROW, u)][1:]
+                if k == q["target_branch"]:
+                    break
+                want += [ARROW, DEAD_END, BACKTRACK]
+            assert list(s.tokens[q["answer_start"]:q["answer_end"]]) == want
+    for bad in (dict(BASE, depth=3, branching=2, dead_end_shorter=True, uniform_shape=False),
+                dict(BASE, depth=3, branching=2, dead_end_terminals=True, terminal_edges=True),
+                dict(BASE, depth=3, branching=2, answer_format="dfs_dead")):
+        try:
+            TaskConfig.from_dict(bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    assert "dead_end_shorter" not in TaskConfig.from_dict(dict(BASE, depth=2)).to_dict()
+
+
+def test_frontier_and_target_isolation():
+    """frontier [B, Q, P, F]: x at k = 0, then the path node in slot 0 (the target from k = d on)
+    and the dead end's k-th node in slot 1 while k <= ell, -1 after; ⊥ never in it. The "targets"
+    mask: as the edge mask, except that the target list sees BOS and itself only."""
+    from looped_lm.dataset_generation.vocab import DEAD_END
+    data = ExtrapData(edges=136, **B2)
+    b = eval_set(data, 4, 16)
+    f, ell, walk = b["frontier"], b["ell"], b["walk"]
+    assert f.shape[:3] == walk.shape and f.shape[-1] == 2 and not (f == DEAD_END).any()
+    assert torch.equal(f[..., 0], walk)
+    for i in range(16):
+        for j in range(f.shape[1]):
+            e = int(ell[i, j])
+            assert 1 <= e <= 3
+            assert (f[i, j, 1:e + 1, 1] >= 0).all() and (f[i, j, e + 1:, 1] == -1).all() and f[i, j, 0, 1] == -1
+    tok = b["tokens"]
+    m1, m2 = attention_mask(tok, True), attention_mask(tok, "targets")
+    t0 = int((tok[0] == TARGETS).nonzero()[0])
+    from looped_lm.dataset_generation.vocab import QUERY
+    q0 = int((tok[0] == QUERY).nonzero()[0])
+    rows = torch.zeros(tok.shape[1], dtype=torch.bool)
+    rows[t0:q0] = True
+    assert torch.equal(m1[:, :, ~rows], m2[:, :, ~rows])
+    assert not m2[0, 0, t0:q0, 1:t0].any() and m1[0, 0, t0:q0, 1:t0].all()
+    assert m2[0, 0, t0:q0, 0].all() and torch.equal(m2[0, 0, t0:q0, t0:q0], m1[0, 0, t0:q0, t0:q0])
+
+
+def test_frontier_teacher_loss_and_settings():
+    """The soft handoff's frontier teacher: the even mix of F_{k-1}'s embeddings (-1 slots left out),
+    at the RMS of s_1, with a gradient into the embedding. walk_target frontier: the per-iteration
+    term is the cross-entropy against the uniform labels over F_{k-1}, the floor of its entropy
+    (log 2 while a dead end is open); the loss backpropagates. Refused settings."""
+    from looped_lm.extrap.frozen import handoff_vector, rms
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg(vocab_size=ExtrapData(**B2).vocab_size))
+    data = ExtrapData(edges=72, num_targets=8, **B2)
+    b = eval_set(data, 3, 4)
+    s, h = torch.randn(4, b["pos"].shape[1], 32), torch.randn(4, b["pos"].shape[1], 32)
+    scale = rms(s)
+    for k in (1, 2, 4):
+        f = b["frontier"][:, :, min(k - 1, b["frontier"].shape[2] - 1)]
+        e = torch.stack([torch.stack([m.embed(r[r >= 0]).mean(0) for r in fq]) for fq in f])
+        v = handoff_vector(m, "soft", s, h, scale, b["frontier"], k=k)
+        assert torch.allclose(v, e * scale / rms(e), atol=1e-5)
+    assert torch.autograd.grad(v.sum(), m.embed.weight)[0].abs().sum() > 0
+    loss, ok, part = walk_loss(m, b, 4, "targets", 0.5, "soft", walk_target="frontier")
+    loss.backward()
+    assert torch.isfinite(loss) and m.core[0].attn.qkv_proj.weight.grad.abs().sum() > 0
+    from looped_lm.extrap.frozen import frozen_readout
+    logs = []
+    with torch.no_grad():
+        frozen_readout(m, b["tokens"], b["pos"], 4, lambda k, h: logs.append(m.head(h).float()),
+                       attention_mask(b["tokens"], "targets"), "soft", b["frontier"])
+    terms = []
+    for k, lg in enumerate(logs, 1):
+        f, lp = b["frontier"][:, :, min(k - 1, 3)], lg.log_softmax(-1)
+        terms.append(torch.stack([-lp[i, j, f[i, j][f[i, j] >= 0]].mean()
+                                  for i in range(f.shape[0]) for j in range(f.shape[1])]).mean())
+    assert torch.allclose(part["walk"], torch.stack(terms).mean(), atol=1e-4), (part, terms)
+    ExtrapTrainConfig(walk_supervision=True, n_offset=1, walk_target="frontier", frozen_context=True,
+                      handoff="soft", edge_isolation=True, isolate_targets=True, **B2).check_walk()
+    for kw in (dict(walk_target="frontier"), dict(walk_target="nodes", walk_supervision=True, n_offset=1),
+               dict(isolate_targets=True), dict(walk_supervision=True, n_offset=1, branching=2)):
+        try:
+            ExtrapTrainConfig(**kw).check_walk()
+            raise AssertionError(f"accepted {kw}")
+        except ValueError:
+            pass
+    for kw in (dict(handoff="hard"), dict(handoff="soft", teacher_forcing=False), dict(handoff="latent")):
+        try:
+            ExtrapTrainConfig(walk_supervision=True, n_offset=1, walk_target="frontier", frozen_context=True,
+                              **B2, **kw).check_frozen()
+            raise AssertionError(f"accepted {kw}")
+        except ValueError:
+            pass
+
+
+def test_dfs_dead_trace_decode_and_fit():
+    """dfs_dead chain of thought with the "targets" mask: decode_trace with and without the cache
+    agree; a small model fitted to one batch writes every trace exactly (dead end, ⊥, backtrack,
+    path, end), answers right, and its tokens per answer equal the data's (2d if the target's
+    branch comes first, 2d + 2 ell + 2 if the dead end does)."""
+    from looped_lm.extrap.cot import cot_loss, decode_trace, trace_accuracy, trace_budget
+    torch.manual_seed(0)
+    data = ExtrapData(edges=56, num_targets=8, num_queries=2, answer_format="dfs_dead", **B2)
+    b = eval_set(data, 3, 8)
+    P = int(b["pos"][0, 0]) + 1
+    prompts = b["tokens"][:, :P]
+    m0 = LoopedLM(tiny_cfg(n_loops=1, vocab_size=data.vocab_size)).eval()
+    r1, r2 = (decode_trace(m0, prompts, 9, isolate="targets", cache=c) for c in (True, False))
+    assert all(torch.equal(r1[k], r2[k]) for k in ("tokens", "length", "answer")) and r1["passes"] == r2["passes"]
+    m = LoopedLM(tiny_cfg(width=64, head_dim=32, mlp_hidden=128, n_loops=1, vocab_size=data.vocab_size))
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    for _ in range(400):
+        loss, _ = cot_loss(m, b, "targets")
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    a = trace_accuracy(m, b, "cpu", False, trace_budget(3), isolate="targets")
+    assert a["acc"] == a["exact"] == a["ended"] == 1.0 and a["mean_tokens"] == a["ref_tokens"], (loss, a)
+    assert set(a["by_ell"]) <= {"1", "2"} and sum(x["samples"] for x in a["by_ell"].values()) == 8
+    assert 6 <= a["ref_tokens"] <= 12  # 2d = 6 (target's branch first) ... 2d + 2 ell + 2 = 12 (ell 2 first)
+
+def test_branching2_runs_and_grids():
+    """Tiny branching-2 runs of the three conditions (README "Branching 2"), each from a branching-1
+    checkpoint whose embedding grows by the ⊥ row (log line; the old rows copied): H-TF and S-TF
+    write the grid with the branch table (first hop by ell, accuracy given the first hop, the
+    frontier mass), CoT dfs_dead the trace grid (answer, exact, tokens, 2d + ell + 1)."""
+    import contextlib
+    import io
+    base = dict(edges=72, stages="1,2,3", grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
+                **B2)
+    runs = {"htf": dict(walk_supervision=True, frozen_context=True, handoff="hard"),
+            "stf": dict(walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier"),
+            "cot": dict(answer_format="dfs_dead")}
+    with tempfile.TemporaryDirectory() as d:
+        assert train(run_cfg(d, run_name="b1", grid=False, self_loops=True), tiny_cfg(), stop_after=1) == \
+            {"interrupted_at": 1}
+        ckpt = os.path.join(d, "b1", "ckpt_latest.pt")
+        w0 = torch.load(ckpt, weights_only=False)["model"]["embed.weight"]
+        for name, kw in runs.items():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                res = train(run_cfg(d, run_name=name, init_from=ckpt, **base, **kw), tiny_cfg())
+            assert res["status"] == "completed", (name, res)
+            assert "1 new embedding row(s)" in out.getvalue(), out.getvalue()[:400]
+            rd = os.path.join(d, name)
+            model, t, data, _ = ex_grid.load_run(rd)
+            assert model.config.vocab_size == w0.shape[0] + 1 and data.dead_end_terminals
+            w = torch.load(os.path.join(rd, "ckpt_latest.pt"), weights_only=False)["model"]["embed.weight"]
+            assert w.shape[0] == w0.shape[0] + 1
+            g = json.load(open(os.path.join(rd, "grid.json")))
+            if name == "cot":
+                r = g["per_depth"]["3"]
+                assert g["kind"] == "trace" and {"acc", "exact", "mean_tokens", "ref_tokens", "expected_tokens",
+                                                 "by_ell"} <= set(r)
+            else:
+                br = g["branch"]["3"]
+                assert {"first_hop", "first_hop_by_ell", "acc_given_first_hop", "frontier_mass"} <= set(br)
+                assert set(br["first_hop_by_ell"]) <= {"1", "2"} and len(br["frontier_mass"]) == g["n_max"]
+                sm = g["summary"]["branch"]
+                assert set(sm) == {"2", "3", "4"} and {"guessing_baseline", "frontier_mass_min"} <= set(sm["3"])
+            with contextlib.redirect_stdout(io.StringIO()) as rep:
+                ex_grid.print_report(rd, 0.9, False)
+            assert ("first hop" in rep.getvalue()) == (name != "cot")
+
+
+def test_branch_audit_lookahead():
+    """The branch-point audit: j-hop lookahead (pick the child not reaching ⊥ within j hops) is
+    right for every dead end of ell <= j and at chance for longer ones; the other heuristics are
+    near chance and not flagged."""
+    from looped_lm.extrap.audit import BRANCH_HEURISTICS, branch_audit
+    data = ExtrapData(edges=136, **B2)
+    r = branch_audit(data.task(5), 150, 4.0)
+    assert r["lookahead_3"]["by_ell"]["3"] == 1.0 and r["lookahead_1"]["by_ell"]["1"] == 1.0
+    assert 0.3 < r["lookahead_1"]["by_ell"]["4"] < 0.7 and r["lookahead_3"]["accuracy"] < 1.0
+    assert all(not r[h]["flag"] for h in BRANCH_HEURISTICS) and all(abs(r[h]["z"]) < 4 for h in BRANCH_HEURISTICS)
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

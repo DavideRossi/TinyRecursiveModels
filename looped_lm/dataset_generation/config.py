@@ -13,7 +13,7 @@ STEP_NAMES = [">"] + STRIDES  # the keys of stride_mix
 
 EDGE_ORDERS = ("random", "reverse", "forward")
 TARGET_POSITIONS = ("after", "before")
-ANSWER_FORMATS = ("direct", "path", "frontier", "dfs", "dfs_sep", "dfs_term", "copy")
+ANSWER_FORMATS = ("direct", "path", "frontier", "dfs", "dfs_sep", "dfs_term", "dfs_dead", "copy")
 TARGETS_MODES = ("per_component", "fixed")
 SYNTAXES = ("arrow", "pair")
 
@@ -148,6 +148,16 @@ class TaskConfig:
                    edge_order random; randomly interleaved with forward / reverse). They count
                    toward the edge count (num_targets edges of padding fewer). Off by default (and
                    then left out of the saved config).
+    dead_end_shorter: (uniform_shape) the target's branch has the sample's depth d, every dead-end
+                   branch a length drawn uniformly from 1 ... d - 1, per branch; at d = 1 no dead end
+                   fits, so the component is one branch (branching 1). A target-less padding
+                   component has the same branch lengths (no branch ends at a target). Off by
+                   default (and then left out of the saved config).
+    dead_end_terminals: every branch end that is not a target gets one more edge, "x > ⊥" (a dead
+                   end; padding and filler included), and a target none. Unlike terminal_edges it
+                   is allowed with target_self_loops (the target's own edge is its self-loop). The
+                   answer format dfs_dead needs it. Off by default (and then left out of the saved
+                   config).
     """
     name: str = "default"
     depth: Any = 4
@@ -170,6 +180,8 @@ class TaskConfig:
     stride_mix: Optional[dict] = None
     uniform_shape: bool = False
     target_self_loops: bool = False
+    dead_end_shorter: bool = False
+    dead_end_terminals: bool = False
 
     def __post_init__(self):
         self.depth = Dist.from_spec(self.depth)
@@ -203,8 +215,13 @@ class TaskConfig:
         return int(self.terminal_edges)
 
     def component_edges(self, depth: int, branching: int) -> int:
-        """Edges of a component of this shape (terminal edges included)."""
-        return (depth + self.term) * branching
+        """Edges of a component of this shape with a target (terminal edges included); with
+        dead_end_shorter, at its longest (every dead end of length d - 1)."""
+        dead = int(self.dead_end_terminals)
+        if self.dead_end_shorter:
+            b = branching if depth > 1 else 1
+            return depth + (b - 1) * (depth - 1 + dead)
+        return (depth + self.term) * branching + (branching - 1) * dead
 
     @property
     def extra_edges(self) -> int:
@@ -285,7 +302,7 @@ class TaskConfig:
         """Upper bound on the nodes of a sample: edges + components (one source each)."""
         components = self.num_targets.max if self.fixed else self.num_queries.max + self.num_distractors.max
         if self.total_edges is not None:
-            min_size = self.d_depth.min * self.d_branching.min
+            min_size = 1 if self.dead_end_shorter else self.d_depth.min * self.d_branching.min
             components += self.total_edges.max // min_size + 1
         return self.max_edges() + components
 
@@ -331,6 +348,19 @@ class TaskConfig:
                                  "distractor_depth and distractor_branching must be unset")
             if self.trim_edges is not None:
                 raise ValueError("uniform_shape: no trimming (a trimmed distractor would have fewer branches)")
+        for name in ("dead_end_shorter", "dead_end_terminals"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be true or false, got {getattr(self, name)!r}")
+        if self.dead_end_shorter and not self.uniform_shape:
+            raise ValueError("dead_end_shorter needs uniform_shape (one depth per sample, the dead ends shorter)")
+        if self.dead_end_terminals and not self.uniform_shape:
+            raise ValueError("dead_end_terminals needs uniform_shape (its components are built there)")
+        if self.dead_end_terminals and self.terminal_edges:
+            raise ValueError("dead_end_terminals and terminal_edges: the dead ends would have two terminal edges")
+        if self.answer_format == "dfs_dead" and not self.dead_end_terminals:
+            raise ValueError("answer_format 'dfs_dead' needs dead_end_terminals: its dead ends end with \"> ⊥\"")
+        if self.answer_format == "dfs_dead" and self.syntax != "arrow":
+            raise ValueError("answer_format 'dfs_dead' needs syntax 'arrow'")
         if not isinstance(self.target_self_loops, bool):
             raise ValueError(f"target_self_loops must be true or false, got {self.target_self_loops!r}")
         if self.target_self_loops:
@@ -396,7 +426,7 @@ class TaskConfig:
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
             if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix", "uniform_shape",
-                          "target_self_loops") and not v:
+                          "target_self_loops", "dead_end_shorter", "dead_end_terminals") and not v:
                 continue  # left out when off: the configs (and fingerprints) of existing data are unchanged
             out[f.name] = v.spec if isinstance(v, Dist) else v
         return out

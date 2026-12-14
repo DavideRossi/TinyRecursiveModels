@@ -14,6 +14,15 @@ looped walk against chain of thought"): each answer is the queried path with its
 still the "?", target the final node t, and lm_pos / lm_tgt [B, N] list every answer token and end
 token with the position predicting it (padding: position 0, target -100; direct batches have them
 too, the answer and its end token, unused).
+
+Branching 2 (README "Branching 2: plural states"): dead_end_shorter (each dead end ends before the
+target's depth: lengths 1 ... d - 1; branching 1 at d = 1) and dead_end_terminals ("x > ⊥" after
+every dead end; ⊥ is token DEAD_END, so the model's vocabulary is VOCAB_SIZE_DEAD). Every batch then
+also has frontier [B, Q, P, F] (frontier_nodes: the nodes k hops from each query's source, the path
+node first, -1 where none; ⊥ never) and ell [B, Q] (the dead end's length; 0 without one).
+answer_format "dfs_dead" (chain of thought with backtracking): each answer is the generator's
+dfs_dead trace, every branch in edge order written to its end, a dead end as "b_1 > ... > b_l > ⊥
+<bt>", the target's branch as "a_1 > ... > t", then ";" (lm_pos / lm_tgt as path_sep's).
 """
 import dataclasses
 
@@ -23,12 +32,13 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from ..dataset_generation.config import TaskConfig
 from ..dataset_generation.generate import make_batch, make_sample
-from ..dataset_generation.vocab import NODE_POOL, PAD
-from ..diagnostics.edge_isolation import edge_mask
+from ..dataset_generation.vocab import DEAD_END, NODE_POOL, PAD
+from ..diagnostics.edge_isolation import edge_mask, prompt_mask
 
 EVAL_SEED = 12345        # held-out sets: split "eval", this seed, stream = the depth, indices 0 ... N - 1
 N_NAMESPACE = 7001       # first word of the seed of each step's iteration count
-ANSWER_FORMATS = {"direct": "direct", "path_sep": "dfs_sep"}  # ours -> the generator's
+ANSWER_FORMATS = {"direct": "direct", "path_sep": "dfs_sep", "dfs_dead": "dfs_dead"}  # ours -> the generator's
+VOCAB_SIZE_DEAD = DEAD_END + 1  # VOCAB and ⊥ (dead_end_terminals)
 
 
 @dataclasses.dataclass
@@ -40,12 +50,23 @@ class ExtrapData:
     edge_order: str = "random"    # random | reverse (each chain's edges after their successors, chains interleaved)
     self_loops: bool = False      # an edge "t > t" on every target (counted in E)
     answer_format: str = "direct"  # direct (the target) | path_sep (a_1 > ... > t: chain of thought; branching 1)
+    #                                | dfs_dead (chain of thought with backtracking; needs dead_end_terminals)
+    dead_end_shorter: bool = False    # dead ends of lengths 1 ... d - 1 (branching 1 at d = 1)
+    dead_end_terminals: bool = False  # "x > ⊥" after every dead end
 
     def __post_init__(self):
         if self.answer_format not in ANSWER_FORMATS:
             raise ValueError(f"answer_format must be one of {sorted(ANSWER_FORMATS)}, got {self.answer_format!r}")
         if self.answer_format == "path_sep" and self.branching != 1:
             raise ValueError("answer_format path_sep needs branching 1 (the path is then the only branch)")
+        if self.answer_format == "dfs_dead" and not self.dead_end_terminals:
+            raise ValueError("answer_format dfs_dead needs dead_end_terminals (its dead ends end in \"> ⊥\")")
+
+    @property
+    def vocab_size(self) -> int:
+        """The model's vocabulary: VOCAB, and ⊥ with dead_end_terminals."""
+        from ..dataset_generation.vocab import VOCAB
+        return VOCAB_SIZE_DEAD if self.dead_end_terminals else VOCAB.size
 
     def task(self, depth) -> TaskConfig:
         """The generator config: depth an int (one depth) or (lo, hi) (uniform over lo ... hi per sample)."""
@@ -55,12 +76,19 @@ class ExtrapData:
             name=name, targets_mode="fixed", num_queries=self.num_queries, num_targets=self.num_targets,
             depth=spec, branching=self.branching, total_edges=self.edges, edge_order=self.edge_order,
             answer_format=ANSWER_FORMATS[self.answer_format], pool_size=NODE_POOL, uniform_shape=True,
-            target_self_loops=self.self_loops))
+            target_self_loops=self.self_loops, dead_end_shorter=self.dead_end_shorter,
+            dead_end_terminals=self.dead_end_terminals))
 
     def max_depth(self) -> int:
         """The deepest graphs the edge budget holds (T components of that depth, and T self-loops)."""
         loops = self.num_targets if self.self_loops else 0
-        return (self.edges - loops) // (self.num_targets * self.branching)
+        if not (self.dead_end_shorter or self.dead_end_terminals):
+            return (self.edges - loops) // (self.num_targets * self.branching)
+        task = self.task(1)
+        d = 0
+        while self.num_targets * task.component_edges(d + 1, self.branching) + loops <= self.edges:
+            d += 1
+        return d
 
 
 def encode(samples) -> dict:
@@ -88,9 +116,36 @@ def encode(samples) -> dict:
     for i, r in enumerate(rows):
         lm_pos[i, :len(r)] = r
         lm_tgt[i, :len(r)] = tokens[i, np.asarray(r) + 1]
-    return {"tokens": torch.from_numpy(tokens), "pos": torch.from_numpy(pos), "target": torch.from_numpy(target),
-            "depth": torch.from_numpy(depth), "walk": torch.from_numpy(walk_nodes(samples)),
-            "lm_pos": torch.from_numpy(lm_pos), "lm_tgt": torch.from_numpy(lm_tgt)}
+    out = {"tokens": torch.from_numpy(tokens), "pos": torch.from_numpy(pos), "target": torch.from_numpy(target),
+           "depth": torch.from_numpy(depth), "walk": torch.from_numpy(walk_nodes(samples)),
+           "lm_pos": torch.from_numpy(lm_pos), "lm_tgt": torch.from_numpy(lm_tgt)}
+    if all("branches" in q for s in samples for q in s.queries):
+        out["frontier"], out["ell"] = (torch.from_numpy(x) for x in frontier_nodes(samples))
+    return out
+
+
+def frontier_nodes(samples) -> tuple:
+    """(frontier [B, Q, P, F], ell [B, Q]). frontier[..., k, :]: the nodes reached from each query's
+    source by walks of exactly k hops (F_k; the iteration-(k + 1) node set): F_0 = {x}; then the path
+    node a_k (the target from k = d on, held by its self-loop) in slot 0, and the k-th node of each
+    dead end that is still that long in the next slots; -1 where none. ⊥ is never in it: a dead end
+    leaves the frontier after its last node. P as walk_nodes, F the most branches of any query.
+    ell: the length of each query's dead end (the longest, with several), 0 without one."""
+    P = 1 + max(len(q["path"]) for s in samples for q in s.queries)
+    F = max(len(q["branches"]) for s in samples for q in s.queries)
+    out = np.full((len(samples), len(samples[0].queries), P, F), -1, dtype=np.int64)
+    ell = np.zeros((len(samples), len(samples[0].queries)), dtype=np.int64)
+    for i, s in enumerate(samples):
+        for j, q in enumerate(s.queries):
+            path = q["path"]
+            dead = [b for k, b in enumerate(q["branches"]) if k != q["target_branch"]]
+            ell[i, j] = max((len(b) for b in dead), default=0)
+            out[i, j, 0, 0] = q["source"]
+            for k in range(1, P):
+                out[i, j, k, 0] = path[min(k, len(path)) - 1]
+                live = [b[k - 1] for b in dead if k <= len(b)]
+                out[i, j, k, 1:1 + len(live)] = live
+    return out, ell
 
 
 def walk_nodes(samples) -> np.ndarray:
@@ -131,12 +186,24 @@ class StageStream(IterableDataset):
             j += nw
 
 
-def attention_mask(tokens: torch.Tensor, edge_isolation: bool):
+def attention_mask(tokens: torch.Tensor, edge_isolation):
     """None (causal attention), or with edge_isolation the mask of diagnostics/edge_isolation.py,
     mode edges: each position of the edge list attends only to BOS and the earlier tokens of its
     own edge (a target self-loop is an edge like any other); the target list and the queries keep
-    causal attention to everything before them. [B, 1, S, S] boolean, True: may attend."""
+    causal attention to everything before them. edge_isolation "targets" (isolation()): also the
+    target list attends only to BOS and itself, so it sees no edge. [B, 1, S, S] boolean, True: may
+    attend."""
+    if edge_isolation == "targets":
+        return prompt_mask(tokens, isolate_targets=True)
     return edge_mask(tokens) if edge_isolation else None
+
+
+def isolation(train: dict):
+    """The mask of a run from its train config: False, True (the edges) or "targets" (the edges and
+    the target list, isolate_targets)."""
+    if not train.get("edge_isolation", False):
+        return False
+    return "targets" if train.get("isolate_targets", False) else True
 
 
 def n_range(max_depth: int, ratio: float = 2.0, offset: int = 0) -> tuple:

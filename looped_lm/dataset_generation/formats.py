@@ -90,6 +90,20 @@ def answer_tokens(fmt: str, branches: Sequence[Sequence[int]], target_branch: in
                 break
             ids.append(BACKTRACK)
             roles.append(ROLE_BACKTRACK)
+    elif fmt == "dfs_dead":  # dfs_sep with "> ⊥" after each dead end: "b1 > b2 > ⊥ <bt> a1 > a2 > t"
+        ids, roles = [], []
+        for k, b in enumerate(branches):
+            for i, node in enumerate(b):
+                if i:
+                    ids.append(ARROW)
+                    roles.append(ROLE_BRACKET)
+                ids.append(node)
+                roles.append(ROLE_INTERMEDIATE)
+            if k == target_branch:
+                roles[-1] = ROLE_FINAL
+                break
+            ids += [ARROW, DEAD_END, BACKTRACK]
+            roles += [ROLE_BRACKET, ROLE_TERMINAL, ROLE_BACKTRACK]
     else:
         raise ValueError(f"unknown answer format {fmt!r}")
     return ids, roles
@@ -99,4 +113,5 @@ def max_answer_length(fmt: str, depth: int, branching: int) -> int:
     """Answer tokens (without the end token) in the worst case for one query."""
     return {"copy": 1, "direct": 1, "path": depth, "frontier": depth * (branching + 2) + 1,
             "dfs": branching * depth + branching - 1, "dfs_sep": 2 * branching * depth - 1,
-            "dfs_term": 2 * branching * depth + 2 * branching - 1}[fmt]
+            "dfs_term": 2 * branching * depth + 2 * branching - 1,
+            "dfs_dead": 2 * branching * depth + 2 * (branching - 1) - 1}[fmt]

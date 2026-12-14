@@ -17,7 +17,10 @@ isolated node and its terminal edge (a filler of depth 0).
 
 absorbing_terminals: the edges "⊥ > ⊥" and "★ > ★", one each, shuffled with the others; the
 components get the edge count minus these two. target_self_loops: an edge "t > t" per target,
-placed the same way; the components get the edge count minus these. stride_mix: the step tokens of dfs_term answers,
+placed the same way; the components get the edge count minus these. dead_end_shorter (uniform_shape):
+the target's branch has depth d, each dead end a length drawn from 1 ... d - 1 (one branch at d = 1).
+dead_end_terminals: "x > ⊥" after every branch end that is not a target (padding and filler
+included); the targets keep their self-loops. stride_mix: the step tokens of dfs_term answers,
 drawn with a generator of their own (stride_rng), so the graphs and queries don't depend on it.
 See README.md.
 """
@@ -45,14 +48,18 @@ class Component:
     term: int = 0             # 1: terminal edges (one more edge per branch)
     source: int = -1          # token ids, assigned after the shape is fixed
     branches: List[List[int]] = dataclasses.field(default_factory=list)
+    lengths: Optional[List[int]] = None  # per branch (dead_end_shorter); None: every branch has depth edges
+    dead_term: int = 0        # 1: "x > ⊥" after every branch end that is not the target (dead_end_terminals)
 
     @property
     def num_edges(self) -> int:
-        return (self.depth + self.term) * self.branching
+        nodes = sum(self.lengths) if self.lengths is not None else self.depth * self.branching
+        dead_ends = self.branching - (self.target_branch is not None)
+        return nodes + self.term * self.branching + self.dead_term * dead_ends
 
     @property
     def num_nodes(self) -> int:
-        return 1 + self.depth * self.branching
+        return 1 + (sum(self.lengths) if self.lengths is not None else self.depth * self.branching)
 
 
 @dataclasses.dataclass
@@ -259,11 +266,15 @@ def _components_uniform(config: TaskConfig, rngs: dict, total_edges: Optional[in
     shape, then the filler with the remainder (no target). Nothing is trimmed (TaskConfig refuses an
     edge count below the untrimmed worst case)."""
     rng, t = rngs["shapes"], config.term
+    if config.dead_end_shorter:
+        return _components_dead_ends(config, rngs, total_edges)
     d, b = config.depth.sample(rng), config.branching.sample(rng)
     q = config.num_queries.sample(rng)
     num_targets = config.num_targets.sample(rng)
-    comps = [Component("query", d, b, int(rng.integers(b)), drawn_branching=b, term=t) for _ in range(q)]
-    comps += [Component("distractor", d, b, int(rngs["trim"].integers(b)), drawn_branching=b, term=t)
+    dt = int(config.dead_end_terminals)
+    comps = [Component("query", d, b, int(rng.integers(b)), drawn_branching=b, term=t, dead_term=dt)
+             for _ in range(q)]
+    comps += [Component("distractor", d, b, int(rngs["trim"].integers(b)), drawn_branching=b, term=t, dead_term=dt)
               for _ in range(num_targets - q)]
     target = config.total_edges.sample(rng) if config.total_edges is not None else None
     if total_edges is not None:
@@ -272,13 +283,66 @@ def _components_uniform(config: TaskConfig, rngs: dict, total_edges: Optional[in
         return comps
     remaining = target - config.extra_edges - sum(c.num_edges for c in comps)
     assert remaining >= 0, f"{target - remaining} edges needed, more than {target}; TaskConfig should have refused this"
-    size = config.component_edges(d, b)
-    while _fits(size, remaining, t):
-        comps.append(Component("padding", d, b, None, drawn_branching=b, term=t))
+    size = Component("padding", d, b, None, term=t, dead_term=dt).num_edges
+    while _fits(size, remaining, t or dt):
+        comps.append(Component("padding", d, b, None, drawn_branching=b, term=t, dead_term=dt))
         remaining -= size
     if remaining > 0:
-        fd, fb = _filler_shape(remaining, config, rngs["pad"])
-        comps.append(Component("filler", fd, fb, None, term=t))
+        comps.append(_filler(remaining, config, rngs["pad"]))
+    return comps
+
+
+def _filler(r: int, config: TaskConfig, rng: np.random.Generator) -> Component:
+    """The target-less filler of r edges; with dead_end_terminals each of its branches ends in "> ⊥"
+    (r = 1: an isolated node and its "> ⊥")."""
+    dt = int(config.dead_end_terminals)
+    if not dt:
+        fd, fb = _filler_shape(r, config, rng)
+        return Component("filler", fd, fb, None, term=config.term)
+    shapes = [(r // b - 1, b) for b in range(1, r + 1) if r % b == 0 and r // b - 1 >= 1]
+    fd, fb = shapes[int(rng.integers(len(shapes)))] if shapes else (0, 1)
+    return Component("filler", fd, fb, None, dead_term=1)
+
+
+def _components_dead_ends(config: TaskConfig, rngs: dict, total_edges: Optional[int]) -> List[Component]:
+    """uniform_shape with dead_end_shorter: one (depth d, branching b) per sample (b = 1 at d = 1);
+    in every component one branch of length d (the target's, in a component with a target) and the
+    others of lengths drawn from 1 ... d - 1, each. num_queries queried components, num_targets -
+    num_queries distractors, then target-less padding of the same shapes while it fits, then the
+    filler with the remainder."""
+    rng, dt = rngs["shapes"], int(config.dead_end_terminals)
+    d, b = config.depth.sample(rng), config.branching.sample(rng)
+    if d == 1:
+        b = 1
+    q = config.num_queries.sample(rng)
+    num_targets = config.num_targets.sample(rng)
+
+    def comp(kind: str, with_target: bool, r: np.random.Generator) -> Component:
+        long = int(r.integers(b))
+        lengths = [d if k == long else int(r.integers(1, d)) for k in range(b)]
+        return Component(kind, d, b, long if with_target else None, drawn_branching=b, lengths=lengths,
+                         dead_term=dt)
+    comps = [comp("query", True, rng) for _ in range(q)]
+    comps += [comp("distractor", True, rngs["trim"]) for _ in range(num_targets - q)]
+    target = config.total_edges.sample(rng) if config.total_edges is not None else None
+    if total_edges is not None:
+        target = total_edges
+    if target is None:
+        return comps
+    remaining = target - config.extra_edges - sum(c.num_edges for c in comps)
+    assert remaining >= 0, f"{target - remaining} edges needed, more than {target}; TaskConfig should have refused this"
+    failures = 0
+    while remaining > 0:
+        c = comp("padding", False, rngs["pad"])
+        if _fits(c.num_edges, remaining, dt):
+            comps.append(c)
+            remaining -= c.num_edges
+            failures = 0
+            continue
+        failures += 1
+        if failures >= PADDING_ATTEMPTS:
+            comps.append(_filler(remaining, config, rngs["pad"]))
+            remaining = 0
     return comps
 
 
@@ -306,7 +370,8 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
     it = iter(names)
     for c in comps:
         c.source = next(it)
-        c.branches = [[next(it) for _ in range(c.depth)] for _ in range(c.branching)]
+        c.branches = [[next(it) for _ in range(c.lengths[k] if c.lengths is not None else c.depth)]
+                      for k in range(c.branching)]
 
     # Edges: one sequence per branch, ordered as configured
     # (with terminal edges, each branch's last edge goes from its end to ⊥, or ★ for the target's branch)
@@ -316,6 +381,8 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
             seq = list(zip([c.source] + br[:-1], br))
             if config.terminal_edges:
                 seq.append(((br or [c.source])[-1], TARGET_END if k == c.target_branch else DEAD_END))
+            elif c.dead_term and k != c.target_branch:
+                seq.append(((br or [c.source])[-1], DEAD_END))
             branch_edges.append(seq[::-1] if config.edge_order == "reverse" else seq)
     if config.absorbing_terminals:  # one sequence each, ordered among the others like a branch
         branch_edges += [[(DEAD_END, DEAD_END)], [(TARGET_END, TARGET_END)]]
@@ -388,9 +455,11 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
         answer_end = len(toks)
         emit([SEP if qi < len(queried) - 1 else EOS], role=ROLE_END, q=qi, d=c.depth, b=c.branching, m=True)
         path = c.branches[c.target_branch]
-        queries.append({"source": c.source, "target": path[-1], "path": list(path), "depth": c.depth,
-                        "branching": c.branching, "branch_order": [br[0] for br in c.branches],
-                        "prompt_pos": prompt_pos, "answer_start": answer_start, "answer_end": answer_end})
+        meta = {"source": c.source, "target": path[-1], "path": list(path), "depth": c.depth,
+                "branching": c.branching, "branch_order": [br[0] for br in c.branches]}
+        if config.dead_end_shorter or config.dead_end_terminals:  # (only there: older samples' metadata unchanged)
+            meta.update(branches=[list(br) for br in c.branches], target_branch=c.target_branch)
+        queries.append(dict(meta, prompt_pos=prompt_pos, answer_start=answer_start, answer_end=answer_end))
 
     distractors = [{"depth": c.depth, "drawn_branching": c.drawn_branching or c.branching, "branching": c.branching}
                    for c in comps if c.kind != "query" and c.target_branch is not None]

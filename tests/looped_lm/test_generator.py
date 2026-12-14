@@ -28,6 +28,9 @@ from looped_lm.dataset_generation.vocab import (ARROW, ASK, BACKTRACK, CLOSE, DE
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_checker import N, seq  # noqa: E402
 
+# dfs_dead belongs to one task (uniform shapes, dead ends ending in "> ⊥"): tests/looped_lm/test_extrap.py
+FORMATS = [f for f in ANSWER_FORMATS if f != "dfs_dead"]
+
 MIXED = dict(depth={"range": [1, 6]}, branching={"range": [1, 4]}, num_queries={"range": [1, 3]},
              num_distractors={"range": [1, 3]}, total_edges={"range": [8, 150]})
 # For the training stream: one distractor, and every edge count fits the worst case 3 * 24 + 24 = 96
@@ -56,7 +59,7 @@ def same_sample(a, b):
 
 def test_checker_accepts_every_configuration():
     n = 0
-    for fmt, order, pos, term in itertools.product(ANSWER_FORMATS, EDGE_ORDERS, TARGET_POSITIONS, (False, True)):
+    for fmt, order, pos, term in itertools.product(FORMATS, EDGE_ORDERS, TARGET_POSITIONS, (False, True)):
         if fmt == "dfs_term" and not term:
             continue
         cfg = TaskConfig(**MIXED, answer_format=fmt, edge_order=order, targets_position=pos, terminal_edges=term)
@@ -69,7 +72,7 @@ def test_checker_accepts_every_configuration():
                      distractor_branching=[1, 5], answer_format="dfs")
     for i in range(50):
         check_sample(make_sample(cfg, 0, i), "dfs")
-    assert n == 25 * (2 * len(ANSWER_FORMATS) - 1) * len(EDGE_ORDERS) * len(TARGET_POSITIONS) == 1950
+    assert n == 25 * (2 * len(FORMATS) - 1) * len(EDGE_ORDERS) * len(TARGET_POSITIONS) == 1950
 
 
 def test_edge_count_and_targets():
@@ -193,7 +196,7 @@ def test_canonical_order_in_frontier_and_dfs():
 
 
 def test_loss_mask():
-    for fmt in ANSWER_FORMATS:
+    for fmt in FORMATS:
         cfg = TaskConfig(**MIXED, answer_format=fmt, targets_position="before", terminal_edges=fmt == "dfs_term")
         for i in range(30):
             s = make_sample(cfg, 0, i)
@@ -476,7 +479,7 @@ def test_fixed_mode_targets_trimming_and_queries():
     tight = TaskConfig(**dict(TIGHT, total_edges=126))
     loose = TaskConfig(**dict(TIGHT, total_edges=400))  # never trims: at most 10 x 36 = 360
     num_trimmed, n = 0, 0
-    formats = [f for f in ANSWER_FORMATS if f != "dfs_term"]  # terminal edges: test_terminal_edges_budget
+    formats = [f for f in FORMATS if f != "dfs_term"]  # terminal edges: test_terminal_edges_budget
     for c, (fmt, order, pos) in enumerate(itertools.product(formats, EDGE_ORDERS, TARGET_POSITIONS)):
         t_cfg, l_cfg = (c.replace(answer_format=fmt, edge_order=order, targets_position=pos) for c in (tight, loose))
         for i in range(12 * c, 12 * c + 12):
@@ -655,7 +658,7 @@ def test_pair_syntax():
     """Pair syntax ("x t ;", "Q: x"): valid in every format but dfs_sep and dfs_term and every order; the same graph,
     targets and queries as arrow syntax; the answer predicted from the queried name, whose edge destination has
     it as predecessor; arrow samples unchanged; misuse rejected."""
-    for fmt, order in itertools.product([f for f in ANSWER_FORMATS if f not in ("dfs_sep", "dfs_term")], EDGE_ORDERS):
+    for fmt, order in itertools.product([f for f in FORMATS if f not in ("dfs_sep", "dfs_term")], EDGE_ORDERS):
         for base in (FIXED, MIXED):
             arrow_cfg = TaskConfig(**base, answer_format=fmt, edge_order=order)
             pair_cfg = arrow_cfg.replace(syntax="pair")

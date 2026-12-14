@@ -40,7 +40,7 @@ import torch.nn.functional as F
 
 from ..dataset_generation.generate import make_sample
 from ..dataset_generation.vocab import QUERY, TARGETS, VOCAB
-from .data import EVAL_SEED, attention_mask, encode
+from .data import EVAL_SEED, attention_mask, encode, isolation
 from .grid import grid_defaults, load_run, refuse_frozen
 
 CATEGORIES = ("expected", "x", "lag 1", "lag 2+", "ahead", "other target", "off path", "non-node")
@@ -142,7 +142,7 @@ def clock_probe(model, data, train: dict, samples: int, probe_samples: int, devi
     task = data.task(PROBE_DEPTH)
     ss = [make_sample(task, EVAL_SEED, samples + i, "eval", stream=PROBE_DEPTH) for i in range(probe_samples)]
     _, rms, _, states = run_states(model, encode(ss), max(PROBE_KS), device, amp,
-                                   train.get("edge_isolation", False), keep_states=True)
+                                   isolation(train), keep_states=True)
     ks = np.asarray(PROBE_KS)
     n_train = (2 * probe_samples) // 3
     x = states[:, ks - 1]  # [N, len(ks), W]
@@ -161,7 +161,7 @@ def analyze(run_dir: str, ckpt: str, depth_max: int, k_max: int, samples: int, p
     refuse_frozen(train, "walk_diag.py")
     amp = device.type == "cuda"
     depth_max = depth_max or grid_defaults(train, data)[0]
-    isolate = train.get("edge_isolation", False)
+    isolate = isolation(train)
     res = {"run": run_dir, "ckpt": ckpt, "step": ck.get("step"), "k_max": k_max, "samples": samples,
            "categories": list(CATEGORIES), "decode": {}, "offsets": {}, "rms": {}, "change": {}}
     for d in range(1, depth_max + 1):

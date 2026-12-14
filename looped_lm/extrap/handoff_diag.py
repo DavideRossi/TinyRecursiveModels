@@ -28,7 +28,7 @@ import numpy as np
 import torch
 
 from .cot import listed_targets
-from .data import attention_mask, eval_set
+from .data import attention_mask, eval_set, isolation
 from .frozen import frozen_readout
 from .grid import frozen_handoff, grid_defaults, load_run
 
@@ -86,7 +86,7 @@ def diagnose(run_dir: str, device, depth_max: int = 0, n_max: int = 0, samples: 
     d_max, n_def, _ = grid_defaults(train, data)
     depth_max, n_max = depth_max or d_max, n_max or n_def
     samples = samples or train.get("grid_samples", 1000)
-    amp, isolate = torch.device(device).type == "cuda", train.get("edge_isolation", False)
+    amp, isolate = torch.device(device).type == "cuda", isolation(train)
     out = {"run": run_dir, "step": ck.get("step"), "teacher_forcing": train.get("teacher_forcing", True),
            "depths": list(range(1, depth_max + 1)), "n_max": n_max, "samples": samples,
            "categories": {k: list(v) for k, v in CATEGORIES.items()}, "own": {}, "swapped": {}}

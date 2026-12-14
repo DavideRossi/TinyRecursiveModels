@@ -266,6 +266,16 @@ def expected_answer(fmt: str, branches: List[List[int]], target_branch: int, sou
                 return ids, roles
             ids.append(BACKTRACK)
             roles.append(BACKTRACK_ROLE)
+    if fmt == "dfs_dead":  # dfs_sep, each dead end followed by "> ⊥ <bt>"; the target's branch ends the answer
+        ids, roles = [], []
+        for k, br in enumerate(branches):
+            for i, node in enumerate(br):
+                ids += [ARROW, node] if i else [node]
+                roles += [BRACKET, INTERMEDIATE] if i else [INTERMEDIATE]
+            if k == target_branch:
+                return ids, roles[:-1] + [FINAL]
+            ids += [ARROW, DEAD_END, BACKTRACK]
+            roles += [BRACKET, TERMINAL, BACKTRACK_ROLE]
     raise CheckError(f"unknown answer format {fmt!r}")
 
 
@@ -292,6 +302,26 @@ def check_terminals(p: Parsed, g: Graph, target_set: set, vocab: Vocab, required
         elif of[v] != (TARGET_END if v in target_set else DEAD_END):
             raise CheckError(f"leaf {vocab.tokens[v]}: {vocab.tokens[of[v]]}, but it is "
                              f"{'' if v in target_set else 'not '}a target")
+    return True
+
+
+def check_dead_end_terminals(p: Parsed, g: Graph, target_set: set, vocab: Vocab) -> bool:
+    """dead_end_terminals: exactly one "x > ⊥" from every leaf that is not a target (padding and
+    filler included), none from a target or a node with a successor, and no "★". Returns True."""
+    term = [(u, v) for u, v in p.edges if _terminal(v) and not _terminal(u)]
+    if any(v != DEAD_END for u, v in term):
+        raise CheckError("a terminal edge other than \"> ⊥\" with dead_end_terminals")
+    of = {}
+    for u, v in term:
+        if u in of:
+            raise CheckError(f"node {vocab.tokens[u]} has two terminal edges")
+        of[u] = v
+    for v in g.nodes:
+        if g.out[v] or v in target_set:
+            if v in of:
+                raise CheckError(f"terminal edge from {vocab.tokens[v]}, a target or a node with a successor")
+        elif v not in of:
+            raise CheckError(f"dead end {vocab.tokens[v]} without its \"> ⊥\"")
     return True
 
 
@@ -335,7 +365,8 @@ def check_self_loops(p: Parsed, target_set: set, required: Optional[bool], vocab
 
 def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_targets: Optional[int] = None,
             terminal_edges: Optional[bool] = None, absorbing_terminals: Optional[bool] = None,
-            steps: Sequence[int] = (ARROW,), target_self_loops: Optional[bool] = None) -> dict:
+            steps: Sequence[int] = (ARROW,), target_self_loops: Optional[bool] = None,
+            dead_end_shorter: bool = False, dead_end_terminals: bool = False) -> dict:
     """Parse and check the graph and the answers. Returns what was derived; raises CheckError.
 
     Invariants: no self-loops, duplicate edges, merges or cycles; every component is a root whose
@@ -347,7 +378,10 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
     Absorbing edges (check_absorbing; required or forbidden by absorbing_terminals, if given) are
     not part of the graph either, nor are target self-loops (check_self_loops; required or forbidden
     by target_self_loops, if given). steps: the step tokens a dfs_term answer may use (">" and stride
-    tokens; expected_answer)."""
+    tokens; expected_answer). dead_end_shorter: in a component with a target, the target's branch
+    is longer than every other (instead of equal lengths); target-less components may have any
+    lengths. dead_end_terminals: "x > ⊥" on every leaf that is not a target and on no other node
+    (check_dead_end_terminals), allowed with target self-loops."""
     p = parse(tokens, vocab)
     regular = [(u, v) for u, v in p.edges if not _terminal(u) and not _terminal(v) and u != v]
     in_regular = {x for e in regular for x in e}
@@ -356,12 +390,15 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
     g.check_no_merges()
     g.check_acyclic()
     target_set = set(p.targets)
-    has_terminals = check_terminals(p, g, target_set, vocab, terminal_edges)
+    has_terminals = (check_dead_end_terminals(p, g, target_set, vocab) if dead_end_terminals
+                     else check_terminals(p, g, target_set, vocab, terminal_edges))
     absorbing = check_absorbing(p, absorbing_terminals)
     if absorbing and not has_terminals:
         raise CheckError("absorbing edges without terminal edges")
-    if fmt == "dfs_term" and not has_terminals:
+    if fmt == "dfs_term" and (not has_terminals or dead_end_terminals):
         raise CheckError("answer format dfs_term without terminal edges")
+    if fmt == "dfs_dead" and not dead_end_terminals:
+        raise CheckError("answer format dfs_dead without dead-end terminal edges")
     if len(target_set) != len(p.targets):
         raise CheckError("duplicate target in the target list")
     if len(p.targets) < 2:
@@ -369,7 +406,7 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
     if num_targets is not None and len(p.targets) != num_targets:
         raise CheckError(f"{len(p.targets)} targets, expected {num_targets}")
     loops = check_self_loops(p, target_set, target_self_loops, vocab)
-    if loops and has_terminals:
+    if loops and has_terminals and not dead_end_terminals:
         raise CheckError("target self-loops with terminal edges")
     for t in p.targets:
         if t not in g.indeg or g.indeg[t] != 1:
@@ -383,9 +420,12 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
         if r in isolated:
             continue
         brs = g.branches(r)
-        if len({len(b) for b in brs}) != 1:
-            raise CheckError(f"source {vocab.tokens[r]}: paths of different lengths")
         ends = [b[-1] for b in brs if b[-1] in target_set]
+        if not dead_end_shorter and len({len(b) for b in brs}) != 1:
+            raise CheckError(f"source {vocab.tokens[r]}: paths of different lengths")
+        if dead_end_shorter and ends and any(len(b) >= max(len(c) for c in brs) and b[-1] not in target_set
+                                             for b in brs):
+            raise CheckError(f"source {vocab.tokens[r]}: a dead end as long as its target's branch")
         if len(ends) > 1:
             raise CheckError(f"source {vocab.tokens[r]} reaches {len(ends)} targets")
         for t in ends:
@@ -427,8 +467,8 @@ def analyze(tokens: Sequence[int], fmt: str, vocab: Vocab = STRIDE_VOCAB, num_ta
                         "end_token": q["end_token"]})
     # Shapes (depth, branching) of the unqueried components with a target
     queried = set(sources)
-    distractor_shapes = sorted((len(components[r][0]), len(components[r])) for t, r in target_root.items()
-                               if r not in queried)
+    distractor_shapes = sorted((max(len(b) for b in components[r]), len(components[r]))
+                               for t, r in target_root.items() if r not in queried)
     return {"parsed": p, "graph": g, "queries": queries, "components": components,
             "distractor_shapes": distractor_shapes}
 
@@ -457,7 +497,8 @@ def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_pos
                  num_edges: Optional[int] = None, num_targets: Optional[int] = None, vocab: Vocab = STRIDE_VOCAB,
                  syntax: Optional[str] = None, terminal_edges: Optional[bool] = None,
                  absorbing_terminals: Optional[bool] = None, steps: Sequence[int] = (ARROW,),
-                 target_self_loops: Optional[bool] = None) -> dict:
+                 target_self_loops: Optional[bool] = None, dead_end_shorter: bool = False,
+                 dead_end_terminals: bool = False) -> dict:
     """Full check of a sample (generate.Sample, or a dict with the same fields as arrays).
 
     Checks the graph and the answers from the tokens, then the metadata against them. Raises
@@ -466,11 +507,13 @@ def check_sample(sample, fmt: str, edge_order: Optional[str] = None, targets_pos
     (arrow | pair; the parser reads it from the edges); terminal_edges, absorbing_terminals:
     whether the sample must have terminal (absorbing) edges (None: either); steps: the step tokens
     a dfs_term answer may use (">" alone by default; with strides, TaskConfig.step_tokens);
-    target_self_loops: whether every target must have its self-loop (None: either)."""
+    target_self_loops: whether every target must have its self-loop (None: either);
+    dead_end_shorter, dead_end_terminals: as analyze."""
     get = (lambda k: sample[k]) if isinstance(sample, dict) else (lambda k: getattr(sample, k))
     tokens = np.asarray(get("tokens"))
     a = analyze(tokens, fmt, vocab, num_targets=num_targets, terminal_edges=terminal_edges,
-                absorbing_terminals=absorbing_terminals, steps=steps, target_self_loops=target_self_loops)
+                absorbing_terminals=absorbing_terminals, steps=steps, target_self_loops=target_self_loops,
+                dead_end_shorter=dead_end_shorter, dead_end_terminals=dead_end_terminals)
     p, g = a["parsed"], a["graph"]
     if edge_order is not None:
         check_edge_order(p, g, edge_order)
