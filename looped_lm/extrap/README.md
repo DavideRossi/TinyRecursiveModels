@@ -37,8 +37,14 @@ Branching 2 (plural states: H-TF, S-TF with the frontier, chain of thought with 
 - **Chain of thought** 3 of 3, in 2,500–3,500 steps, at about 2d + ℓ + 1 tokens; no extrapolation
   past d = 4.
 
-The diagnostic on the S-TF checkpoints (and stage A's chain of thought beyond d = 4): implemented,
-not run.
+The diagnostic on the S-TF checkpoints (no training):
+- **At d = 2, S-TF's trained depth,** snapping the handoff to the predicted support (τ = 0.1, fixed
+  after these results) gives 0.970–0.979 in 3 of 3 seeds. Its own soft handoff gives 0.835–0.867,
+  the exact teacher mix 0.983–0.993.
+- **S's split is even only on average,** and core layer 1's lookup amplifies the imbalance.
+- **Stage A's chain of thought stops by length,** on correct path nodes, while H walks to d = 12.
+
+S-TF resumed at stage 2 with the snapped handoff in its checks and grid: planned, not run.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -1735,7 +1741,7 @@ the node tokens):
 - **Open:** whether S-TF fails at the lookup of a blended query, or at the final step after the
   frontier shrinks. The diagnostic below separates the two.
 
-### Diagnostic on the S-TF checkpoints, and stage A's chain of thought beyond d = 4 (no training; not run)
+### Diagnostic on the S-TF checkpoints, and stage A's chain of thought beyond d = 4 (no training)
 
 `branch_diag.py`, one job. The S-TF parts run on `b2_stf_s0`, `_s1` and `_s2`, on the grid's
 held-out sets: d 1–8, n 1–36, 1,000 samples, the first query. Every part uses the same weights.
@@ -1822,6 +1828,149 @@ python -m looped_lm.extrap.branch_diag --out checkpoints/extrap/branch_diag.json
 ```
 
 The JSON is rewritten after each run (`"complete": false` until the last). The log has every table.
+
+**Result** (job log; 3 minutes on the A100). Seeds 0 / 1 / 2.
+
+**At d = 2, the test: the snapped handoff at τ = 0.1 passes in 3 of 3 seeds** (accuracy at
+n = d + 1):
+
+| handoff | accuracy |
+|---|---|
+| own (the grid's) | 0.867 / 0.848 / 0.835 |
+| the exact teacher mix | 0.989 / 0.993 / 0.983 |
+| snap τ = 0.1 | 0.975 / 0.979 / 0.970 |
+| snap τ = 0.2 | 0.917 / 0.912 / 0.905 |
+| snap τ = 0.3 | 0.817 / 0.820 / 0.793 |
+
+- **By the reading set before submitting,** the first case holds at τ = 0.1 and not at τ = 0.2,
+  the value named as main.
+- **Why τ matters (measured):** the snapped support equals F_1 = {a_1, b_1} at the branch in
+  0.958–0.973 of samples at τ = 0.1, 0.803–0.824 at 0.2 and 0.577–0.588 at 0.3. At the final hop
+  (k = 3), it equals {t} in 0.960–0.976 at τ = 0.1.
+- **S's own missing mass at d = 2 is all at the final hop:**
+  - 0.815–0.845 on t, 0.076–0.092 on another listed target, 0.079–0.091 off the path;
+  - while holding, 0.133–0.157 on other targets;
+  - ⊥ 0.000 and the previous node ≤ 0.002 at every depth and k.
+
+**S's split is even only on average.** Over the samples, the mean split at the branch is about
+0.49 / 0.48, with 0.97–0.98 of the mass on {a_1, b_1}. Per sample,
+r = p(a_1) / (p(a_1) + p(b_1)) is below 0.3 in 20–21% of samples and above 0.7 in another 20–22%.
+
+**Core layer 1 does the lookup and amplifies the imbalance; it doesn't take the winner** (the
+attention at iteration 3, d ≥ 2, 7,000 samples per seed):
+- All four heads put 0.59–0.74 of their mass on the two edges.
+- The path edge's share of that mass rises with r with a slope of 1.36–1.43 and an intercept of
+  −0.17 to −0.22. At r ≈ 0.2 it is 0.07–0.09; at r ≈ 0.8, 0.92–0.94; near r = 0.5 it tracks r.
+  The same holds for ℓ = 1 and ℓ ≥ 2.
+- In core layer 0 one head per seed tracks r (shares 0.16–0.84), with 0.02–0.06 of its mass on the
+  edges; the other heads are flat. The coda puts about 0 on them.
+- Reading, not tested: when the mix leans to b_1, the lookup mostly retrieves `b_1 > ⊥`. ⊥ is
+  never in the frontier, so the output leaks to other targets and off the path. An even mix
+  (oracle, or snapped) avoids it.
+
+**At d ≥ 3** (beyond S-TF's training for every handoff):
+- **The exact teacher mix:** 0.992–1.000 at n = d + 1, at every d = 3–8, with a step trained only
+  to d = 2.
+  - That accuracy reads one step, from the exact F_{d−1} to t.
+  - Per k, the oracle's mass on the true frontier averages 0.91–0.95. It is lowest at k = 3, at
+    0.80–0.84: the hop from {a_1, b_1} to F_2, which at d = 2 was always {t}.
+  - So even with exact inputs, the untrained readouts of the intermediate frontiers leak.
+- **The snapped handoff (τ = 0.1) does not carry over:** 0.757–0.776 at d = 3, 0.654–0.672 at
+  d = 4, 0.518–0.552 at d = 8 (own: 0.541–0.554).
+  - Its support equals F_2 at k = 3 in 0.53–0.58 of samples at d = 3.
+  - Pooled over the open hops, 0.29–0.31 at d = 8.
+- **S's own readout leaks about 0.2 at the untrained hops.**
+  - At d = 3, k = 3: 0.55 on the path node, 0.20–0.23 on the dead end's node (about 0.25
+    expected), 0.08–0.09 on other targets, 0.13–0.14 off the path.
+  - At the iteration after the dead end ends (d ≥ 3): 0.49–0.59 on the path, 0.19–0.26 on other
+    targets, 0.19–0.24 off.
+  - While holding: 0.34–0.45 on other targets.
+
+**Stage A's chain of thought stops by length, on correct path nodes** (b = 1, its own held-out sets
+to d = 12):
+
+| | trained (d ≤ 4) | beyond |
+|---|---|---|
+| s0 | 0.945–0.995 | 0.246 at d = 5, ≤ 0.023 from d = 6; it writes 4.2–4.4 nodes |
+| s1 | 0.947–0.983 | 0.916 / 0.722 / 0.889 at d = 5 / 6 / 7, ≤ 0.020 from d = 8; it writes about 6.7 nodes |
+| s2 | 0.966–0.992 | ≤ 0.001 from d = 5; it writes 3.94–3.98 nodes |
+
+- **Past its reach, 0.94–0.99 of the traces end "short":** they stop on a correct path node
+  before t, after about as many nodes as trained (s1: about 7).
+  - The right prefix of the samples not right is that long (s0 4.1–4.2, s1 6.6–6.7, s2 3.9).
+  - Leaving the path is at most 0.03 at any depth.
+- **s1's dip at d = 6 is the reverse:** 0.20 write the whole path and don't end at t.
+- **H** (b = 1, frozen, hard handoff) walks every depth: 0.938–0.999 at d = 1–12, with complete
+  walks (36 of 36 iterations).
+- In this setting the loop, which halts by holding the target as a fixed point, extrapolates, and
+  chain of thought, which halts after about its trained length, does not.
+  - Chain of thought here had none of the usual help for length generalization.
+  - The b = 2 chain of thought's s0 (ending after about 10 tokens past d = 4) fits the same
+    pattern.
+
+**τ = 0.1 from now on.**
+- It was chosen after these results, for the measured reason: at τ = 0.2 the snapped support drops
+  a true frontier node at the branch in about 20% of samples.
+- It is not tuned again.
+
+### S-TF resumed with the snapped handoff (planned, not run)
+
+**What follows by the reading above:** resume S-TF's curriculum from its checkpoints, with the
+snapped handoff in the stage checks and at inference. No design change.
+
+**Runs:** `b2_stfsnap_s0`–`_s2`.
+- **Weights:** each from its S-TF run's last checkpoint (`b2_stf_s<seed>/ckpt_latest.pt`, step
+  30,500 / 30,500 / 31,000).
+- **Optimizer:** a fresh one with the same warmup (`--init_from`, the trainer's way to start from
+  weights).
+- **Stages:** 2, 3 and 4 (`--stages 2,3,4`), each with its own new training stream.
+
+**Training is unchanged:** teacher-forced on the even frontier mix, the soft labels, the same
+counts, threshold and 30,000-step stage limit.
+
+**The snapped handoff** (`--eval_snap 0.1`, τ = 0.1 fixed) is used in the stage checks and the grid.
+- **The grid also holds** the own soft handoff's accuracy, walk and branch table (`own`).
+- **Per k, how often the snapped support equals F_{k−1},** to d = 8.
+- The report prints the snapped and own accuracy at n = d + 1 side by side, and the support match
+  per hop.
+
+**Predictions, stated before running:**
+- **Stage 2 (d ≤ 2) passes at its first checks.** The diagnostic's snapped d = 2 is 0.970–0.979 at
+  n = 3 and at n = 36. The first check is at step 500, inside the new warmup.
+- **Stages 3 and 4 pass within the stage limit in ≥ 2 of 3 seeds.**
+- **Reported:** snapped accuracy and support match per hop to d = 8, with the own handoff
+  alongside.
+
+**Plan check:**
+- **Training at d = 3–4 is what should fix the leak** of the readout at those hops. The diagnostic
+  measured it even with exact inputs (oracle frontier mass 0.80–0.84 at k = 3).
+- **Training and checks now hand over the same form,** an even mix over a set. Training's set is
+  the true frontier, the checks' the predicted support. S's own handoff, an uneven mix, is never
+  trained on.
+- **Not a clean resume:** the optimizer state and the step count restart, and the batches are new.
+  The original runs spent 30,000 steps at stage 2 already.
+- **τ is not tuned again,** whatever these runs give.
+
+**Cost** (S-TF: 93 ms per step at the last stage on L40S; about 100 ms per step with the checks on
+the A100, from the original runs):
+- **Per run:**
+  - stage 2 at its first check: about 1 minute;
+  - stages 3–4 like the b = 1 soft runs (13,500–25,000 steps): 25–45 minutes;
+  - both at the limit: about 1.7 h, plus the two grids (snapped and own, a few minutes).
+- **Total:** about 0.5–2.5 GPU-h expected; at most about 7.5 (every stage at the limit, 90,000
+  steps a run). The time limit is 4 h.
+
+```bash
+B2="--preset pilot --branching 2 --dead_end_shorter true --dead_end_terminals true --edges 136 \
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true"
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_stfsnap_s$s --time=04:00:00 slurm/extrap.sbatch train_extrap $B2 \
+        --run_name b2_stfsnap_s$s --seed $s --stages 2,3,4 --walk_supervision true --walk_target frontier \
+        --frozen_context true --handoff soft --eval_snap 0.1 \
+        --init_from checkpoints/extrap/b2_stf_s$s/ckpt_latest.pt
+done
+python -m looped_lm.extrap.grid report checkpoints/extrap/b2_stfsnap_s{0,1,2}
+```
 
 ## Open directions
 
@@ -2170,3 +2319,7 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       d ≥ 2;
     - on a tiny path_sep run the endings and the accuracy sum to 1; the report prints from the
       JSON; a hard run and a non-path_sep run are refused.
+  - `--eval_snap`: an S-TF run started from another's weights (stages 2, 3) checks with the
+    snapped handoff; its grid equals `branch_diag.py`'s snapped read (accuracy and the support's
+    agreement per k), and its `own` entry equals the own read; the report prints both; refused
+    without the soft handoff and outside [0, 1].

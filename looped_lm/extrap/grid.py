@@ -31,7 +31,10 @@ first node) overall and by the dead end's length l; the accuracy at n = d + 1 gi
 right and given it wrong, and the guessing baseline 1/2 (right) + 1/2 (wrong); and the mass of the
 softmax over the node tokens (the soft handoff's distribution) on the true frontier F_{k-1} after
 every iteration k, with its split between the path node and the dead end's node where the frontier
-has both. Chain of thought with backtracking (dfs_dead) has a decoding grid instead
+has both. With eval_snap (a soft-handoff run whose checks and grid hand over the snapped support,
+frozen.snap_support) the grid is read with it, also records per k how often the snapped support
+equals F_{k-1} (overall and where F_{k-1} has two nodes), and keeps the own soft handoff's accuracy,
+walk and branch table under "own". Chain of thought with backtracking (dfs_dead) has a decoding grid instead
 (write_trace_grid): per depth the answer accuracy, the trace's exact match, and the tokens written
 (one pass each) against the data's trace length, 2d + l + 1 in expectation.
 """
@@ -46,7 +49,7 @@ import torch
 from ..model import LoopedLM, ModelConfig
 from .data import ExtrapData, attention_mask, eval_set, n_range, isolation
 from .cot import trace_accuracy, trace_budget
-from .frozen import frozen_readout, node_ids
+from .frozen import frozen_readout, node_ids, snap_support
 
 
 def frozen_handoff(train: dict):
@@ -62,15 +65,18 @@ def refuse_frozen(train: dict, what: str) -> None:
 
 @torch.no_grad()
 def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256, isolate: bool = False,
-                  frozen: str = None, teacher: bool = False) -> dict:
+                  frozen: str = None, teacher: bool = False, snap: float = None) -> dict:
     """{"first": [accuracy of query 0 at n = 1 ... n_max], "all": [over every query], "walk": [query 0's
     current-node accuracy after iteration k = 1 ... n_max: the decoded node is a_{k-1} of its path,
     the target from k = d + 1 on (data.walk_nodes)], "samples": N}. isolate: with the edge-isolation
     mask (data.attention_mask), as the run was trained. frozen: the handoff of a frozen-context run
     (frozen.py), None for the plain loop; teacher (hard handoff only): the true node handed over at
-    every iteration."""
+    every iteration; snap (soft handoff only): the snapped handoff at tau = snap (frozen.snap_support),
+    and with branching 2 the agreement of the snapped support with F_{k-1} per k."""
     if teacher and frozen != "hard":
         raise ValueError("teacher forcing needs the hard handoff")
+    if snap and frozen != "soft":
+        raise ValueError("snap needs the soft handoff")
     was = model.training
     model.eval()
     ok_first = torch.zeros(n_max, dtype=torch.long, device=device)
@@ -83,6 +89,7 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
         col[ids] = torch.arange(len(ids), device=device)
         mass = {k: torch.zeros(n_max, dtype=torch.float64, device=device) for k in ("frontier", "path", "dead")}
         n_open = torch.zeros(n_max, dtype=torch.long, device=device)
+        sup_eq, sup_eq_open = (torch.zeros(n_max, dtype=torch.long, device=device) for _ in range(2))
         hop_ok = torch.zeros(N, dtype=torch.bool, device=device)
         ans_ok = torch.zeros(N, dtype=torch.bool, device=device)
     for i in range(0, N, bs):
@@ -112,10 +119,17 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
                 n_open[k - 1] += both.sum()
                 mass["path"][k - 1] += pf[both, 0].sum().double()
                 mass["dead"][k - 1] += pf[both, 1:].sum().double()
+                if snap:
+                    sup = snap_support(model, h[:, :1], snap)[:, 0]  # [b, nodes]
+                    truth = torch.zeros(len(f), len(ids) + 1, dtype=torch.bool, device=device)
+                    truth.scatter_(1, torch.where(f >= 0, col[f.clamp(min=0)], torch.full_like(f, len(ids))), True)
+                    same = (sup == truth[:, :len(ids)]).all(-1)
+                    sup_eq[k - 1] += same.sum()
+                    sup_eq_open[k - 1] += (same & both).sum()
         with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
             if frozen:
                 frozen_readout(model, tok, pos, n_max, readout, attention_mask(tok, isolate), frozen,
-                               walk if teacher else None)
+                               walk if teacher else None, snap=snap or None)
             else:
                 model.readout_states(tok, n_max, readout, attention_mask(tok, isolate))
     model.train(was)
@@ -133,11 +147,14 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
                          "open": n_open.tolist(),
                          "path_mass_open": (mass["path"] / n_open.clamp(min=1)).tolist(),
                          "dead_mass_open": (mass["dead"] / n_open.clamp(min=1)).tolist()}
+        if snap:
+            out["branch"].update(snap=snap, support_eq=(sup_eq.double() / N).tolist(),
+                                 support_eq_open=(sup_eq_open.double() / n_open.clamp(min=1)).tolist())
     return out
 
 
 def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, amp: bool, bs: int = 256,
-             isolate: bool = False, frozen: str = None) -> dict:
+             isolate: bool = False, frozen: str = None, snap: float = None) -> dict:
     out = {"depths": list(depths), "n_max": n_max, "samples": samples, "first": {}, "all": {}, "walk": {}}
     if frozen:
         out["frozen_handoff"] = frozen
@@ -145,11 +162,12 @@ def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, 
         out["walk_tf"] = {}
     for d in depths:
         s = eval_set(data, d, samples)
-        r = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen)
+        r = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen, snap=snap)
         out["first"][str(d)], out["all"][str(d)], out["walk"][str(d)] = r["first"], r["all"], r["walk"]
         if "branch" in r:
             out.setdefault("branch", {})[str(d)] = r["branch"]
-        print(f"grid d = {d}: " + " ".join(f"{a:.2f}" for a in r["first"]), flush=True)
+        print(f"grid{f' (snap {snap:g})' if snap else ''} d = {d}: " + " ".join(f"{a:.2f}" for a in r["first"]),
+              flush=True)
         print(f"grid walk d = {d}: " + " ".join(f"{a:.2f}" for a in r["walk"]), flush=True)
         if frozen == "hard":
             tf = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen, teacher=True)["walk"]
@@ -241,8 +259,13 @@ def write_grid(run_dir: str, model, train: dict, data: ExtrapData, device, amp: 
     d_max, n_def, d_train = grid_defaults(train, data)
     depth_max, n_max = depth_max or d_max, n_max or n_def
     samples = samples or train.get("grid_samples", 1000)
+    snap = train.get("eval_snap") or None
     g = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp,
-                 isolate=isolation(train), frozen=frozen_handoff(train))
+                 isolate=isolation(train), frozen=frozen_handoff(train), snap=snap)
+    if snap:  # the own soft handoff alongside
+        own = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp,
+                       isolate=isolation(train), frozen=frozen_handoff(train))
+        g.update(eval_snap=snap, own={k: own[k] for k in ("first", "walk", "branch") if k in own})
     g.update(checkpoint=ckpt, step=step, d_train=d_train,
              summary=summarize_grid(g["first"], train.get("threshold", 0.9), d_train, g["walk"]))
     if "walk_tf" in g:
@@ -330,6 +353,34 @@ def print_trace_report(run_dir: str, g: dict, threshold: float) -> None:
             print(f"| {d} | " + " | ".join(f"{x[str(e)]['acc']:.3f}" if str(e) in x else "-" for e in ells) + " |")
 
 
+def print_snap(g: dict) -> None:
+    """The snapped handoff's table of a grid with eval_snap: per depth the accuracy at n = d + 1,
+    snapped and own; per k = 1 ... d + 1 the snapped support's agreement with F_{k-1}; pooled over
+    those k where F_{k-1} has two nodes (open) and one (closed)."""
+    snap, br = g["eval_snap"], g.get("branch", {})
+    K = max(int(d) for d in br) + 1 if br else 0
+    print(f"\nsnapped handoff (tau = {snap:g}) in the checks and the grid, the own soft handoff alongside; "
+          "the snapped support equals F_(k-1), per k\n")
+    print("| d | snapped: acc at n = d + 1 | own: acc at n = d + 1 | " + " | ".join(f"k = {k}" for k in range(1, K + 1))
+          + " | open | closed |")
+    print("|---|---|---|" + "---|" * (K + 2))
+    for key in g["first"]:
+        d = int(key)
+        cells = [f"{g['first'][key][d]:.3f}", f"{g['own']['first'][key][d]:.3f}"]
+        b = br.get(key)
+        if b and "support_eq" in b:
+            N = g["samples"]
+            eq, o = b["support_eq"][:d + 1], b["open"][:d + 1]
+            eo = sum(b["support_eq_open"][k] * o[k] for k in range(d + 1))
+            ec = sum(x * N for x in eq) - eo
+            no, nc = sum(o), N * (d + 1) - sum(o)
+            cells += [f"{eq[k]:.3f}" if k <= d else "" for k in range(K)]
+            cells += [f"{eo / no:.3f}" if no else "-", f"{ec / nc:.3f}" if nc else "-"]
+        else:
+            cells += [""] * K + ["-", "-"]
+        print(f"| {d} | " + " | ".join(cells) + " |")
+
+
 def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.json") -> None:
     with open(os.path.join(run_dir, name)) as f:
         g = json.load(f)
@@ -381,6 +432,8 @@ def print_report(run_dir: str, threshold: float, cells: bool, name: str = "grid.
             print(f"| {d} | " + " | ".join(cols) + " |")
         print("\n(guessing baseline: 1/2 (acc given the first hop right) + 1/2 (acc given it wrong); open: the "
               "iterations whose true frontier has the path node and the dead end's node)")
+    if "eval_snap" in g:
+        print_snap(g)
     if cells:
         n_max = g["n_max"]
         tables = [("first-query accuracy", g["first"])]

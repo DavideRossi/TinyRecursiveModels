@@ -15,6 +15,9 @@
         node embeddings, or one node embedding; training, checks and grid alike)
     ... --handoff hard --teacher_forcing false   (the hard handoff on its own argmax in training too,
         no gradient to earlier iterations through the discrete index; the embedding row still trains)
+    ... --handoff soft --eval_snap 0.1   (the checks and the grid hand over the snapped support: the even
+        mix of the nodes at probability >= 0.1, frozen.snap_support; training unchanged; the grid keeps
+        the own soft handoff's numbers too)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -99,6 +102,9 @@ class ExtrapTrainConfig:
     handoff: str = "latent"              # latent | soft | hard: what the query passes on (frozen context only)
     teacher_forcing: bool = True         # hard handoff in training: the true current node (true) or its own
     #                                      argmax (false; the embedding row trains, as the teacher's)
+    eval_snap: float = 0.0               # > 0 (soft handoff): the checks and the grid hand over the even mix of
+    #                                      the nodes at probability >= eval_snap (frozen.snap_support); training
+    #                                      unchanged; the grid also keeps the own soft handoff's ("own")
     bptt: str = "full"                   # full | truncated:k
     seed: int = 0                        # model initialization, training stream and iteration counts
     batch_size: int = 128
@@ -199,6 +205,8 @@ class ExtrapTrainConfig:
         if self.walk_target == "frontier" and (self.handoff != "soft" or not self.frozen_context
                                                or not self.teacher_forcing):
             raise ValueError("walk_target frontier needs frozen_context true, handoff soft and teacher_forcing true")
+        if not 0 <= self.eval_snap <= 1 or (self.eval_snap and (self.handoff != "soft" or not self.frozen_context)):
+            raise ValueError("eval_snap must be in [0, 1], and > 0 needs frozen_context true and handoff soft")
         if not self.frozen_context:
             return
         problems = [s for bad, s in ((self.bptt != "full", "bptt full"), (self.cot, "answer_format direct"),
@@ -291,12 +299,13 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
 
 
 def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, n_offset: int = 0,
-          isolate: bool = False, frozen: str = None) -> dict:
+          isolate: bool = False, frozen: str = None, snap: float = None) -> dict:
     """The stage check: accuracy (first query) at every depth 1 ... max_depth and count 1 ... hi; value:
     the lowest over depths and the training counts lo ... hi; walk: the current-node accuracy at every
-    depth and count (grid.accuracy_by_n)."""
+    depth and count (grid.accuracy_by_n; snap: with the snapped handoff)."""
     lo, hi = n_range(max_depth, n_ratio, n_offset)
-    r = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate, frozen=frozen) for d in range(1, max_depth + 1)}
+    r = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate, frozen=frozen, snap=snap)
+         for d in range(1, max_depth + 1)}
     acc = {d: x["first"] for d, x in r.items()}
     per_depth = {d: min(a[lo - 1:hi]) for d, a in acc.items()}
     return {"value": min(per_depth.values()), "per_depth": per_depth, "acc": acc, "n_lo": lo, "n_hi": hi,
@@ -513,13 +522,15 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
             if outcome in ("passed", "completed"):
                 save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
         elif (step - state["stage_start"]) % cfg.check_interval == 0:
-            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.isolation, cfg.frozen)
+            c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.isolation, cfg.frozen,
+                      cfg.eval_snap or None)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
                  "check/acc": {str(d): v for d, v in c["acc"].items()},
                  "check/walk": {str(d): v for d, v in c["walk"].items()}})
             outcome = after_check(state, c["value"], step, cfg, len(depths))
-            print(f"step {step} stage {k} (d <= {depths[k]}, n {c['n_lo']}-{c['n_hi']}): check {c['value']:.3f} "
+            print(f"step {step} stage {k} (d <= {depths[k]}, n {c['n_lo']}-{c['n_hi']}"
+                  f"{f', snap {cfg.eval_snap:g}' if cfg.eval_snap else ''}): check {c['value']:.3f} "
                   f"[" + " ".join(f"d{d} {v:.2f}" for d, v in c["per_depth"].items()) + "]"
                   + (f" -> {outcome}" if outcome else ""), flush=True)
             for d, a in c["acc"].items():  # every readout count 1 ... hi, trained or not

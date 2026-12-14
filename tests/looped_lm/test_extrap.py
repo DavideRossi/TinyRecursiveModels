@@ -1465,6 +1465,47 @@ def test_branch_diag():
             except ValueError:
                 pass
 
+
+def test_eval_snap_resumed_run():
+    """--eval_snap: an S-TF run started from another's weights (stages 2, 3) checks with the snapped
+    handoff (log line); its grid is the snapped one, equal to branch_diag's snapped read, with the
+    support's agreement per k, and keeps the own handoff's (equal to branch_diag's own); the report
+    prints both; eval_snap refused without the soft handoff and outside [0, 1]."""
+    import contextlib
+    import io
+    from looped_lm.extrap import branch_diag as bd
+    data = ExtrapData(edges=72, num_targets=8, **B2)
+    base = dict(edges=72, grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
+                walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier", **B2)
+    with tempfile.TemporaryDirectory() as d:
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="stf", stages="1,2", grid=False, **base), tiny_cfg(vocab_size=data.vocab_size))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = train(run_cfg(d, run_name="snap", stages="2,3", eval_snap=0.1,
+                                init_from=os.path.join(d, "stf", "ckpt_latest.pt"), **base),
+                        tiny_cfg(vocab_size=data.vocab_size))
+        assert res["status"] == "completed" and "snap 0.1): check" in out.getvalue(), out.getvalue()[:500]
+        g = json.load(open(os.path.join(d, "snap", "grid.json")))
+        assert g["eval_snap"] == 0.1 and set(g["own"]) == {"first", "walk", "branch"}
+        b = g["branch"]["3"]
+        assert len(b["support_eq"]) == g["n_max"] and all(0 <= x <= 1 for x in b["support_eq"])
+        model, t, _, _ = ex_grid.load_run(os.path.join(d, "snap"))
+        s3 = eval_set(data, 3, 8)
+        r = bd.read_set(model, s3, 3, g["n_max"], "cpu", False, 8, "targets", "snap", 0.1)
+        assert r["first"] == g["first"]["3"] and r["support_eq"] == b["support_eq"]
+        assert bd.read_set(model, s3, 3, g["n_max"], "cpu", False, 8, "targets")["first"] == g["own"]["first"]["3"]
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            ex_grid.print_report(os.path.join(d, "snap"), 0.9, False)
+        assert "snapped handoff (tau = 0.1)" in rep.getvalue()
+    for kw in (dict(eval_snap=0.1, handoff="hard", walk_supervision=True, n_offset=1, frozen_context=True),
+               dict(eval_snap=0.1), dict(eval_snap=1.5, handoff="soft", frozen_context=True)):
+        try:
+            ExtrapTrainConfig(**kw).check_frozen()
+            raise AssertionError(f"accepted {kw}")
+        except ValueError:
+            pass
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
