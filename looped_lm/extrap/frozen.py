@@ -21,7 +21,15 @@ core input is the injection W [v ; e] (e: the prelude's output at the query), wi
   iterations through it; the embedding row handed over still trains, as the teacher's does.
 v is rescaled to the RMS of the query's own s_1, with no gradient through that scale, so that the
 core sees the same scale at every iteration (for every handoff, latent included).
+
+Diagnostics only (branch_diag.py): snap = tau with the soft handoff and no teacher hands over the even
+mix of the nodes whose probability is >= tau (the argmax node if none), rescaled the same way; probe
+= {"k": k} receives under "attn" the attention probabilities of iteration k >= 2 at the query
+positions, one [B, H, Q, S + Q] tensor per core layer, then per coda layer (columns: the context,
+then the query positions; a query sees only itself among them).
 """
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -72,14 +80,19 @@ def full_block(block, x, cos, sin, attn_mask=None):
     return _finish(block, x, out), (k, v)
 
 
-def query_block(block, xq, cos_q, sin_q, kv, ctx_mask):
+def query_block(block, xq, cos_q, sin_q, kv, ctx_mask, probs_out: list = None):
     """The block on the query states xq [B, Q, W] (rotary tables of their positions [Q, D]): each
-    attends to the kept keys and values kv where ctx_mask [B, 1, Q, S] allows, and to itself."""
+    attends to the kept keys and values kv where ctx_mask [B, 1, Q, S] allows, and to itself.
+    probs_out: a list that receives the attention probabilities [B, H, Q, S + Q] (float32)."""
     q, k, v = _qkv(block, xq, cos_q, sin_q)
     keys, values = torch.cat([kv[0], k], dim=2), torch.cat([kv[1], v], dim=2)
     B, Q = xq.shape[:2]
     own = torch.eye(Q, dtype=torch.bool, device=xq.device).expand(B, 1, Q, Q)
-    out = F.scaled_dot_product_attention(q, keys, values, attn_mask=torch.cat([ctx_mask, own], dim=-1))
+    mask = torch.cat([ctx_mask, own], dim=-1)
+    out = F.scaled_dot_product_attention(q, keys, values, attn_mask=mask)
+    if probs_out is not None:  # SDPA's default scale, 1 / sqrt(head_dim)
+        scores = (q.float() @ keys.float().transpose(-1, -2)) / math.sqrt(q.shape[-1])
+        probs_out.append(scores.masked_fill(~mask, float("-inf")).softmax(-1))
     return _finish(block, xq, out)
 
 
@@ -101,11 +114,22 @@ def rms(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     return x.float().square().mean(-1, keepdim=True).add(eps).sqrt()
 
 
-def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1):
+def snap_support(model, h, tau: float) -> torch.Tensor:
+    """[B, Q, nodes] boolean: the node tokens (node_ids order) whose probability under
+    softmax(head(h) over the node tokens) is >= tau; the argmax node alone where none is."""
+    ids = node_ids(model.config.vocab_size, h.device)
+    p = torch.softmax(model.head(h)[..., ids].float(), dim=-1)
+    top = F.one_hot(p.argmax(-1), len(ids)).bool()
+    sel = p >= tau
+    return torch.where(sel.any(-1, keepdim=True), sel, top)
+
+
+def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1, snap: float = None):
     """v for the iteration after k (module docstring), rescaled to `scale` (the RMS of s_1, [B, Q, 1],
     no gradient). s: the state s_k [B, Q, W]; h: the readout h_k; teacher: the batch's walk [B, Q, P]
     (hard handoff in training), its frontier [B, Q, P, F] (soft handoff in training, the frontier
-    teacher: the mean of the embeddings of F_{k-1}'s nodes, -1 slots left out) or None."""
+    teacher: the mean of the embeddings of F_{k-1}'s nodes, -1 slots left out) or None. snap (soft
+    handoff without a teacher; a diagnostic): the even mix of snap_support(h, snap)."""
     if handoff == "latent":
         v = s
     elif handoff in ("soft", "hard"):
@@ -117,6 +141,9 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1):
             valid = (f >= 0).to(s.dtype)
             e = model.embed(f.clamp(min=0)).to(s.dtype) * valid[..., None]
             v = e.sum(-2) / valid.sum(-1, keepdim=True).clamp(min=1)
+        elif handoff == "soft" and snap is not None:
+            sel = snap_support(model, h, snap).to(s.dtype)
+            v = (sel @ model.embed.weight[ids].to(s.dtype)) / sel.sum(-1, keepdim=True)
         else:
             logits = model.head(h)[..., ids].float()
             if handoff == "soft":
@@ -129,18 +156,21 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1):
 
 
 def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, readout=None, attn_mask=None,
-                   handoff: str = "latent", teacher=None, keep: dict = None, inject_perm=None) -> torch.Tensor:
+                   handoff: str = "latent", teacher=None, keep: dict = None, inject_perm=None,
+                   snap: float = None, probe: dict = None) -> torch.Tensor:
     """n iterations with frozen context (module docstring); readout(k, h_k) after every iteration
     k = 1 ... n, h_k [B, Q, W] the final-norm hidden states at the query positions (pos [B, Q]).
     Returns h_n. keep: a dict that receives the kept keys and values ("core", "coda": per layer)
     and the query states ("states": s_1 ... s_n). inject_perm [B] (a diagnostic, handoff_diag.py):
     from iteration 2 on, sample i's queries are injected with sample inject_perm[i]'s e; the context
-    and the handoff stay sample i's own."""
+    and the handoff stay sample i's own. snap, probe: diagnostics (module docstring)."""
     c = model.config
     if c.positions != "rope":
         raise ValueError("frozen context supports rotary positions only")
     if handoff not in HANDOFFS:
         raise ValueError(f"handoff must be one of {HANDOFFS}, got {handoff!r}")
+    if snap is not None and (handoff != "soft" or teacher is not None):
+        raise ValueError("snap needs the soft handoff without a teacher")
     if n < 1 or (n > 1 and not model.core):
         raise ValueError(f"n = {n}: must be >= 1, and > 1 needs core layers")
     B, S = tokens.shape
@@ -167,13 +197,16 @@ def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, reado
             e_q = e_q[inject_perm]
         scale = rms(s).detach()
         for k in range(2, n + 1):
-            v = handoff_vector(model, handoff, s, h, scale, teacher, k - 1)
+            v = handoff_vector(model, handoff, s, h, scale, teacher, k - 1, snap)
             x = model.inject_input(v, e_q)
+            probs = None
+            if probe is not None and probe.get("k") == k:
+                probs = probe.setdefault("attn", [])
             for block, kv in zip(model.core, kv_core):
-                x = query_block(block, x, cos_q, sin_q, kv, ctx)
+                x = query_block(block, x, cos_q, sin_q, kv, ctx, probs)
             s = y = x
             for block, kv in zip(model.coda, kv_coda):
-                y = query_block(block, y, cos_q, sin_q, kv, ctx)
+                y = query_block(block, y, cos_q, sin_q, kv, ctx, probs)
             h = model.final_norm(y)
             states.append(s)
             if readout is not None:

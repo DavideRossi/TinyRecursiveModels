@@ -1345,6 +1345,126 @@ def test_branch_audit_lookahead():
     assert 0.3 < r["lookahead_1"]["by_ell"]["4"] < 0.7 and r["lookahead_3"]["accuracy"] < 1.0
     assert all(not r[h]["flag"] for h in BRANCH_HEURISTICS) and all(abs(r[h]["z"]) < 4 for h in BRANCH_HEURISTICS)
 
+
+def test_snap_handoff_and_attention_probe():
+    """frozen.py's diagnostics: the snapped soft handoff is the argmax node's embedding when no node
+    reaches tau and the even mix of every node at tau 0, rescaled as the others; the probe's attention
+    probabilities sum to 1, are 0 where masked, and times the values give the block's output; a
+    forward with snap above 1 equals the hard handoff's on its own argmax."""
+    from looped_lm.extrap.frozen import (_finish, _qkv, context_mask, frozen_readout, handoff_vector, node_ids,
+                                         query_block, rms)
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg(vocab_size=ExtrapData(**B2).vocab_size)).eval()
+    b = eval_set(ExtrapData(edges=72, num_targets=8, **B2), 3, 4)
+    s, h = torch.randn(4, 4, 32), torch.randn(4, 4, 32)
+    scale = rms(s)
+    hard = handoff_vector(m, "hard", s, h, scale)
+    assert torch.allclose(handoff_vector(m, "soft", s, h, scale, snap=1.01), hard, atol=1e-6)
+    e = m.embed.weight[node_ids(m.config.vocab_size, "cpu")].mean(0).expand(4, 4, -1)
+    assert torch.allclose(handoff_vector(m, "soft", s, h, scale, snap=0.0), e * scale / rms(e), atol=1e-5)
+    mask = attention_mask(b["tokens"], "targets")
+    with torch.no_grad():
+        ref = frozen_readout(m, b["tokens"], b["pos"], 4, None, mask, "hard")
+        probe = {"k": 3}
+        out = frozen_readout(m, b["tokens"], b["pos"], 4, None, mask, "soft", snap=1.01, probe=probe)
+        assert torch.allclose(out, ref, atol=1e-5) and len(probe["attn"]) == 3
+        B, S = b["tokens"].shape
+        assert probe["attn"][0].shape == (B, 2, 4, S + 4)
+        qpos = b["pos"][0]
+        ctx = context_mask(B, S, qpos, mask)
+        block, xq = m.core[0], torch.randn(B, 4, 32)
+        kv = (torch.randn(B, 2, S, 16), torch.randn(B, 2, S, 16))
+        cos, sin = m.inputs(b["tokens"])[1:]
+        probs = []
+        y = query_block(block, xq, cos[qpos], sin[qpos], kv, ctx, probs)
+        p = probs[0]
+        allowed = torch.cat([ctx, torch.eye(4, dtype=torch.bool).expand(B, 1, 4, 4)], -1)
+        assert torch.allclose(p.sum(-1), torch.ones(B, 2, 4)) and (p[~allowed.expand_as(p)] == 0).all()
+        v = _qkv(block, xq, cos[qpos], sin[qpos])[2]
+        assert torch.allclose(_finish(block, xq, p @ torch.cat([kv[1], v], 2)), y, atol=1e-5)
+    try:
+        frozen_readout(m, b["tokens"], b["pos"], 2, None, mask, "soft", b["frontier"], snap=0.2)
+        raise AssertionError("snap with a teacher was accepted")
+    except ValueError:
+        pass
+
+
+def test_branch_diag():
+    """branch_diag.py: the categories on a hand-made path and dead end; the edge of a source; on a tiny
+    S-TF run, the own handoff's accuracy equals the grid's, the oracle at d = 1 equals the hard
+    handoff with the true node, every handoff's categories sum to 1 at every k, the snapped support's
+    agreement is a fraction, the attention bins count every sample of d >= 2; on a tiny path_sep run
+    the endings and the accuracy sum to 1; the report prints; refused runs."""
+    import contextlib
+    import io
+    from looped_lm.dataset_generation.vocab import ARROW, DEAD_END
+    from looped_lm.extrap import branch_diag as bd
+    cols, col = bd.columns(ExtrapData(**B2).vocab_size, "cpu")
+    x, a1, a2, a3, b1, b2, t2, z = 20, 21, 22, 23, 24, 25, 26, 27
+    walk0, dead = torch.tensor([[x, a1, a2, a3]]), torch.tensor([[-1, b1, b2, -1]])
+    want = {1: dict(path=[x], component=[a1, a2, a3, b1, b2]),
+            2: dict(path=[a1], dead_end=[b1], previous=[x], component=[a2, a3, b2]),
+            3: dict(path=[a2], dead_end=[b2], previous=[a1, b1], component=[x, a3]),
+            4: dict(path=[a3], previous=[a2, b2], component=[x, a1, b1]),
+            6: dict(path=[a3], previous=[a2, b2], component=[x, a1, b1])}
+    for k, w in want.items():
+        c = bd.categories(walk0, dead, torch.tensor([[a3, t2]]), 3, k, col, len(cols))[0]
+        name = lambda tok: bd.CATEGORIES[int(c[col[tok]])]  # noqa: E731
+        for cat, toks in w.items():
+            assert all(name(t) == cat for t in toks), (k, cat, [name(t) for t in toks])
+        assert name(t2) == "other_target" and name(z) == "off" and name(DEAD_END) == "bot"
+    data = ExtrapData(edges=72, num_targets=8, **B2)
+    s = eval_set(data, 3, 8)
+    src = s["frontier"][:, 0, 1, 1]
+    at = bd.edge_source_pos(s["tokens"], src)
+    assert torch.equal(s["tokens"][torch.arange(8), at], src) and (s["tokens"][torch.arange(8), at + 1] == ARROW).all()
+    base = dict(edges=72, stages="1,2,3", grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
+                walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier", **B2)
+    with tempfile.TemporaryDirectory() as d:
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="stf", **base), tiny_cfg(vocab_size=data.vocab_size))
+            train(run_cfg(d, run_name="cot", answer_format="path_sep"), tiny_cfg())
+            train(run_cfg(d, run_name="htf", **dict(base, handoff="hard", walk_target="path")),
+                  tiny_cfg(vocab_size=data.vocab_size))
+        stf, cot, out = os.path.join(d, "stf"), os.path.join(d, "cot"), os.path.join(d, "bd.json")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            assert bd.main(["--stf", stf, "--cot", cot, "--h", stf, "--out", out, "--device", "cpu",
+                            "--cot_depth_max", "3", "--samples", "16"]) == 0
+        assert "(3) attention" in log.getvalue() and "past_target" in log.getvalue()
+        res = json.load(open(out))
+        assert res["complete"] and [r["kind"] for r in res["runs"]] == ["stf", "cot"]
+        r = res["runs"][0]
+        assert set(r["handoffs"]) == {"own", "oracle", "snap 0.1", "snap 0.2", "snap 0.3"}
+        model, t, _, _ = ex_grid.load_run(stf)
+        for dd in r["depths"]:
+            es = eval_set(data, dd, 16)
+            own = ex_grid.accuracy_by_n(model, es, r["n_max"], "cpu", False, isolate="targets", frozen="soft")
+            assert r["handoffs"]["own"][str(dd)]["first"] == own["first"], dd
+            for key, h in r["handoffs"].items():
+                assert all(abs(sum(m) - 1) < 1e-6 for m in h[str(dd)]["mass"]), (key, dd)
+                if key.startswith("snap"):
+                    assert all(0 <= e <= 1 for e in h[str(dd)]["support_eq"])
+        tf = ex_grid.accuracy_by_n(model, eval_set(data, 1, 16), r["n_max"], "cpu", False, isolate="targets",
+                                   frozen="hard", teacher=True)["first"]
+        assert all(abs(a - b) < 1e-9 for a, b in zip(r["handoffs"]["oracle"]["1"]["first"], tf))
+        a = r["attention"]
+        assert a["layers"] == ["core 0", "core 1", "coda 0"]
+        assert a["groups"]["all"]["samples"] == 16 * (len(r["depths"]) - 1) == sum(x["n"] for x in a["groups"]["all"]["bins"])
+        assert a["groups"]["ell1"]["samples"] + a["groups"]["ell2+"]["samples"] == a["groups"]["all"]["samples"]
+        c = res["runs"][1]
+        for dd, x in c["per_depth"].items():
+            assert abs(x["acc"] + sum(x["endings"].values()) - 1) < 1e-9, (dd, x)
+        assert set(res["h"][stf]) == {"1", "2", "3", "4"}
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            bd.main(["--out", out, "--report"])
+        assert "(4) own handoff" in rep.getvalue() and "H (b = 1" in rep.getvalue()
+        for bad, kw in ((os.path.join(d, "htf"), "stf"), (stf, "cot")):
+            try:
+                (bd.diagnose_stf(bad, "cpu", [0.2]) if kw == "stf" else bd.diagnose_cot(bad, "cpu", 3))
+                raise AssertionError(f"{bad} accepted as {kw}")
+            except ValueError:
+                pass
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

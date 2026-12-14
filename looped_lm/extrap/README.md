@@ -31,7 +31,14 @@ Frozen context with a handoff format (only the queries iterate, each handed a no
   a listed target).
 
 Branching 2 (plural states: H-TF, S-TF with the frontier, chain of thought with backtracking):
-implemented, the shortcut audit passed, not run.
+- **H-TF** 0 of 3, stuck at d = 3. Its branch choice has a 1-hop lookahead, as the audit's 1-hop
+  heuristic.
+- **S-TF** 0 of 3, stuck at d = 2.
+- **Chain of thought** 3 of 3, in 2,500–3,500 steps, at about 2d + ℓ + 1 tokens; no extrapolation
+  past d = 4.
+
+The diagnostic on the S-TF checkpoints (and stage A's chain of thought beyond d = 4): implemented,
+not run.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -45,6 +52,7 @@ extrap/cost.py          a looped walk against chain of thought, per query: pytho
 extrap/frozen.py        frozen context: only the query positions iterate, and their handoff (latent, soft, hard)
 extrap/soft_diag.py     soft-handoff runs read with the argmax handoff, and their soft distribution: python -m looped_lm.extrap.soft_diag
 extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or the injection: python -m looped_lm.extrap.handoff_diag
+extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -1357,7 +1365,7 @@ rejected: the decode follows the handoff, not the injection.**
     stage 2 on, as on every hop's.
   - H passed 3 of 3.
 
-## Branching 2: plural states (implemented, not run)
+## Branching 2: plural states (H-TF 0 of 3, S-TF 0 of 3, chain of thought 3 of 3)
 
 **Question.** When several candidates are open, does a loop that hands over the frontier as a soft
 mixture beat one that commits to a single node? And how does it compare with chain of thought,
@@ -1626,6 +1634,198 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/b2_{htf,stf,cot}_s{0,1
 ```
 
 A run that hits its time limit resumes from its checkpoint when submitted again.
+
+### Result
+
+**Bench (L40S, the last stage):** S-TF 93.0 ms per step, chain of thought 38.1 ms.
+
+| condition | outcome | stopped at (check) | steps | wall clock |
+|---|---|---|---|---|
+| H-TF | 0 of 3 | stage 3, d ≤ 3 (0.778 / 0.766 / 0.769) | 38,500 / 37,500 / 47,500 | 60 / 58 / 72 min (L40S) |
+| S-TF | 0 of 3 | stage 2, d ≤ 2 (0.868 / 0.855 / 0.834) | 30,500 / 30,500 / 31,000 | 54 / 52 / 48 min (A100) |
+| Chain of thought | 3 of 3 | completed | 3,500 / 2,500 / 3,000 | 2–3 min (L40S) |
+
+- H-TF passed stage 2 at steps 8,500 / 7,500 / 17,500. Every loop run then reached the 30,000-step
+  stage limit.
+- **Total:** about 5.9 GPU-h, above the 2–4 expected, because all six loop runs ran to the limit.
+- S-TF trained only to d = 2, so its d ≥ 3 below is beyond its training.
+
+**H-TF: the prediction is met, with a 1-hop lookahead.** Ranges over the 3 seeds (grid, n = d + 1):
+
+| d | accuracy | first hop, ℓ = 1 | first hop, ℓ ≥ 2 | acc, first hop right | acc, first hop wrong | guessing baseline | the audit's 1-hop heuristic |
+|---|---|---|---|---|---|---|---|
+| 2 | 0.997–0.999 | 1.00 | – | 1.000 | – | – | 1.000 |
+| 3 | 0.766–0.778 | 0.98–0.99 | 0.48–0.52 | 0.999–1.000 | 0.031–0.041 | 0.515–0.520 | 0.757 |
+| 4 | 0.647–0.670 | 0.99 | 0.44–0.51 | 0.995–1.000 | 0.015–0.038 | 0.505–0.519 | 0.667 |
+| 5 | 0.620–0.647 | 0.97–0.99 | 0.47–0.53 | 0.997–1.000 | 0.021–0.045 | 0.510–0.522 | 0.618 |
+| 8 | 0.592–0.600 | 0.95–0.98 | 0.44–0.58 | 0.996–1.000 | 0.041–0.054 | 0.520–0.525 | 0.576 |
+
+- **The first hop is right for ℓ = 1 and at chance for ℓ ≥ 2,** at every depth and seed.
+  - The 2-hop lookahead that d ≤ 3 needs never appeared in 30,000 steps.
+  - The 3-hop lookahead that would resolve every trained branch point (the plan check's concern)
+    never appeared either.
+- **Past the first hop it walks right** (0.995–1.000 given the first hop right).
+- **After a wrong first hop it gets 0.015–0.055,** below the ½ × ⅛ the plan check allowed for a
+  guessed listed target.
+- **So the accuracy is the guessing baseline for ℓ ≥ 2,** and overall it tracks the audit's 1-hop
+  heuristic.
+- **Training (teacher-forced) shows nothing of this:** accuracy 0.9996–1.000, final loss
+  0.0001–0.0014, walk loss 0.037–0.039. The checks, on its own argmax, are what fail.
+
+**S-TF: the prediction is not met.** Ranges over the 3 seeds (grid, n = d + 1; mass: softmax over
+the node tokens):
+
+| d | accuracy | frontier mass, lowest over k = 1 … d + 1 | path mass, open | dead-end mass, open |
+|---|---|---|---|---|
+| 1 | 1.000 | – | – | – |
+| 2 | 0.834–0.868 | 0.818–0.847 | 0.486–0.497 | 0.481–0.492 |
+| 3 | 0.639–0.651 | 0.632–0.641 | 0.470–0.486 | 0.468–0.493 |
+| 4 | 0.590–0.595 | 0.582–0.588 | 0.462–0.487 | 0.458–0.485 |
+| 8 | 0.536–0.551 | 0.533–0.549 | 0.448–0.480 | 0.466–0.511 |
+
+- **Neither threshold is met:** below 0.9 at d = 2 in every seed, and the frontier mass falls to
+  0.82–0.85 there.
+- **While the dead end is open the mass splits evenly, as trained:** 0.45–0.50 on the path node
+  and 0.46–0.51 on the dead end's node.
+- **The lowest frontier mass is within 0.02 of the accuracy at every depth.** That suggests it is
+  at the final hop, where the frontier is {t} alone and the mass has to come back onto the path.
+  The grid does not record which k; the diagnostic below reads it per k.
+- **Training (teacher-forced) fits:** accuracy 0.998–0.999, final loss 0.007–0.010, walk loss
+  0.113–0.117 (soft labels: its floor is the labels' entropy). The failure shows only on its own
+  distribution.
+- **The result depends on which way the mix leans.** At d = 2, accuracy is 0.992–0.998 when the
+  argmax at iteration 2 is the path node, and 0.68–0.74 when it is the dead end's node. The two
+  masses differ only slightly (about 0.49 against 0.48).
+  - Reading, not tested: the teacher's mix is always exactly even, so the step never trained on an
+    uneven one.
+- **The grid's first-hop and guessing-baseline columns are not reported for S-TF.** Its argmax at
+  the branch is not a decision: it is trained to split ½ / ½.
+
+**Chain of thought: the prediction is met at the trained depths.** Seeds 0 / 1 / 2:
+
+| d | answer | exact trace | tokens (over the ended) | data's trace | 2d + ℓ + 1 | S's iterations d + 1 |
+|---|---|---|---|---|---|---|
+| 1 | 0.997 / 0.999 / 0.999 | 0.997 / 0.999 / 0.999 | 2.00 | 2.00 | 2.00 | 2 |
+| 2 | 0.953 / 0.973 / 0.971 | 0.927 / 0.958 / 0.951 | 5.86 / 5.92 / 5.97 | 5.97 | 6.00 | 3 |
+| 3 | 0.954 / 0.950 / 0.972 | 0.928 / 0.929 / 0.949 | 8.38 / 8.40 / 8.45 | 8.44 | 8.46 | 4 |
+| 4 | 0.937 / 0.957 / 0.957 | 0.907 / 0.932 / 0.932 | 10.67 / 10.62 / 10.78 | 10.80 | 10.99 | 5 |
+
+- 96–98% of the traces end at d = 2–4. The tokens are counted over those.
+
+**Beyond d = 4 it does not extrapolate** (answer, the fraction that ended, tokens over the ended):
+
+| d | s0 | s1 | s2 | data's trace |
+|---|---|---|---|---|
+| 5 | 0.001, 0.971, 10.2 | 0.000, 0.709, 10.6 | 0.003, 0.975, 10.2 | 13.4 |
+| 6 | 0.000, 0.975, 9.9 | 0.000, 0.040, 9.9 | 0.116, 0.961, 12.4 | 16.0 |
+| 7 | 0.002, 0.961, 9.6 | 0.000, 0.001, 12.0 | 0.226, 0.897, 15.2 | 18.4 |
+| 8 | 0.003, 0.925, 9.8 | 0.000, 0.000, – | 0.264, 0.867, 17.2 | 21.0 |
+
+- **s0** ends after about 10 tokens at every d ≥ 5, about the length of a d = 4 trace, with a
+  wrong answer.
+- **s1** mostly never ends from d = 6 on.
+- **s2** reaches 0.12–0.26 at d = 6–8. Why was not examined.
+
+**What it says:**
+- **The soft frontier did not train past d = 2.** Teacher-forced on the frontier, S-TF stopped at
+  the first depth with a branch. H, committing to one node, passed d = 2, where ℓ = 1 is within
+  its 1-hop lookahead, and stopped at d = 3.
+- **Chain of thought,** serializing the search in edge order with backtracking, learns the trained
+  depths in 2,500–3,500 steps. Its traces do not extend past them.
+- **Open:** whether S-TF fails at the lookup of a blended query, or at the final step after the
+  frontier shrinks. The diagnostic below separates the two.
+
+### Diagnostic on the S-TF checkpoints, and stage A's chain of thought beyond d = 4 (no training; not run)
+
+`branch_diag.py`, one job. The S-TF parts run on `b2_stf_s0`, `_s1` and `_s2`, on the grid's
+held-out sets: d 1–8, n 1–36, 1,000 samples, the first query. Every part uses the same weights.
+
+**(1) The support-snapped handoff at inference.**
+- **What is handed over:** at each iteration, the nodes whose readout probability (softmax over
+  the node tokens) is ≥ τ, as their even mix rescaled as in training. If no node passes, the
+  argmax node alone.
+- **τ:** 0.2, plus 0.1 and 0.3.
+- **Reported:**
+  - the accuracy per depth (n = d + 1 and n = 36), next to S's own (the grid's);
+  - per hop k, how often the snapped support equals the true frontier F_{k−1}, pooled over k as
+    well, where F_{k−1} has two nodes and where it has one;
+  - the mean support size.
+
+**(2) The exact teacher mix handed over (the oracle):** the even mix of F_{k−1}, as in training.
+- **Reported:** the accuracy per depth.
+- **Also, per k,** the mass on the true frontier, against S's own: the step's accuracy on exact
+  inputs.
+
+**(3) Attention at the hop after the branch** (iteration 3, handed iteration 2's mix of a_1 and
+b_1), on S's own forward, at every d ≥ 2.
+- **Measured:** the query's attention mass on the path edge (`a_1 > a_2`, its three tokens) and on
+  the dead end's (`b_1 > b_2`, or `b_1 > ⊥` when ℓ = 1).
+  - Per core layer, the coda layer added; heads pooled and each head.
+- **Binned by** r = p(a_1) / (p(a_1) + p(b_1)) in the handed-over vector. Bins: 0–0.3, 0.3–0.45,
+  0.45–0.5, 0.5–0.55, 0.55–0.7 and 0.7–1.
+- **Also:** the least-squares slope of the path edge's share on r, over every sample, and the
+  split by ℓ = 1 and ℓ ≥ 2.
+- **Reading:**
+  - a share proportional to r (slope near 1, intercept near 0) is a superposition lookup;
+  - a share collapsing toward the larger is softmax choosing;
+  - a flat share is attention that ignores the mix.
+
+**(4) S's own mass per category and k** (softmax over the node tokens and ⊥; with
+j = min(k − 1, d), each token counted once, in this order):
+- the path node a_j;
+- the dead end's node b_j (while j ≤ ℓ);
+- ⊥;
+- the previous node: a_{j−1}, and b_{j−1} where it exists;
+- another node of x's two branches (added, so that the categories cover every token);
+- another listed target;
+- off the path.
+
+Reported per k = 1 … d + 1, holding (k = d + 2 … 36) as their mean, and at the iteration after the
+dead end ends (k = ℓ + 2).
+
+**(5) Stage A's chain of thought** (`cot_s0`–`_s2`: path_sep, b = 1, no mask, no self-loops) on its
+own b = 1 held-out sets to d = 12. Greedy decoding, at most 2d + 4 nodes.
+- **Reported:**
+  - accuracy, exact path, ended;
+  - nodes and tokens written;
+  - how the others end:
+    - past the target (the whole path written, not ended there);
+    - short (ended on a path node before t);
+    - left the path, then ended on another listed target, on another node, or never;
+  - the mean right prefix of the samples not right.
+- **Next to it:** H's walk to d = 12 (`frozen_hard_s0`–`_s2`: accuracy at n = d + 1 and walk
+  through, from their grids). H's data has self-loops and the edge mask, chain of thought's has
+  neither: the same task, other samples.
+
+**Cost:** S-TF, per run, 8 depths × 5 handoffs, one pass each to n = 36 over 1,000 samples. The
+soft_diag job (108 such passes) took under 2 minutes on the A100. Chain of thought: 12 depths, at
+most 28 decoding passes each. Minutes in all; a 45-minute limit.
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_branch_diag --time=00:45:00 slurm/extrap.sbatch branch_diag \
+    --stf checkpoints/extrap/b2_stf_s0 checkpoints/extrap/b2_stf_s1 checkpoints/extrap/b2_stf_s2 \
+    --cot checkpoints/extrap/cot_s0 checkpoints/extrap/cot_s1 checkpoints/extrap/cot_s2 \
+    --h checkpoints/extrap/frozen_hard_s0 checkpoints/extrap/frozen_hard_s1 checkpoints/extrap/frozen_hard_s2 \
+    --out checkpoints/extrap/branch_diag.json
+python -m looped_lm.extrap.branch_diag --out checkpoints/extrap/branch_diag.json --report
+```
+
+The JSON is rewritten after each run (`"complete": false` until the last). The log has every table.
+
+## Open directions
+
+**LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
+
+The handoff currently goes through the coda and head, whose softmax over the vocabulary exists
+because they are the model's output stage. A dedicated feedback block could:
+- **(a) decode to a learned codebook instead of the vocabulary:** a fixed alphabet (standard format
+  and snapping) without requiring states that have token names;
+- **(b) decouple the fed-back state from the answer readout** (as TRM's z vs y), e.g. carry the
+  whole frontier while the answer head stays sharp;
+- **(c) use slots, one vector per candidate,** so each lookup has an unblended query.
+
+Teacher forcing remains possible whenever the true intermediate state is known: an encoder of the
+true state gives the target code.
 
 ## Commands
 
@@ -1942,3 +2142,20 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     report prints them;
   - the branch audit: j-hop lookahead right for ℓ ≤ j and at chance beyond, the other branch
     heuristics not flagged.
+  - the diagnostics' additions to `frozen.py`:
+    - the snapped handoff is the argmax node's embedding when no node reaches τ, and the even mix
+      of every node at τ = 0, rescaled as the others;
+    - a forward with τ above 1 equals the hard handoff on its own argmax, and snap with a teacher
+      is refused;
+    - the probe's attention probabilities sum to 1, are 0 where masked, and times the values give
+      the block's output;
+  - `branch_diag.py`:
+    - the categories on a hand-made path and dead end, at the branch, while open, after the dead
+      end ends and holding; the edge found from its source;
+    - on a tiny S-TF run, the own handoff's accuracy equals the grid's at every n, the oracle at
+      d = 1 equals the hard handoff with the true node, and every handoff's categories sum to 1 at
+      every k;
+    - the snapped support's agreement is a fraction, and the attention bins count every sample of
+      d ≥ 2;
+    - on a tiny path_sep run the endings and the accuracy sum to 1; the report prints from the
+      JSON; a hard run and a non-path_sep run are refused.
