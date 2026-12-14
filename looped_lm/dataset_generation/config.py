@@ -158,6 +158,10 @@ class TaskConfig:
                    is allowed with target_self_loops (the target's own edge is its self-loop). The
                    answer format dfs_dead needs it. Off by default (and then left out of the saved
                    config).
+    fork_tree:     (dead_end_shorter, dead_end_terminals, branching 2, random edge order; answer
+                   formats direct and dfs_dead) every component a fork tree (fork_tree.py): forks
+                   along the path and decoy forks in the dead ends, 2-4 leaves, every dead end ending
+                   before the target's depth. Off by default (and then left out of the saved config).
     """
     name: str = "default"
     depth: Any = 4
@@ -182,6 +186,7 @@ class TaskConfig:
     target_self_loops: bool = False
     dead_end_shorter: bool = False
     dead_end_terminals: bool = False
+    fork_tree: bool = False
 
     def __post_init__(self):
         self.depth = Dist.from_spec(self.depth)
@@ -218,6 +223,9 @@ class TaskConfig:
         """Edges of a component of this shape with a target (terminal edges included); with
         dead_end_shorter, at its longest (every dead end of length d - 1)."""
         dead = int(self.dead_end_terminals)
+        if self.fork_tree:
+            from .fork_tree import max_edges
+            return max_edges(depth, dead)
         if self.dead_end_shorter:
             b = branching if depth > 1 else 1
             return depth + (b - 1) * (depth - 1 + dead)
@@ -348,7 +356,7 @@ class TaskConfig:
                                  "distractor_depth and distractor_branching must be unset")
             if self.trim_edges is not None:
                 raise ValueError("uniform_shape: no trimming (a trimmed distractor would have fewer branches)")
-        for name in ("dead_end_shorter", "dead_end_terminals"):
+        for name in ("dead_end_shorter", "dead_end_terminals", "fork_tree"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be true or false, got {getattr(self, name)!r}")
         if self.dead_end_shorter and not self.uniform_shape:
@@ -359,6 +367,12 @@ class TaskConfig:
             raise ValueError("dead_end_terminals and terminal_edges: the dead ends would have two terminal edges")
         if self.answer_format == "dfs_dead" and not self.dead_end_terminals:
             raise ValueError("answer_format 'dfs_dead' needs dead_end_terminals: its dead ends end with \"> ⊥\"")
+        if self.fork_tree and not (self.dead_end_shorter and self.dead_end_terminals):
+            raise ValueError("fork_tree needs dead_end_shorter and dead_end_terminals")
+        if self.fork_tree and (self.branching.support != [2] or self.edge_order != "random"):
+            raise ValueError("fork_tree needs branching 2 and edge_order random")
+        if self.fork_tree and self.answer_format not in ("direct", "dfs_dead"):
+            raise ValueError("fork_tree: answer_format direct or dfs_dead")
         if self.answer_format == "dfs_dead" and self.syntax != "arrow":
             raise ValueError("answer_format 'dfs_dead' needs syntax 'arrow'")
         if not isinstance(self.target_self_loops, bool):
@@ -426,7 +440,7 @@ class TaskConfig:
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
             if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix", "uniform_shape",
-                          "target_self_loops", "dead_end_shorter", "dead_end_terminals") and not v:
+                          "target_self_loops", "dead_end_shorter", "dead_end_terminals", "fork_tree") and not v:
                 continue  # left out when off: the configs (and fingerprints) of existing data are unchanged
             out[f.name] = v.spec if isinstance(v, Dist) else v
         return out

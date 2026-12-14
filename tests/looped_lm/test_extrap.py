@@ -4,6 +4,7 @@ model's iteration-count override, truncated backpropagation and per-iteration re
     python tests/looped_lm/test_extrap.py
 """
 import json
+import math
 import os
 import sys
 import tempfile
@@ -1555,10 +1556,12 @@ def _halt_reference(model, s, d, n_max, n_fixed, tau, num_targets, isolate):
 
 def test_halt_set_scripted():
     """halt_diag.halt_set on scripted decodes (d = 2, n to 6, fixed count 4; the readout's logits put
-    the support's nodes far above the rest): H stops right, on a wrong fixed point, never (wrong at
+    the support's nodes far above the rest; fork_kids at x: the leaf and forking child, b1 / a1 in two
+    samples and a1 / b1 in two): H stops right, on a wrong fixed point, never (wrong at
     n = 6), never (right at n = 6); the snapped handoff the same four cases, a wrong stop on another
     listed target and a never-stop on a repeated node that isn't listed; the path node kept and the
-    support's agreement per k, pooled, their product and the joint rate, by hand."""
+    support's agreement per k, pooled, their product and the joint rate, the tilt at k = 2 and the width
+    test, by hand."""
     from types import SimpleNamespace
     from looped_lm.extrap import halt_diag as hd
     from looped_lm.extrap.frozen import node_ids
@@ -1568,7 +1571,9 @@ def test_halt_set_scripted():
                             eval=lambda: None, train=lambda was: None)
     batch = dict(tokens=torch.tensor([[TARGETS, t, t2]] * 4), pos=torch.zeros(4, 1, dtype=torch.long),
                  target=torch.full((4, 1), t), walk=torch.tensor([[[x, a1, t]]] * 4),
-                 frontier=torch.tensor([[[[x, -1], [a1, b1], [t, -1]]]] * 4))
+                 frontier=torch.tensor([[[[x, -1], [a1, b1], [t, -1]]]] * 4),
+                 forks=torch.tensor([[[True, False, False]]] * 4),
+                 fork_kids=torch.tensor([[[[b1, a1], [-1, -1], [-1, -1]]]] * 2 + [[[[a1, b1], [-1, -1], [-1, -1]]]] * 2))
     scripts = {"h": [[x, a1, t, t, t, t], [x, a1, z, z, z, z], [x, a1, t, z, t, z], [x, a1, z, t, z, t]],
                "snap": [[[x], [a1, b1], [t], [t], [t], [t]], [[x], [b1], [t2], [t2], [t2], [t2]],
                         [[x], [a1], [t], [t, z], [t], [t, z]], [[x], [a1, b1], [z], [z], [z], [z]]]}
@@ -1600,8 +1605,200 @@ def test_halt_set_scripted():
         assert (r["path_kept_open"], r["support_eq_open"], r["path_kept_closed"], r["support_eq_closed"]) == \
             (0.75, 0.5, 0.75, 0.75)
         assert abs(r["path_kept_product"] - 0.375) < 1e-12 and r["path_kept_all"] == 0.5
+        # hop types: k = 2 (fork at x, F_1 of 2 nodes): 4 kept at k = 1, 3 kept at k = 2; k = 3 (after the
+        # fork at x, F_2 = {t}): 3 kept at k = 2, 2 of them kept at k = 3; nothing returned
+        h = r["hops"]
+        assert h["k2"]["of"][2] == 4 and h["k2"]["kept"][2] == 3 and sum(h["k2"]["of"]) == 4
+        assert h["after"]["of"][1] == 3 and h["after"]["kept"][1] == 2 and sum(h["after"]["of"]) == 3
+        assert sum(h["multi"]["of"]) == sum(h["one"]["of"]) == 0
+        assert all(sum(v["returned"]) == 0 for v in h.values())
+        sv = hd.survival(r | {"samples": 4})
+        assert sv["k2"]["rate"] == 0.75 and abs(sv["after"]["rate"] - 2 / 3) < 1e-12 and sv["multi"]["rate"] is None
+        # tilt at k = 2: path child forking (samples 0, 1: supports {a1, b1} and {b1}); path child the
+        # leaf (2, 3: {a1} and {a1, b1}); the first listed at 20.5, the second at 20.0
+        lo = 1 / (1 + math.exp(0.5))
+        for side, (wl, wf, share) in (("path_fork", (1.5, 0.5, lo + 1)), ("path_leaf", (1.5, 0.5, 1 + (1 - lo)))):
+            v = r["tilt"][side]
+            assert v["n"] == 2 and abs(v["w_leaf"] - wl) < 1e-6 and abs(v["w_fork"] - wf) < 1e-6, (side, v)
+            assert abs(v["share_leaf"] - share) < 1e-6
+        rf = {"per_depth": {"2": r | {"samples": 4}}, "d_train": 2}
+        # per k: the same counts at k = 2 (k2) and k = 3 (after); the path node's probability summed over the
+        # hops counted: k = 2, a1 in {a1, b1} twice, alone once, absent once; k = 3, t alone twice, absent once
+        assert h["k2"]["of_k"][2][2] == 4 and h["k2"]["kept_k"][2][2] == 3 and h["after"]["of_k"][3][1] == 3
+        assert abs(h["k2"]["p_path_k"][2][2] - (2 * (1 - lo) + 1)) < 1e-4 and abs(h["k2"]["p_path"][2] - (2 * (1 - lo) + 1)) < 1e-4
+        pc = hd.primary_cell(rf, d=2, k=3)
+        assert set(pc) == {1} and pc[1][:2] == (2.0, 3.0) and abs(pc[1][2] - 2) < 1e-4 and hd.primary_cell(rf) == {}
+        wt = hd.width_test(rf, 1, 2)
+        assert wt["k2"] == {2: (3.0, 4.0)} and wt["all"] == {2: (3.0, 4.0)} and wt["after"] == {}
+        hd.print_width_test(rf)
+        hd.print_tilt(rf)
     finally:
         hd.frozen_readout = keep
+
+
+
+def test_fork_tree_shapes():
+    """fork_tree.py: per depth the outcomes' probabilities sum to 1; d <= 2 is a chain; every shape
+    within its feasible set (forks at depths <= d - 3); the target at depth d, every dead leaf above
+    it; frontier width <= 4; at every fork of the path the path's child and the other one fork
+    (have two children) with the same probability, exactly; the most edges as counted."""
+    from fractions import Fraction
+    from looped_lm.dataset_generation import fork_tree as ft
+    assert ft.feasible(2) == [] and ft.feasible(3) == ["S2"] and ft.feasible(4) == ["S2", "S3", "S4b"]
+    for d in range(1, 9):
+        o = ft.outcomes(d)
+        assert sum(p for p, _ in o) == 1
+        internal = {"path": Fraction(0), "other": Fraction(0)}
+        for p, t in o:
+            assert t.depth[t.target_leaf] == d and all(t.depth[l] < d for l in t.leaves if l != t.target_leaf)
+            assert max(ft.frontier_widths(t, d)) <= 4 and ft.frontier_widths(t, d)[d] == 1
+            forks = set(t.forks())
+            assert all(t.depth[f] <= d - 3 for f in forks)
+            kids = {}
+            for i, par in enumerate(t.parents[1:], 1):
+                kids.setdefault(par, []).append(i)
+            route = [0] + t.chains()[t.leaves.index(t.target_leaf)]
+            for j, u in enumerate(route[:-1]):
+                if u in forks:
+                    other = [c for c in kids[u] if c != route[j + 1]][0]
+                    internal["path"] += p * (route[j + 1] in forks)
+                    internal["other"] += p * (other in forks)
+        assert internal["path"] == internal["other"], (d, internal)
+        assert ft.max_edges(d, 1) == max(t.num_edges(1, True) for _, t in o)
+    assert ft.max_edges(8, 1) == 30 and ft.outcomes(2)[0][1].shape is None
+
+
+def test_fork_tree_samples():
+    """Fork-tree samples (ExtrapData fork_tree): every sample at E = 248 edges; each query's edges from
+    the prompt form its tree (in-degree 1, the routes as listed, "> ⊥" after every dead leaf and no
+    other node, the target's self-loop); the frontier lists the nodes at each depth once, at most 4,
+    the path's node first; forks marks the path nodes with two children; the dfs_dead answer is a
+    depth-first walk of the tree in edge order ending at the target; refused configs."""
+    from looped_lm.dataset_generation.checker import parse
+    from looped_lm.dataset_generation.formats import dfs_dead_tree
+    from looped_lm.dataset_generation.vocab import ARROW, BACKTRACK, DEAD_END
+    base = dict(edges=248, num_targets=8, branching=2, self_loops=True, dead_end_shorter=True,
+                dead_end_terminals=True, fork_tree=True)
+    n_mixed = {d: 0 for d in (2, 3, 4, 6, 8)}
+    for fmt in ("direct", "dfs_dead"):
+        data = ExtrapData(answer_format=fmt, **base)
+        assert data.max_depth() == 8
+        for d in (2, 3, 4, 6, 8):
+            ss = [make_sample(data.task(d), 3, i, "eval", stream=d) for i in range(6)]
+            assert {s.num_edges for s in ss} == {248}
+            b = encode(ss) if fmt == "direct" else None
+            for i, s in enumerate(ss):
+                p = parse(s.tokens)
+                kids, bots = {}, set()
+                for u, v in p.edges:
+                    if v == DEAD_END:
+                        bots.add(u)
+                    elif u != v:
+                        kids.setdefault(u, []).append(v)
+                for j, q in enumerate(s.queries):
+                    path, x = q["path"], q["source"]
+                    assert len(path) == d and path[-1] in p.targets and (path[-1], path[-1]) in p.edges
+                    nodes, depth, front = {x}, {x: 0}, [x]
+                    while front:
+                        nxt = []
+                        for u in front:
+                            for v in kids.get(u, []):
+                                assert v not in nodes
+                                nodes.add(v)
+                                depth[v] = depth[u] + 1
+                                nxt.append(v)
+                        front = nxt
+                    leaves = {u for u in nodes if u not in kids}
+                    assert leaves - {path[-1]} == bots & nodes and path[-1] not in bots
+                    assert sorted(map(tuple, q["branches"])) == sorted(
+                        tuple(r) for r in ([depth_route(v, kids, x) for v in leaves]))
+                    assert all(depth[u] < d for u in leaves if u != path[-1])
+                    if b is not None:
+                        f = b["frontier"][i, j]
+                        for k in range(d + 1):
+                            at = sorted(u for u in nodes if depth[u] == k)
+                            row = [int(v) for v in f[k] if v >= 0]
+                            assert sorted(row) == at and row[0] == ([x] + path)[k] and len(row) <= 4
+                        forks = b["forks"][i, j]
+                        assert [bool(forks[k]) for k in range(d)] == [len(kids.get(u, [])) == 2
+                                                                       for u in [x] + path[:-1]]
+                        fk = b["fork_kids"][i, j]
+                        for k, u in enumerate([x] + path):
+                            c = sorted(kids.get(u, []), key=lambda v: len(kids.get(v, [])))
+                            mixed = len(c) == 2 and [len(kids.get(v, [])) for v in c] in ([0, 2], [1, 2])
+                            assert fk[k].tolist() == (c if mixed else [-1, -1])
+                            n_mixed[d] += mixed
+                    else:
+                        ans = [int(t) for t in s.tokens[q["answer_start"]:q["answer_end"]]]
+                        pos = {e: k for k, e in enumerate(p.edges)}
+                        order = {u: sorted(vs, key=lambda v, u=u: pos[(u, v)]) for u, vs in kids.items() if u in nodes}
+                        assert ans == dfs_dead_tree(order, x, path[-1])[0]
+                        assert ans[-1] == path[-1] and ans.count(BACKTRACK) == ans.count(DEAD_END)
+                        # replay: a node after a node is its child; after <bt>, a child not yet
+                        # visited of the deepest node on the current route that has one
+                        route, seen, after_bt = [x], {x}, False
+                        for t in ans:
+                            if t in (ARROW, DEAD_END):
+                                continue
+                            if t == BACKTRACK:
+                                after_bt = True
+                                continue
+                            if after_bt:
+                                while not [v for v in kids.get(route[-1], []) if v not in seen]:
+                                    route.pop()
+                                after_bt = False
+                            assert t in kids.get(route[-1], []) and t not in seen, (route[-1], t)
+                            route.append(t)
+                            seen.add(t)
+    # a leaf child next to a forking child: never at d <= 3 (S2 only), at d = 4 (S3) and beyond
+    assert n_mixed[2] == n_mixed[3] == 0 and all(n_mixed[d] > 0 for d in (4, 6, 8)), n_mixed
+    sf = encode([make_sample(ExtrapData(**B2).task(4), 3, i, "eval", stream=4) for i in range(4)])
+    assert (sf["fork_kids"] == -1).all()
+    for kw in (dict(fork_tree=True), dict(fork_tree=True, dead_end_shorter=True, dead_end_terminals=True,
+                                         edge_order="reverse")):
+        try:
+            ExtrapData(**dict(dict(edges=248, branching=2), **kw)).task(4)
+            raise AssertionError(f"accepted {kw}")
+        except ValueError:
+            pass
+
+
+def depth_route(v, kids, x):
+    """The route from x to v (x left out) in a tree given as kids."""
+    parent = {c: u for u, cs in kids.items() for c in cs}
+    route = [v]
+    while parent[route[-1]] != x:
+        route.append(parent[route[-1]])
+    return route[::-1]
+
+
+def test_fork_tree_audit_and_prediction():
+    """The audit on fork trees (few samples): no heuristic flagged; lookahead_1 right at every fork
+    whose other child is a dead end of length 1, and the decoy forks among the forks counted; the
+    single-fork branch audit as before (one fork per query, at x). fork_tree_prediction: 1 with every
+    rate 1; at d = 3 (one fork at x) k2 x after x one; at d = 4 the exact mixture over S2, S3 and S4b."""
+    from looped_lm.extrap import audit as ex_audit2
+    from looped_lm.extrap.halt_diag import fork_tree_prediction
+    cfg = ExtrapTrainConfig(preset="pilot", branching=2, dead_end_shorter=True, dead_end_terminals=True,
+                            self_loops=True, fork_tree=True, edges=248, stages="1,2,3,4")
+    data = cfg.data()
+    for d in (4, 6):
+        r = ex_audit2.branch_audit(data.task(d), 60, 3.5)
+        assert not any(r[h]["flag"] for h in ex_audit2.BRANCH_HEURISTICS), {h: r[h]["z"] for h in ex_audit2.BRANCH_HEURISTICS}
+        assert r["lookahead_1"]["by_ell"]["1"] == 1.0 and "0" in r["lookahead_1"]["by_ell"]
+        assert r["_forks"]["forks"] > r["_forks"]["queries"]
+    single = ExtrapTrainConfig(preset="pilot", branching=2, dead_end_shorter=True, dead_end_terminals=True,
+                               self_loops=True, edges=136).data()
+    r = ex_audit2.branch_audit(single.task(5), 40, 3.5)
+    assert r["_forks"]["forks"] == r["_forks"]["queries"] and r["lookahead_1"]["by_ell"]["1"] == 1.0
+    one = {t: 1.0 for t in ("k2", "after", "multi", "one")}
+    assert abs(fork_tree_prediction(one, 6) - 1) < 1e-12
+    a, b, c, e = 0.9, 0.8, 0.7, 0.6
+    rates = {"k2": a, "after": b, "multi": c, "one": e}
+    assert abs(fork_tree_prediction(rates, 3) - a * b * e) < 1e-12
+    want = (a * b * (c / 3 + 2 * e / 3) * e + (a * b * b * e + a * b * (3 * c / 4 + e / 4) * e) / 2 + a * b * b * e) / 3
+    assert abs(fork_tree_prediction(rates, 4) - want) < 1e-12
+    assert fork_tree_prediction(dict(rates, multi=None), 4) is None
 
 
 def test_halt_diag():
@@ -1610,7 +1807,8 @@ def test_halt_diag():
     the fixed and the oracle count and the path node kept per k match a per-sample reference over the
     whole decode; the snapped support's agreement equals branch_diag's; kept >= equal at every k; the
     errors and the accuracy sum to 1; the grid's readout at n = d + 1 equals the grid's; the report
-    prints; refused runs."""
+    prints; on a tiny fork-tree S run, the tilt counted at every path fork with a leaf child and a
+    forking child (none at d <= 3) and its tables print; refused runs."""
     import contextlib
     import io
     from looped_lm.extrap import branch_diag as bd
@@ -1655,6 +1853,20 @@ def test_halt_diag():
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             hd.main(["--out", out, "--report"])
         assert "halting by fixed point" in rep.getvalue() and "product of kept" in rep.getvalue()
+        # a fork-tree S run: the tilt counted at every path fork with a leaf and a forking child
+        with contextlib.redirect_stdout(io.StringIO()):
+            tree = dict(base, edges=248, fork_tree=True)
+            train(run_cfg(d, run_name="tree", stages="1,2", eval_snap=0.1, **tree), tiny_cfg(vocab_size=data2.vocab_size))
+            r = hd.diagnose(os.path.join(d, "tree"), "snap", "cpu", samples=8)
+        _, _, data_t, _ = ex_grid.load_run(os.path.join(d, "tree"))
+        for ds, x in r["per_depth"].items():
+            n_mixed = int((eval_set(data_t, int(ds), 8)["fork_kids"][:, 0, :, 0] >= 0).sum())
+            tl = x["tilt"]
+            assert sum(v["n"] for v in tl.values()) == n_mixed and (n_mixed > 0) == (int(ds) >= 4), (ds, tl)
+            assert all(v["w_leaf"] + v["w_fork"] <= v["n"] + 1e-9 for v in tl.values())
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            hd.print_run(r)
+        assert "the width test" in rep.getvalue() and "the tilt" in rep.getvalue()
         for kind, rd in (("h", "snap"), ("snap", "hard")):
             try:
                 hd.diagnose(os.path.join(d, rd), kind, "cpu", samples=4)

@@ -241,7 +241,8 @@ def load_run(run_dir: str, ckpt: str = "latest", device="cpu"):
                       branching=t["branching"], edge_order=t.get("edge_order", "random"),
                       self_loops=t.get("self_loops", False), answer_format=t.get("answer_format", "direct"),
                       dead_end_shorter=t.get("dead_end_shorter", False),
-                      dead_end_terminals=t.get("dead_end_terminals", False))
+                      dead_end_terminals=t.get("dead_end_terminals", False),
+                      fork_tree=t.get("fork_tree", False))
     return model, t, data, ck
 
 

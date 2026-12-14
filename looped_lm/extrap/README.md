@@ -58,6 +58,10 @@ Halting by fixed point, and the path node in the snapped support (no training):
 - **Keeping the path node at every hop accounts for the accuracy** (within 0.016). The exact
   support match does not.
 
+More forks (fork trees: forks along the path and decoy forks in the dead ends, frontiers of up to
+four nodes; S-TF snapped and chain of thought): the shortcut audit passed; step 0 and the runs
+planned, not run.
+
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
 extrap/train_extrap.py  training of one run: python -m looped_lm.extrap.train_extrap
@@ -2172,6 +2176,240 @@ last hop.
     kept samples is the overall one.
   - The exact pools need per-sample counts by hop type: a small addition to `halt_diag.py` and
     a 2-minute rerun (not done).
+
+## More forks: wider frontiers (planned, not run)
+
+**Question:** with forks along the path and in the dead ends, the frontier holds up to four nodes.
+Does the snapped loop pay per hop for the wider frontier, or only for its forks, as measured at one
+fork?
+
+### The shapes: fork trees
+
+**A component is a binary tree** (`--fork_tree true`, `dataset_generation/fork_tree.py`):
+- **Four shapes,** with 2–4 leaves: S2 (one fork), S3 (a fork under one child), S4b (a fork under
+  each child), S4c (three nested forks). A fork's internal child is one node at the next depth,
+  itself a fork, so a shape's forks sit at depths 0, 1, 2 by their level.
+- **A fair coin at each fork picks the path's child.** The two children of every path fork are
+  alike in distribution: a dead side forks with the same statistics as the path's side, its
+  forks being **decoy forks** whose branches all end in ⊥.
+- **Leaves:** the target's leaf is a chain to depth d (then its self-loop). A dead leaf leaving a
+  fork at depth j has length ℓ uniform on 1 … d − 1 − j, then `> ⊥`: every dead end ends before
+  the target's depth.
+- **Forks at depths ≤ d − 3 only,** so a path child's successor is never the target (a one-hop cue).
+  Feasible shapes, uniform over them: d ≤ 2 a chain (no fork); d = 3 S2; d = 4 S2, S3, S4b; d ≥ 5
+  all four.
+- **The frontier is at most four nodes.**
+- **Unchanged:** `uniform_shape`, random edge order, the masks, ⊥ never in the frontier.
+
+**Hops per query, by type and the width of F_{k−1}** (expected counts, exact over the shapes; hop
+types as `halt_diag.py`'s: k2 the hop to x's two children, after the first lookup after a path
+fork, multi the other hops reading two or more nodes, one the hops reading one):
+
+| d | k2 | after: 1 / 2 / 3 / 4 | multi: 2 / 3 / 4 | one |
+|---|---|---|---|---|
+| 3 | 1.00 | 0.50 / 0.50 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 | 1.00 |
+| 4 | 1.00 | 0.21 / 0.49 / 0.43 / 0.38 | 0.19 / 0.04 / 0.00 | 1.26 |
+| 5 | 1.00 | 0.11 / 0.41 / 0.67 / 0.38 | 0.54 / 0.24 / 0.11 | 1.55 |
+| 6 | 1.00 | 0.07 / 0.37 / 0.69 / 0.43 | 0.93 / 0.43 / 0.17 | 1.91 |
+| 7 | 1.00 | 0.06 / 0.35 / 0.69 / 0.47 | 1.29 / 0.64 / 0.26 | 2.25 |
+| 8 | 1.00 | 0.04 / 0.33 / 0.69 / 0.50 | 1.65 / 0.85 / 0.35 | 2.59 |
+
+- **Width 3 and 4 first occur at d = 4,** almost all in after hops. At d = 4, the hop after the fork
+  at x (k = 3, from the blend {a_1, c_1}) reads F_2 of width 2 (S2, ℓ ≥ 2: 0.28 of the queries),
+  3 (S3: 0.28) or 4 (S4b: 0.33). This is the primary test's cell.
+- **Forks on the path per query:** d = 3 one; d = 4 one or two (1/2 each); d ≥ 5 one (1/2), two
+  (7/16), three (1/16).
+
+**Edge budget, sized for d = 8:**
+- A component costs 18.8 edges on average at d = 8 (counting each `> ⊥`), at most 30.
+- 8 components at their largest and the 8 self-loops make **E = 248, 774 tokens at every depth**
+  (single fork: 136, 438). Phase 1 trained on 100–1,600 tokens.
+
+**Chain of thought's trace** (`dfs_dead` over the tree, `formats.dfs_dead_tree`): depth-first in
+edge order, a dead leaf written to its end as `… > ⊥ <bt>`, the walk resuming at the deepest node on
+the route with a child not yet visited, ending at the target. Mean tokens per query (300 samples)
+1.0 / 3.0 / 7.7 / 12.8 at d = 1–4, 25.8 at d = 8 (single fork at d = 4: 11.0).
+
+### The shortcut audit (passed)
+
+`audit.py --fork_tree true`, every training stage and test depth 1–8, 2,000 samples per set.
+- **The existing heuristics** (target choice): none flagged, largest z +2.3 against 3.52.
+- **At every fork of the path** (which child is the path's; chance 0.5), all at chance, with the
+  heuristics that read one hop: edge order, first mention, loop and dead-end proximity, the child
+  with more outgoing edges (`out_edges`, ⊥ and self-loops counted), the child whose successor is a
+  target, the child with a self-loop. Largest z +2.6 (self-loop at d = 3, ties).
+- **⊥ at one hop** (lookahead_1, not flagged), by the other child's dead-end length: ℓ = 1 1.000,
+  ℓ ≥ 2 0.486–0.506, decoy fork 0.499. It is above chance only where the other child's successor
+  is ⊥.
+- **⊥ at two and three hops** (lookahead_2/3, not flagged) is above chance also at decoy forks
+  (0.667, 0.725): the decoy's leaves end in ⊥ within reach, the path's side never does. The same ⊥
+  cue at a longer range, as at one fork.
+
+**Right at every fork of a query (per query):** a committing policy that picks the leaf side gains
+from a selection effect. Taking a forking child implies another fork ahead on the path, so a policy
+choosing leaves wins the short-path queries. Every heuristic is at chance at each fork; per query,
+exact over the shapes:
+
+| policy | d = 3 | d = 4 | d = 5–8 |
+|---|---|---|---|
+| random at every fork | 0.500 | 0.375 | 0.367 |
+| the child with fewer outgoing edges | 0.500 | 0.417 | 0.437–0.438 |
+| the child with more outgoing edges | 0.500 | 0.333 | 0.281 |
+
+It carries no information about the correct child at any fork. S-TF's teacher is the even
+frontier at every hop and chain of thought explores in edge order, so neither trained condition
+has an incentive to use it; S's tilt is measured (below).
+
+### H: the committing baselines (analytic, no training)
+
+Right at every fork of the path or the query fails (H-TF after a wrong first hop: 0.015–0.055).
+Exact over the shapes:
+
+| d | 1–2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| H: ⊥ at one hop, else a guess | 1.000 | 0.750 | 0.514 | 0.456 | 0.434 | 0.421 | 0.413 |
+| H + fewer outgoing edges (the best committing policy on local information) | 1.000 | 0.750 | 0.556 | 0.530 | 0.508 | 0.495 | 0.486 |
+
+### Conditions (3 seeds each)
+
+- **S-TF, snapped:** `b2_mf_stf_s0`–`_s2`, from `b2_stfsnap_s<seed>`. Training unchanged,
+  teacher-forced on the even mix of the frontier, now up to four nodes. The checks and the grid use
+  the snapped handoff, τ = 0.1, fixed.
+- **Chain of thought:** `b2_mf_cot_s0`–`_s2`, from `b2_cot_s<seed>`, `dfs_dead` over the tree.
+- **H:** the analytic baselines above.
+- **The curriculum:** stages 1–4 to D_train = 4, the same counts. **A fixed budget of 6,000 steps
+  per stage;** the checks are logged and do not gate (the prediction itself puts d = 4 below 0.9).
+  The grid is the last stage's at the end of its budget.
+- **The grid** to d = 8 and n = 36, and for S `halt_diag.py` on the final checkpoints (4,000
+  samples per depth): halting by fixed point, survival per hop by type, width and k, the width
+  test, the tilt.
+
+### Step 0: the exact single-fork pools (no training)
+
+`halt_diag.py` counts per sample, at each hop k, kept at k − 1 and kept at k, by hop type (k2,
+after, multi, one), k and width; k = 2 is its own type (0.993–1.000 at one fork, it would bias the
+multi pool). Rerun on `b2_stfsnap_s0`–`_s2`, 4,000 samples per depth.
+
+### Tests, stated before running
+
+**Primary: survival per hop by frontier width, inside the multi-fork S model.**
+- **The cell:** d = 4, the hop after the fork at x (k = 3): the same depth, iteration and hop type,
+  the same two-node blend {a_1, c_1} handed over, F_2 of width 2, 3 or 4. About 1,000–1,300 hops
+  per width per seed at 4,000 samples (SE about 0.01 per rate at 0.9).
+- **Width 2 against width 3,** per seed and pooled:
+  - **wider frontiers cost more per hop:** width 3 below width 2 by more than 0.03 pooled, and below
+    it in each of the 3 seeds;
+  - **no width cost at this resolution:** within 0.03 pooled;
+  - otherwise unresolved.
+- **Width 4,** in the same cell, reported descriptively with its counts. It is not rare there (S4b,
+  a third of the queries at d = 4; past d = 4 about 0.4–0.5 after hops and 0.1–0.35 multi hops per
+  query).
+- **Next to it:** the path node's mean probability by width (against 1/width, the even mix), and
+  the same widths pooled over d ≤ 4 and over d = 5–8, per hop type.
+
+**Secondary: the single-fork-based prediction.** S-TF's accuracy at n = d + 1, per depth and seed,
+against the product of its single-fork survival per hop type (step 0, the same depth), mapped onto
+the fork-tree hops and averaged exactly over the shapes (`halt_diag.fork_tree_prediction`).
+- **More than 0.05 below it:** forks along the path and wider frontiers cost more than their hops
+  did at one fork.
+- **Numbers** (seeds 0 / 1 / 2): written in from step 0 before the runs. Provisionally, on the
+  single-fork grid's ratios, d = 4 near 0.82.
+
+**S's tilt at fork hops:** at the hop reading a path fork's leaf child and forking child (S3's fork
+at x, S4c's first two; d ≥ 4), the mean weight of each in the handed-over (snapped) mix, the mean probability of
+each, and the leaf child's share p_leaf / (p_leaf + p_fork); by which child is the path's. Expected
+about 0.5. A share away from 0.5 by more than 0.05, the same way in all 3 seeds, would have been
+learned from the selection effect; a difference by the path's side would mean S tells the path's
+child apart.
+
+**Chain of thought and H:** reported as measured, against the prediction.
+
+### Plan check: what is ill-defined or confounded
+
+- **Stages 1 and 2 have no fork.** A fork needs depth ≤ d − 3, so d ≤ 2 is a chain (one fork at x
+  in the single-fork task). With the fixed budget, 12,000 of the 24,000 steps train on chains, from
+  checkpoints trained on plural states; their handling of blends may degrade before stage 3. Stages
+  3–4 only (`--stages 3,4`; each stage still samples d = 1 … D_s) would avoid it. Open.
+- **The prediction is biased toward "no extra cost".** It uses the single-fork model's survival;
+  the multi-fork runs train 12,000 steps more at d = 3–4. Falling more than 0.05 below it is
+  informative, staying within it weak evidence; hence the primary test inside the multi-fork model.
+- **Width comes with shape.** In the primary cell width 2 is S2, 3 is S3, 4 is S4b: a wider F_2
+  needs a forking node in F_1. The hop is the same, from the same blend size; what follows k = 3
+  does not enter it.
+- **The threshold is fixed:** τ = 0.1, and an even readout puts 1/width on each node (0.25 at width
+  4, 0.5 at width 2). A width cost can come from the snap rather than the lookup; the path node's
+  mean probability by width separates them. Nothing is tuned.
+- **The selection effect** helps committing policies only (H + fewer outgoing edges); the tilt
+  measures whether S picked it up anyway.
+- **No gate:** the comparison with the single-fork runs (gated at 0.9) is at a fixed training
+  length; a failing check is logged, not acted on.
+- **Hop types are classified by the frontier read out** (F_{k−1}), as the halting job's pools; the
+  prediction depends on the shapes through their hop counts only.
+- **Longer prompts:** 774 tokens against 438, so every step costs more (bench). The query
+  positions stay fixed at every depth, as frozen context needs.
+
+### Implementation
+
+Done (with tests):
+- **Generator:** `fork_tree` (`fork_tree.py`: the shapes, the draws, the exact outcomes, the edge
+  budget), the tree's edges and metadata (the leaves' routes as branches), `dfs_dead_tree`.
+- **Extrap data:** the frontier deduplicated over shared prefixes, `forks` (every path fork),
+  `fork_kids` (a path fork's leaf child and forking child).
+- **The audit:** every fork of the path, the decoy forks, the one-hop heuristics, per-query rates.
+- **`halt_diag.py`:** step 0's counts by hop type, k and width, the path node's probability, the
+  width test and its primary cell, the tilt, `fork_tree_prediction`.
+
+To do before the bench:
+- **`train_extrap.py`:** a fixed stage budget (each stage runs `stage_steps` steps, checks logged,
+  the next stage at the budget's end, the run completed after the last).
+- **The grid:** the single-fork branch table (first hop by ℓ) left out for fork trees.
+
+### Cost (estimates; the bench first)
+
+- **Step time:** S-TF 93 ms and chain of thought 38 ms at 438 tokens (L40S); at 774–960, perhaps
+  150–170 and 60–70 ms.
+- **Per run, 24,000 steps:** S-TF about 1–1.2 h, chain of thought about 25–30 minutes, with checks
+  and the grid.
+- **Step 0, halt_diag on the S runs:** about 10–20 minutes each.
+- **Total:** about 5–6 GPU-h.
+
+### Commands
+
+```bash
+# 0a. step 0: the exact single-fork pools (no training)
+sbatch -p "${PART:-l40s}" -J extrap_halt_diag2 --time=01:00:00 slurm/extrap.sbatch halt_diag \
+    --snap checkpoints/extrap/b2_stfsnap_s0 checkpoints/extrap/b2_stfsnap_s1 checkpoints/extrap/b2_stfsnap_s2 \
+    --samples 4000 --out checkpoints/extrap/halt_diag_pools.json
+# 0b. the shortcut audit (CPU; done, passed); exit status 1 if a heuristic is flagged
+python -m looped_lm.extrap.audit --preset pilot --branching 2 --fork_tree true --dead_end_shorter true \
+    --dead_end_terminals true --self_loops true --edges 248
+# once the fixed stage budget is implemented:
+MF="--preset pilot --branching 2 --fork_tree true --dead_end_shorter true --dead_end_terminals true --edges 248 \
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true --stage_budget true --stage_steps 6000"
+# 1. the step time of the last stage (writes nothing)
+sbatch -p "${PART:-l40s}" -J extrap_mf_bench --time=00:20:00 slurm/extrap.sbatch train_extrap $MF \
+    --walk_supervision true --walk_target frontier --frozen_context true --handoff soft --eval_snap 0.1 \
+    --init_from checkpoints/extrap/b2_stfsnap_s0/ckpt_latest.pt --bench_steps 200
+sbatch -p "${PART:-l40s}" -J extrap_mf_bench_cot --time=00:20:00 slurm/extrap.sbatch train_extrap $MF \
+    --answer_format dfs_dead --init_from checkpoints/extrap/b2_cot_s0/ckpt_latest.pt --bench_steps 200
+# 2. the 6 runs
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_stf_s$s --time=03:00:00 slurm/extrap.sbatch train_extrap $MF \
+        --run_name b2_mf_stf_s$s --seed $s --walk_supervision true --walk_target frontier \
+        --frozen_context true --handoff soft --eval_snap 0.1 \
+        --init_from checkpoints/extrap/b2_stfsnap_s$s/ckpt_latest.pt
+    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_cot_s$s --time=02:00:00 slurm/extrap.sbatch train_extrap $MF \
+        --run_name b2_mf_cot_s$s --seed $s --answer_format dfs_dead \
+        --init_from checkpoints/extrap/b2_cot_s$s/ckpt_latest.pt
+done
+# 3. halting, survival by width, the tilt (no training), then the reports
+sbatch -p "${PART:-l40s}" -J extrap_halt_diag_mf --time=02:00:00 slurm/extrap.sbatch halt_diag \
+    --snap checkpoints/extrap/b2_mf_stf_s0 checkpoints/extrap/b2_mf_stf_s1 checkpoints/extrap/b2_mf_stf_s2 \
+    --samples 4000 --out checkpoints/extrap/halt_diag_mf.json
+python -m looped_lm.extrap.grid report checkpoints/extrap/b2_mf_{stf,cot}_s{0,1,2}
+```
+
+The prediction's numbers are written in from step 0 before step 2 is submitted.
 
 ## Open directions
 

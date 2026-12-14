@@ -22,15 +22,18 @@ the target's branch has depth d, each dead end a length drawn from 1 ... d - 1 (
 dead_end_terminals: "x > ⊥" after every branch end that is not a target (padding and filler
 included); the targets keep their self-loops. stride_mix: the step tokens of dfs_term answers,
 drawn with a generator of their own (stride_rng), so the graphs and queries don't depend on it.
+fork_tree (with dead_end_shorter): every component a fork tree (fork_tree.py), its edges shuffled
+with the others; dfs_dead answers are then its depth-first trace (formats.dfs_dead_tree).
 See README.md.
 """
 import dataclasses
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import numpy as np
 
 from .config import TaskConfig
-from .formats import ROLE_END, ROLE_FINAL, ROLE_OTHER, ROLE_STRIDE, answer_tokens
+from . import fork_tree
+from .formats import ROLE_END, ROLE_FINAL, ROLE_OTHER, ROLE_STRIDE, answer_tokens, dfs_dead_tree
 from .vocab import ARROW, ASK, BOS, DEAD_END, EOS, QUERY, SEP, STRIDE_VOCAB, TARGET_END, TARGETS, VOCAB, Vocab
 
 # Seed namespaces: the same seed number gives unrelated samples in different splits
@@ -50,15 +53,21 @@ class Component:
     branches: List[List[int]] = dataclasses.field(default_factory=list)
     lengths: Optional[List[int]] = None  # per branch (dead_end_shorter); None: every branch has depth edges
     dead_term: int = 0        # 1: "x > ⊥" after every branch end that is not the target (dead_end_terminals)
+    tree: Optional[Any] = None  # fork_tree.Tree (fork_tree): branches are then its leaves' routes from the source
+    names: Optional[List[int]] = None  # fork_tree: per tree node, its token id
 
     @property
     def num_edges(self) -> int:
+        if self.tree is not None:
+            return self.tree.num_edges(self.dead_term, self.target_branch is not None)
         nodes = sum(self.lengths) if self.lengths is not None else self.depth * self.branching
         dead_ends = self.branching - (self.target_branch is not None)
         return nodes + self.term * self.branching + self.dead_term * dead_ends
 
     @property
     def num_nodes(self) -> int:
+        if self.tree is not None:
+            return len(self.tree.parents)
         return 1 + (sum(self.lengths) if self.lengths is not None else self.depth * self.branching)
 
 
@@ -318,6 +327,10 @@ def _components_dead_ends(config: TaskConfig, rngs: dict, total_edges: Optional[
     num_targets = config.num_targets.sample(rng)
 
     def comp(kind: str, with_target: bool, r: np.random.Generator) -> Component:
+        if config.fork_tree:
+            t = fork_tree.build(d, lambda n: int(r.integers(n)))
+            return Component(kind, d, len(t.leaves), t.leaves.index(t.target_leaf) if with_target else None,
+                             drawn_branching=len(t.leaves), dead_term=dt, tree=t)
         long = int(r.integers(b))
         lengths = [d if k == long else int(r.integers(1, d)) for k in range(b)]
         return Component(kind, d, b, long if with_target else None, drawn_branching=b, lengths=lengths,
@@ -370,6 +383,10 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
     it = iter(names)
     for c in comps:
         c.source = next(it)
+        if c.tree is not None:
+            c.names = [c.source] + [next(it) for _ in range(len(c.tree.parents) - 1)]
+            c.branches = [[c.names[i] for i in route] for route in c.tree.chains()]
+            continue
         c.branches = [[next(it) for _ in range(c.lengths[k] if c.lengths is not None else c.depth)]
                       for k in range(c.branching)]
 
@@ -377,6 +394,11 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
     # (with terminal edges, each branch's last edge goes from its end to ⊥, or ★ for the target's branch)
     branch_edges = []
     for c in comps:
+        if c.tree is not None:  # one sequence: the tree's edges, then "> ⊥" after every dead leaf
+            seq = [(c.names[par], c.names[i]) for i, par in enumerate(c.tree.parents) if i]
+            seq += [(c.names[leaf], DEAD_END) for k, leaf in enumerate(c.tree.leaves) if k != c.target_branch]
+            branch_edges.append(seq)
+            continue
         for k, br in enumerate(c.branches):
             seq = list(zip([c.source] + br[:-1], br))
             if config.terminal_edges:
@@ -404,7 +426,7 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
 
     # Canonical branch order: by the position of each branch's first edge
     for c in comps:
-        if c.depth == 0:  # the isolated filler node (terminal edges)
+        if c.depth == 0 or c.tree is not None:  # the isolated filler node; fork trees keep their leaf order
             continue
         order = sorted(range(c.branching), key=lambda k: edge_pos[(c.source, c.branches[k][0])])
         if c.target_branch is not None:
@@ -449,7 +471,15 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
     for qi, c in enumerate(queried):
         prompt_pos = len(toks)
         emit([QUERY, c.source] if pair else [QUERY, c.source, ASK], q=qi, d=c.depth, b=c.branching)
-        ids, rls = answer_tokens(config.answer_format, c.branches, c.target_branch, c.source, step)
+        if c.tree is not None and config.answer_format == "dfs_dead":
+            kids = {}
+            for i, par in enumerate(c.tree.parents[1:], 1):
+                kids.setdefault(c.names[par], []).append(c.names[i])
+            for u, vs in kids.items():
+                vs.sort(key=lambda v, u=u: edge_pos[(u, v)])
+            ids, rls = dfs_dead_tree(kids, c.source, c.names[c.tree.target_leaf])
+        else:
+            ids, rls = answer_tokens(config.answer_format, c.branches, c.target_branch, c.source, step)
         answer_start = len(toks)
         emit(ids, q=qi, d=c.depth, b=c.branching, m=True, role_list=rls)
         answer_end = len(toks)

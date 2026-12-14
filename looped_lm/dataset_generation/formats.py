@@ -109,6 +109,38 @@ def answer_tokens(fmt: str, branches: Sequence[Sequence[int]], target_branch: in
     return ids, roles
 
 
+
+def dfs_dead_tree(kids: dict, source: int, target: int):
+    """dfs_dead on a fork tree (fork_tree.py): depth first from the source, each node's children in
+    edge order (kids: node -> ordered children). Nodes joined by ">"; a dead leaf adds "> ⊥ <bt>",
+    and the next node written (the next child of the latest fork with one left) follows without ">".
+    Ends at the target. With every fork at the source it is answer_tokens' dfs_dead."""
+    ids, roles = [], []
+
+    def write(v):
+        if ids and ids[-1] != BACKTRACK:
+            ids.append(ARROW)
+            roles.append(ROLE_BRACKET)
+        ids.append(v)
+        roles.append(ROLE_INTERMEDIATE)
+
+    def explore(u) -> bool:
+        for v in kids.get(u, []):
+            write(v)
+            if v == target:
+                roles[-1] = ROLE_FINAL
+                return True
+            if v not in kids:
+                ids.extend([ARROW, DEAD_END, BACKTRACK])
+                roles.extend([ROLE_BRACKET, ROLE_TERMINAL, ROLE_BACKTRACK])
+            elif explore(v):
+                return True
+        return False
+    if not explore(source):
+        raise ValueError("the target is not in the tree")
+    return ids, roles
+
+
 def max_answer_length(fmt: str, depth: int, branching: int) -> int:
     """Answer tokens (without the end token) in the worst case for one query."""
     return {"copy": 1, "direct": 1, "path": depth, "frontier": depth * (branching + 2) + 1,

@@ -19,7 +19,10 @@ Branching 2 (README "Branching 2: plural states"): dead_end_shorter (each dead e
 target's depth: lengths 1 ... d - 1; branching 1 at d = 1) and dead_end_terminals ("x > ⊥" after
 every dead end; ⊥ is token DEAD_END, so the model's vocabulary is VOCAB_SIZE_DEAD). Every batch then
 also has frontier [B, Q, P, F] (frontier_nodes: the nodes k hops from each query's source, the path
-node first, -1 where none; ⊥ never) and ell [B, Q] (the dead end's length; 0 without one).
+node first, -1 where none; ⊥ never), ell [B, Q] (the dead end's length; 0 without one) and forks
+[B, Q, P] (path_forks: whether a_p has a dead end leaving the path). fork_tree: forks along the path
+and decoy forks in the dead ends (dataset_generation/fork_tree.py); fork_kids [B, Q, P, 2]
+(fork_children: at a path fork with one leaf child and one forking child, the two; -1 elsewhere).
 answer_format "dfs_dead" (chain of thought with backtracking): each answer is the generator's
 dfs_dead trace, every branch in edge order written to its end, a dead end as "b_1 > ... > b_l > ⊥
 <bt>", the target's branch as "a_1 > ... > t", then ";" (lm_pos / lm_tgt as path_sep's).
@@ -53,6 +56,7 @@ class ExtrapData:
     #                                | dfs_dead (chain of thought with backtracking; needs dead_end_terminals)
     dead_end_shorter: bool = False    # dead ends of lengths 1 ... d - 1 (branching 1 at d = 1)
     dead_end_terminals: bool = False  # "x > ⊥" after every dead end
+    fork_tree: bool = False           # forks along the path and decoy forks in the dead ends (fork_tree.py)
 
     def __post_init__(self):
         if self.answer_format not in ANSWER_FORMATS:
@@ -77,7 +81,7 @@ class ExtrapData:
             depth=spec, branching=self.branching, total_edges=self.edges, edge_order=self.edge_order,
             answer_format=ANSWER_FORMATS[self.answer_format], pool_size=NODE_POOL, uniform_shape=True,
             target_self_loops=self.self_loops, dead_end_shorter=self.dead_end_shorter,
-            dead_end_terminals=self.dead_end_terminals))
+            dead_end_terminals=self.dead_end_terminals, fork_tree=self.fork_tree))
 
     def max_depth(self) -> int:
         """The deepest graphs the edge budget holds (T components of that depth, and T self-loops)."""
@@ -121,6 +125,44 @@ def encode(samples) -> dict:
            "lm_pos": torch.from_numpy(lm_pos), "lm_tgt": torch.from_numpy(lm_tgt)}
     if all("branches" in q for s in samples for q in s.queries):
         out["frontier"], out["ell"] = (torch.from_numpy(x) for x in frontier_nodes(samples))
+        out["forks"] = torch.from_numpy(path_forks(samples, out["walk"].shape[-1]))
+        out["fork_kids"] = torch.from_numpy(fork_children(samples, out["walk"].shape[-1]))
+    return out
+
+
+def fork_children(samples, P: int) -> np.ndarray:
+    """[B, Q, P, 2]: at each path node a_p (a_0 = x) with two children of which one is a leaf
+    child (the head of a chain: at most one child of its own) and the other a forking child (two),
+    (the leaf child, the forking child); -1 elsewhere (no fork, or two children of the same kind:
+    always so without fork_tree)."""
+    out = np.full((len(samples), len(samples[0].queries), P, 2), -1, dtype=np.int64)
+    for i, s in enumerate(samples):
+        for j, q in enumerate(s.queries):
+            kids = {}
+            for b in q["branches"]:
+                prev = q["source"]
+                for u in b:
+                    kids.setdefault(prev, set()).add(u)
+                    prev = u
+            for p, a in enumerate([q["source"]] + list(q["path"])):
+                c = sorted(kids.get(a, ()), key=lambda u: len(kids.get(u, ())))
+                if len(c) == 2 and len(kids.get(c[0], ())) <= 1 and len(kids.get(c[1], ())) == 2:
+                    out[i, j, p] = c
+    return out
+
+
+def path_forks(samples, P: int) -> np.ndarray:
+    """[B, Q, P] bool: forks[..., p] whether the path node a_p (a_0 = x) has two children, the
+    path's and a dead end's (a branch leaving the path there)."""
+    out = np.zeros((len(samples), len(samples[0].queries), P), dtype=bool)
+    for i, s in enumerate(samples):
+        for j, q in enumerate(s.queries):
+            path = list(q["path"])
+            for k, b in enumerate(q["branches"]):
+                if k == q["target_branch"]:
+                    continue
+                p = next(n for n in range(len(b)) if n >= len(path) or b[n] != path[n])
+                out[i, j, p] = True
     return out
 
 
@@ -130,7 +172,9 @@ def frontier_nodes(samples) -> tuple:
     node a_k (the target from k = d on, held by its self-loop) in slot 0, and the k-th node of each
     dead end that is still that long in the next slots; -1 where none. ⊥ is never in it: a dead end
     leaves the frontier after its last node. P as walk_nodes, F the most branches of any query.
-    ell: the length of each query's dead end (the longest, with several), 0 without one."""
+    ell: the length of each query's dead end (the longest, with several), 0 without one. Fork trees
+    (fork_tree): the branches are the leaves' routes from the source, sharing their prefixes; each
+    node is listed once."""
     P = 1 + max(len(q["path"]) for s in samples for q in s.queries)
     F = max(len(q["branches"]) for s in samples for q in s.queries)
     out = np.full((len(samples), len(samples[0].queries), P, F), -1, dtype=np.int64)
@@ -143,7 +187,10 @@ def frontier_nodes(samples) -> tuple:
             out[i, j, 0, 0] = q["source"]
             for k in range(1, P):
                 out[i, j, k, 0] = path[min(k, len(path)) - 1]
-                live = [b[k - 1] for b in dead if k <= len(b)]
+                live = []
+                for b in dead:
+                    if k <= len(b) and b[k - 1] != out[i, j, k, 0] and b[k - 1] not in live:
+                        live.append(b[k - 1])
                 out[i, j, k, 1:1 + len(live)] = live
     return out, ell
 

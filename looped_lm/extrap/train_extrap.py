@@ -85,6 +85,7 @@ class ExtrapTrainConfig:
     branching: int = 1
     dead_end_shorter: bool = False       # dead ends of lengths 1 ... d - 1 (branching 1 at d = 1; data.py)
     dead_end_terminals: bool = False     # "x > ⊥" after every dead end (the vocabulary gains ⊥)
+    fork_tree: bool = False              # forks along the path, decoy forks in the dead ends (fork_tree.py)
     edge_order: str = "random"           # random | reverse (each chain's edges after their successors)
     self_loops: bool = False             # an edge "t > t" on every target, counted in the edges
     n_ratio: float = 2.0                 # training counts D_s + n_offset ... round(n_ratio * D_s) + n_offset
@@ -139,7 +140,7 @@ class ExtrapTrainConfig:
         return ExtrapData(edges=self.edges, num_targets=self.num_targets, num_queries=self.num_queries,
                           branching=self.branching, edge_order=self.edge_order, self_loops=self.self_loops,
                           answer_format=self.answer_format, dead_end_shorter=self.dead_end_shorter,
-                          dead_end_terminals=self.dead_end_terminals)
+                          dead_end_terminals=self.dead_end_terminals, fork_tree=self.fork_tree)
 
     @property
     def cot(self) -> bool:
