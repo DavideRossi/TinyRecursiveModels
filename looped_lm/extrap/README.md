@@ -1354,6 +1354,251 @@ rejected: the decode follows the handoff, not the injection.**
     stage 2 on, as on every hop's.
   - H passed 3 of 3.
 
+## Branching 2: plural states (plan, not submitted)
+
+**Question.** When several candidates are open, does a loop that hands over the frontier as a soft
+mixture beat one that commits to a single node? And how does it compare with chain of thought,
+which serializes the search with backtracking?
+
+**Base:** the frozen-context setting of H and S.
+- Frozen context, mask, self-loops, n_offset 1, phase 1 weights.
+- The curriculum to D_train = 4 and the stage checks.
+- The grid to d = 12 and n = 36.
+- Branching 2 instead of 1.
+
+### The task at branching 2
+
+**The generator's branching today:** a component is a source with b equal-length, non-branching
+branches, branching only at the root. One branch ends at the target, the others at dead ends of
+the same depth. The true frontier then holds a dead end at hop d, next to the target.
+
+**The shapes here:**
+- **Branching at the root only,** as the generator's.
+- **One branch is the path** x = a_0 → a_1 → … → a_d = t. The target keeps its self-loop.
+- **The other is a dead end** x → b_1 → … → b_ℓ, then `b_ℓ > ⊥`, with ℓ uniform on
+  1 … d − 1, drawn per component.
+  - Every dead end ends before the target's depth, so the frontier shrinks back to {t} by hop d.
+- **At d = 1 no dead end fits** (ℓ ≥ 1 = d), so depth 1 has branching 1. Stage 1 is then the
+  task at b = 1, and H and S are the same there.
+- **Every component of a sample has the same shape** (uniform_shape): the 4 queried, the 4
+  distractors (target-less padding and the filler take the rest). Each draws its own ℓ.
+  - Every target is then at depth d, and every root has 2 branches.
+
+**The frontier** F_k is the set of nodes reached from x by walks of exactly k hops.
+- ⊥ is not a node: a dead end leaves the frontier after b_ℓ. The target stays, by its self-loop.
+- Iteration k + 1 reads F_k (iteration 1: F_0 = {x}).
+- |F_k| = 2 for k = 1 … ℓ, and 1 from k = ℓ + 1 on.
+- So P(|F_k| = 2) = (d − k) / (d − 1) for k = 1 … d − 1, and 0 at k = d.
+- On average ℓ = d / 2 hops are open: half the hops at every depth.
+
+| d | P(\|F_k\| = 2), k = 1, 2, … | mean open hops |
+|---|---|---|
+| 2 | 1 | 1 |
+| 3 | 1, ½ | 1.5 |
+| 4 | 1, ⅔, ⅓ | 2 |
+| 8 | 1, 6/7, …, 1/7 | 4 |
+| 12 | 1, 10/11, …, 1/11 | 6 |
+
+**Dead ends end in a terminal edge, `b_ℓ > ⊥`, in every condition.**
+- Chain of thought needs it: its format writes `⊥` by a lookup (below).
+- For the loops it makes "no successor" a presence lookup too, so all three read the same
+  prompt.
+- The target keeps its self-loop and gets no terminal edge (the generator refuses both on one
+  node).
+- ⊥ is one new token (2,060 tokens). Its embedding row is new when the phase 1 weights are
+  loaded.
+
+**Edge budget.**
+- A component costs d + ℓ + 1 ≤ 2d edges.
+- 8 components at d = 12 and the 8 self-loops make 200 edges, against 128 now.
+- The data use E = 200: 630 tokens, against 414.
+  - The alternative, capping ℓ, would keep 128 edges only with ℓ ≤ 2 at d = 12. The frontier
+    would then be open only in the first 2 hops of the deep cells.
+
+**The target list sees no edge** (the mask's `isolate_targets`, `diagnostics/edge_isolation.py`).
+- Every node has in-degree ≤ 1, so the backward walk from a target never branches.
+- With the target list attending to the edges, its positions can chain back from each target in
+  iteration 1 (4 layers: up to about 4 hops). At the trained depths that reaches a_1, and decides
+  the branch without exploring.
+- Isolating the target list removes that route and keeps the layout, the prompt and the stop
+  test (the target list is still read).
+- **What remains:** the query's own tokens (`Q x ?`) still see every edge, so iteration 1 can look
+  ahead from x. That is the model's own capacity, not a property of the data; it is measured
+  (H's first hop by ℓ).
+
+**The shortcut audit, rerun on these data** (`audit.py`, every training stage and every test
+depth 1–12) before anything trains.
+- **The existing heuristics must stay at chance:** recent, first_listed, in_degree, depth_match,
+  branching_root, proximity, random, elimination, not_nearest, not_recent, self_loop,
+  loop_proximity.
+- **Added, at the branch point** (which child of x is on the path):
+  - **lookahead j = 1, 2, 3:** the child whose branch meets no ⊥ within j hops. It is right by
+    construction when ℓ ≤ j, and at chance otherwise. Reported by ℓ, it gives the share of
+    branch points that a step with j hops of lookahead resolves.
+  - **edge order:** the child whose edge comes first. Chain of thought explores in edge order,
+    so the path must come first in half the samples.
+  - **proximity:** the child whose edge is nearer to the target's self-loop, or to a `⊥` edge.
+- **The audit has not been rerun:** it needs the generator change, and it is the first step of
+  the implementation. A flagged heuristic stops the plan.
+
+### Conditions (3 seeds each)
+
+**H-TF:** the hard handoff, teacher-forced on the path node (the child that leads to the target).
+- The per-iteration target is the path node a_{k−1}, as H's.
+- At inference, the argmax.
+- Past a wrong first hop it walks the dead end. At b_ℓ the true next is ⊥, which it never saw in
+  training.
+
+**S-TF:** the soft handoff, teacher-forced on the frontier.
+- **In training,** the vector handed over after iteration k is the even mix of the embeddings of
+  F_{k−1}, rescaled as before. The embedding rows get a gradient, as H's teacher row; nothing
+  reaches earlier iterations.
+- **The per-iteration target** is the uniform distribution over F_{k−1}: cross-entropy against
+  soft labels over the node tokens.
+  - Its floor is the label's entropy, log 2 where |F| = 2, so its loss values are not comparable
+    with H's.
+- **The final answer's loss** is unchanged (the target).
+- **At inference** it hands over its own distribution, softmax over the node tokens, as S.
+
+**Chain of thought with backtracking:** the graph work's `dfs_term`, adapted to the self-loops.
+- **Why `dfs_term`:** it is the one trace format that learned at b ≥ 2 in every architecture
+  (`docs/looped_lm_learnability_and_trace_design.md` §2; 13 of 14 runs completed the curriculum).
+  - Every decision in it is a lookup of something present: after `x >` comes a node, `⊥` or `★`.
+  - `dfs_sep`, without terminals, failed at backtracks (5 of 14). Ending a branch there needs the
+    absence of an out-edge.
+- **The adaptation:** dfs_term puts a terminal edge on every branch end, `t > ★` included. That
+  conflicts with the self-loop `t > t`.
+  - Here only dead ends have one (`⊥`).
+  - The trace ends after a listed target, as `path_sep`'s self-stop did in stage A (3 of 3).
+- **Format** (first query): in edge order, each child's branch is written to its end.
+  - A dead end: `b_1 > … > b_ℓ > ⊥ <bt>`.
+  - The path: `a_1 > … > t`, then the end token.
+  - So `b_1 > b_2 > ⊥ <bt> a_1 > a_2 > a_3 > t ;` when the dead end comes first.
+- **Tokens:**
+  - with the path first, 2d (end token included);
+  - with the dead end first, 2d + 2ℓ + 2;
+  - in expectation 2d + ℓ + 1, 2.5d + 1 over ℓ.
+  - Passes with the KV cache: one per token written.
+- **The model:** the same network at n = 1 (the looped model's weights except W, as in stage A),
+  from the same phase 1 checkpoints. Same prompts; the loss on every trace token.
+
+### Evaluation
+
+- **Every condition:** the accuracy per depth d = 1–12 (the first query, 1,000 samples).
+  - The loops at n = 1 … 36 with n_start, as in the grid.
+  - Chain of thought by greedy decoding.
+- **H-TF:** the accuracy against the guessing baseline.
+  - One branch point (the root), so the baseline is ½ × the product of the per-hop accuracies
+    with the true node handed over (`walk_tf`).
+  - Also the first hop's accuracy (iteration 2: a_1 against b_1) by ℓ, next to the lookahead
+    heuristics: the share its own lookahead resolves.
+- **S-TF:** the mass on the true frontier per hop, at inference (its own soft forward).
+  - Per depth and k, its split between the path node and the dead-end node while |F| = 2.
+  - The rest by category, as `soft_diag.py`'s (b).
+- **Chain of thought:** the tokens and passes per depth (mean, as stage A's), next to S's d + 1
+  iterations.
+
+### Predictions, stated before running
+
+- **H falls toward guessing at branch points:**
+  - the first hop toward ½ where ℓ is beyond its lookahead;
+  - the accuracy toward ½ × the product of its per-hop accuracies.
+- **S solves the trained depths if one lookup serves the whole frontier.**
+- **Chain of thought solves them,** at more tokens per depth than S's iterations: 2.5d + 1 tokens
+  in expectation against d + 1 iterations.
+
+### Plan check: what is ill-defined or confounded
+
+- **Depth 1 has no branch** (above). The stage 1 check is a b = 1 check for every condition.
+- **H past a wrong first hop:** at b_ℓ its next node is undefined (⊥ was never a training target).
+  - If it then guesses a listed target, as the control's s1 did, the baseline gains ½ × ⅛.
+  - The report shows where its decodes go after a wrong first hop.
+- **S-TF against H-TF** differs in what is handed over (the frontier against the path node), and
+  in the per-iteration label (uniform over the frontier against the path node). Both are
+  teacher-forced; neither gets a gradient across iterations.
+  - This is the comparison asked for. S-TF is not the earlier S, which backpropagated through
+    every iteration with no teacher.
+- **Chain of thought explores in edge order** and never needs to hold two candidates. It pays in
+  tokens instead: the backtrack and the dead end written out.
+- **Chain of thought gets the same mask as the loops** (edges isolated, target list isolated; the
+  trace keeps causal attention), so only the format differs.
+  - In stage A it ran with plain causal attention, and `check_cot` refuses the mask today.
+  - With the mask, a decode pass reads an edge only through the query and trace tokens, as the
+    loops' iterations do.
+- **Phase 1's sequence length** is not checked here (its config is on the cluster). The new data
+  are 630 tokens, the b = 1 runs' 414.
+- **Not comparable with the b = 1 frozen runs:** the edge count, the isolated target list and the
+  ⊥ edges all differ.
+
+### Implementation (after the plan is approved)
+
+1. **The generator:**
+   - `dead_end_shorter` (ℓ uniform on 1 … d − 1; b = 1 at d = 1);
+   - `dead_end_terminals` (`⊥` on dead ends only, allowed with `target_self_loops`);
+   - the checker and its tests for both;
+   - the answer format `dfs_dead` (above).
+2. **The vocabulary** with ⊥, and `load_init` growing the embedding by one row.
+3. **extrap:**
+   - the data: branching 2, the frontier sets per query and iteration [B, Q, P, 2], and ℓ per query;
+   - the mask with `isolate_targets`;
+   - `--walk_target path | frontier` with the soft labels;
+   - the soft teacher (`--handoff soft --teacher_forcing true`);
+   - chain of thought with `dfs_dead`: loss, decoding, check, and the mask allowed;
+   - the grid's first-hop accuracy by ℓ, and the frontier mass.
+4. **The audit's** branch-point heuristics.
+5. **Tests.**
+
+### Sizes and cost (estimates)
+
+**Sizes:**
+- The model of the frozen runs plus the ⊥ row: 4,855,040 parameters.
+- Batch 128; E = 200, 630 tokens.
+- Stages 1–4 at counts D + 1 … 2D + 1; a 30,000-step stage limit.
+
+**Step time:**
+- Attention grows with the square of the length (2.3×), the rest linearly (1.5×). From the
+  measured 113 ms per step on the A100, the loops cost about 170–260 ms per step.
+- Chain of thought at n = 1: about 40–50 ms (22 ms at 414 tokens).
+- My estimate for the frozen runs was off by 2–3×, so an optional 200-step bench first.
+
+**Per run:**
+- A loop that trains like H (about 2,500 steps): about 10–15 minutes. Like S (13,500–25,000
+  steps): about 40–110 minutes. At the limit in every stage (120,000 steps): about 6–9 h.
+- Chain of thought: 2,000–20,000 steps, about 2–20 minutes; at most about 1.5 h.
+
+**Total:** about 2–13 GPU-h expected; at most about 60 (every run at the limit). The audit runs on
+CPU in minutes.
+
+**Commands** (the flags are the planned ones; nothing below exists yet):
+
+```bash
+# 0. the shortcut audit (CPU), before anything else; exit status 1 if a heuristic is flagged
+python -m looped_lm.extrap.audit --preset pilot --branching 2 --dead_end_shorter true \
+    --dead_end_terminals true --self_loops true --edges 200
+# optional: the step time of the last stage, one loop and chain of thought (writes nothing)
+B2="--preset pilot --branching 2 --dead_end_shorter true --dead_end_terminals true --edges 200 \
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true"
+sbatch -p "${PART:-l40s}" -J extrap_b2_bench --time=00:20:00 slurm/extrap.sbatch train_extrap $B2 \
+    --walk_supervision true --frozen_context true --handoff soft --teacher_forcing true \
+    --walk_target frontier --bench_steps 200
+# the 9 runs
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_htf_s$s --time=10:00:00 slurm/extrap.sbatch train_extrap $B2 \
+        --run_name b2_htf_s$s --seed $s --walk_supervision true --walk_target path \
+        --frozen_context true --handoff hard \
+        --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+    sbatch -p "${PART:-l40s}" -J extrap_b2_stf_s$s --time=10:00:00 slurm/extrap.sbatch train_extrap $B2 \
+        --run_name b2_stf_s$s --seed $s --walk_supervision true --walk_target frontier \
+        --frozen_context true --handoff soft --teacher_forcing true \
+        --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+    sbatch -p "${PART:-l40s}" -J extrap_b2_cot_s$s --time=03:00:00 slurm/extrap.sbatch train_extrap $B2 \
+        --run_name b2_cot_s$s --seed $s --answer_format dfs_dead \
+        --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+done
+```
+
+A run that hits its time limit resumes from its checkpoint when submitted again.
+
 ## Commands
 
 From the repo root on the cluster. Pilot 1 (from scratch):
