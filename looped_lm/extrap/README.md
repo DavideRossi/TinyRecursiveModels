@@ -51,8 +51,12 @@ S-TF resumed at stage 2 with the snapped handoff in its checks and grid (trainin
 - **The support goes wrong while the dead end is open:** at d = 8 it matches the frontier on
   0.66–0.69 of those hops, against 0.86–0.87 of the one-node hops.
 
-Halting by fixed point (b = 1 H, b = 2 snapped S), and the path node in the snapped support (no
-training): planned, not run.
+Halting by fixed point, and the path node in the snapped support (no training):
+- **H at b = 1 halts at its fixed point** within 0.002 of the oracle count at every d to 12.
+- **The snapped S at b = 2 halts at or above the oracle count** (d = 8: 0.788–0.794); its errors
+  are mostly wrong fixed points.
+- **Keeping the path node at every hop accounts for the accuracy** (within 0.016). The exact
+  support match does not.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -2031,7 +2035,7 @@ diagnostic):
 **Not a clean resume,** as planned: the original runs had spent 30,000 steps at stage 2 before
 this.
 
-### Halting by fixed point, and the path node kept (planned, not run; no training)
+### Halting by fixed point, and the path node kept (no training)
 
 `halt_diag.py`, one job, on the grid's held-out sets (1,000 samples, the first query, one pass to
 n = 36 per depth):
@@ -2087,6 +2091,87 @@ python -m looped_lm.extrap.halt_diag --out checkpoints/extrap/halt_diag.json --r
 ```
 
 The JSON is rewritten after each run (`"complete": false` until the last). The log has every table.
+
+**Result** (2 minutes on the A100). The decoded node's accuracy at n = d + 1 equals the grid's
+readout in every cell.
+
+**H at b = 1: halting by fixed point matches the oracle count.**
+- Within 0.002 of the accuracy at n = d + 1, at every depth and seed: 0.937–0.968 at d = 9–12.
+- It stops in 0.995–1.000 of samples, at d + 2 within ±0.14 on average.
+- The errors are wrong fixed points (0.003–0.062). Never stopped: at most 0.005, never right.
+- The fixed count n = 9 equals the oracle within 0.002 to d = 8, and gives 0.000–0.003 at d ≥ 9.
+
+**S, snapped, at b = 2: halting is at or above the oracle count** (ranges over the seeds):
+
+| d | halting | oracle n = d + 1 | fixed n = 9 | stopped | mean stop k − (d + 2) | wrong fixed point | never, wrong |
+|---|---|---|---|---|---|---|---|
+| 2 | 0.992–0.996 | 0.991–0.997 | 0.992–0.996 | 0.998 | 0.01–0.02 | 0.002–0.008 | 0.000–0.002 |
+| 3 | 0.952–0.959 | 0.945–0.958 | 0.951–0.959 | 0.992–0.995 | 0.07–0.14 | 0.035–0.045 | 0.003–0.007 |
+| 4 | 0.907–0.921 | 0.902–0.914 | 0.906–0.920 | 0.986–0.992 | 0.13–0.25 | 0.071–0.080 | 0.008–0.014 |
+| 5 | 0.863–0.878 | 0.849–0.865 | 0.859–0.873 | 0.979–0.988 | 0.21–0.40 | 0.109–0.125 | 0.009–0.019 |
+| 6 | 0.829–0.856 | 0.815–0.844 | 0.821–0.851 | 0.974–0.985 | 0.24–0.54 | 0.131–0.149 | 0.013–0.025 |
+| 7 | 0.794–0.807 | 0.774–0.794 | 0.776–0.800 | 0.973–0.980 | 0.21–0.71 | 0.173–0.181 | 0.020–0.025 |
+| 8 | 0.788–0.794 | 0.771–0.786 | 0.771–0.786 | 0.979–0.986 | 0.16–0.47 | 0.189–0.197 | 0.013–0.019 |
+
+- **Halting exceeds the oracle by up to 0.020 at d = 5–8:** iterating past d + 1 recovers some
+  samples, as the grid's n = 36 showed.
+- **The errors are mostly wrong fixed points,** another listed target held. Never stopped and
+  right: at most 0.003.
+
+**The path node kept, and a correction.**
+- **On the hops whose F_{k−1} has two nodes, the path node is kept more often than the support
+  matches:** at d = 8, 0.82–0.84 against 0.66–0.69. On the one-node hops: 0.86–0.87 both.
+- **The per-k kept rate is (nearly) cumulative:** a sample that drops the path node mostly stays
+  without it.
+  - The product of the per-k rates therefore counts each drop again at every later hop. It was
+    the wrong measure: 0.21–0.24 at d = 8.
+  - The right measure is the rate kept at every hop in the same sample: within 0.016 of the
+    accuracy at n = d + 1 at every depth and seed (d = 8: 0.761–0.770 against 0.771–0.786).
+- **Not exactly cumulative: some path nodes return.**
+  - The kept rate at k = d + 1 exceeds the rate kept at every hop by up to 0.017 (d = 8:
+    0.010–0.017).
+  - The kept rate rises from k = d to k = d + 1 at every d ≥ 4.
+- **Dropping the path node is the harmful error,** as assumed: the rate kept at every hop
+  accounts for the accuracy, the exact support match does not.
+
+**Survival per hop: kept at k over kept at k − 1** (ranges over the seeds). This is
+P(kept at k | kept at k − 1) only where no path node returns; returns push it up, above 1 at the
+last hop.
+
+| d | k = 2 | k = 3 | k = 4 | k = 5 | k = 6 | k = 7 | k = 8 | k = 9 |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 0.995–0.999 | 0.996–0.999 | | | | | | |
+| 3 | 0.996–0.998 | 0.949–0.963 | 0.998–1.004 | | | | | |
+| 4 | 0.997–0.999 | 0.928–0.939 | 0.969–0.975 | 1.001–1.003 | | | | |
+| 5 | 0.995–0.998 | 0.913–0.929 | 0.948–0.952 | 0.982–0.985 | 1.005–1.013 | | | |
+| 6 | 0.997–0.999 | 0.913–0.929 | 0.935–0.950 | 0.965–0.971 | 0.988–0.994 | 1.004–1.011 | | |
+| 7 | 0.993–0.999 | 0.896–0.918 | 0.921–0.937 | 0.959–0.966 | 0.968–0.981 | 0.986–0.991 | 1.010–1.017 | |
+| 8 | 0.995–1.000 | 0.901–0.916 | 0.927–0.938 | 0.953–0.964 | 0.967–0.977 | 0.971–0.996 | 0.986–0.993 | 1.013–1.015 |
+
+**Pooled by hop type:**
+- **(a) The hop after the branch** (k = 3, handed the mix of a_1 and b_1). Every sample has it,
+  so the cell is the pool:
+
+  | d | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+  |---|---|---|---|---|---|---|---|
+  | s0 | 0.996 | 0.955 | 0.939 | 0.913 | 0.915 | 0.896 | 0.916 |
+  | s1 | 0.998 | 0.949 | 0.936 | 0.918 | 0.929 | 0.918 | 0.909 |
+  | s2 | 0.999 | 0.963 | 0.928 | 0.929 | 0.913 | 0.898 | 0.901 |
+
+  At d = 2, k = 3 is also the last hop, onto {t}.
+- **(b) Other hops with two frontier nodes, and (c) hops with one: not separable from this
+  JSON.**
+  - The cells k = 4 … d mix samples whose dead end is still open with samples whose dead end has
+    ended. The JSON keeps the per-k kept rate over all samples, not by frontier size.
+  - **Pure cells only:** k = 2 (handed {x}, reading the two nodes of F_1) at 0.993–1.000; k = d + 1
+    (reading {t}) at 0.998–1.017, where the returns land.
+  - **An estimate, not a measurement:** regressing the ratio on the fraction of samples whose
+    F_{k−1} has two nodes, over the cells k = 4 … d of d = 4–8 (15 per seed), gives
+    0.897–0.911 for two nodes and 1.004–1.012 for one. The residual SD is 0.005–0.008. It
+    assumes that survival depends on the hop type only, and that the open fraction among the
+    kept samples is the overall one.
+  - The exact pools need per-sample counts by hop type: a small addition to `halt_diag.py` and
+    a 2-minute rerun (not done).
 
 ## Open directions
 
