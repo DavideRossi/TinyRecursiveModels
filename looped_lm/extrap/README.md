@@ -26,7 +26,9 @@ Frozen context with a handoff format (only the queries iterate, each handed a no
   do as well or better. The two short seeds have a weaker step even when handed the true node.
 - **L-frozen** (the latent state): 0 of 3.
 - **H on its own argmax** (no teacher forcing): 2 of 3, in 2,500 and 6,000 steps. One seed
-  matches H; one has a weaker step; one never learned the second hop.
+  matches H; one has a weaker step; one never learned the second hop. That seed's step reads the
+  handoff, not the injection, with a rule that fits all of stage 1 (handed x: succ(x); otherwise
+  a listed target).
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -1261,7 +1263,7 @@ About 1.1 GPU-h in all. H passed in 2,000–2,500 steps, S in 13,500–25,000.
 - **The control and S agree:** training on its own outputs, hard or soft, reaches H's step in 1
   seed of 3.
 
-### Check: does the control's s1 read the handoff? (no training; not submitted)
+### Check: does the control's s1 read the handoff? (no training; rejected)
 
 **Hypothesis:** s1's step ignores the handoff and works from the injection, which carries x at
 every iteration (W [v ; e], e the prelude's output at the query's `?`, whose context holds `Q x`).
@@ -1307,6 +1309,50 @@ the mean.
 
 **Cost:** per depth and run, two teacher-forced passes to n = 36 over 1,000 samples. A few minutes
 for both runs; one job of 20 minutes.
+
+**Result** (job log and `handoff_diag.json`; under a minute on the L40S). **The hypothesis is
+rejected: the decode follows the handoff, not the injection.**
+
+`frozen_hardown_s1`, the true node handed over (fractions of decodes):
+
+| | handed node's successor | a_1 | x | a listed target | other |
+|---|---|---|---|---|---|
+| k = 2 (handed x), every d | 0.995–0.998 | 0 | 0 | ≤ 0.002 | ≤ 0.004 |
+| k = 3 … d + 1, d = 2 | 0.131 | 0 | 0 | 0.864 | 0.005 |
+| k = 3 … d + 1, d = 4 | 0.045 | 0 | 0 | 0.945 | 0.010 |
+| k = 3 … d + 1, d = 12 | 0.011 | 0 | 0 | 0.984 | 0.005 |
+| holding (handed the target), d ≥ 2 | 0.030–0.040 | 0 | 0 | 0.95–0.97 | ≤ 0.008 |
+| holding, d = 1 | 0.997 | 0 | 0 | 0.003 | 0 |
+
+- **After k = 2 it never outputs a_1 or x** (0.000 at every depth).
+- **Handed x, it outputs a_1. Handed any other node, it outputs a listed target** (86–98%).
+  - That is the right one only where the successor is the target (k = d + 1), and then about 1
+    time in 8.
+  - Handed the target, it outputs another target 95–97% of the time.
+  - Which listed target it picks is not measured.
+- **With another sample's injection nothing moves** by more than 0.003. The other sample's a_1
+  and x get at most 0.003.
+- **H s0 follows the handoff everywhere:**
+  - the successor at 0.991–1.000, as its `walk_tf`;
+  - a_1, x and listed targets ≤ 0.002;
+  - the swap moves nothing by more than 0.001.
+- **Neither model reads the query's x from the injection** after iteration 1.
+- **Ambiguity at k = 2:** x is both the handed node and in the query's own context (`Q x ?`).
+  This check cannot tell which of the two the x → a_1 step reads. From k = 3 on, the decode
+  depends on the handed node.
+
+**Reading:**
+- **s1's rule fits all of stage 1:** handed x, succ(x); handed anything else, a listed target.
+  - At depth 1, every hold step's answer is the target = a_1 = succ(x), predictable from x
+    without a general hop.
+  - Stage 1 never asks the step to hop from a node other than x, so the rule passes it (d = 1
+    holding: 0.997).
+  - At stage 2 the rule has no general hop to build on, and it stayed there for 30,000 steps.
+- **Lesson for runs without teacher forcing:** stage 1 should mix depths 1 and 2, so that a hop
+  from a node other than x is asked for from the start.
+  - With teacher forcing the same rule would be wrong on every hold step's training input from
+    stage 2 on, as on every hop's.
+  - H passed 3 of 3.
 
 ## Commands
 
