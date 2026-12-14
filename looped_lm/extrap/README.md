@@ -1797,6 +1797,17 @@ own b = 1 held-out sets to d = 12. Greedy decoding, at most 2d + 4 nodes.
   through, from their grids). H's data has self-loops and the edge mask, chain of thought's has
   neither: the same task, other samples.
 
+**How it will be read** (set before submitting):
+- **d = 2 is the test.** S-TF trained only to d = 2, so at d ≥ 3 its step is untrained, even with
+  exact inputs.
+- **The snapped handoff at ≥ 0.95 at d = 2:** the fix on the feedback side works.
+  - Next step: resume S-TF's curriculum from its checkpoints, with the snapped handoff in the
+    stage checks and at inference. Training stays teacher-forced.
+- **Snapping doesn't help, but the teacher mix does:** the predicted support is wrong. Read the
+  support-match rates.
+- **Neither helps at d = 2:** balance isn't the cause. Read the attention slope: near 1 is
+  proportional retrieval, which rules out collapse.
+
 **Cost:** S-TF, per run, 8 depths × 5 handoffs, one pass each to n = 36 over 1,000 samples. The
 soft_diag job (108 such passes) took under 2 minutes on the A100. Chain of thought: 12 depths, at
 most 28 decoding passes each. Minutes in all; a 45-minute limit.
