@@ -51,6 +51,9 @@ S-TF resumed at stage 2 with the snapped handoff in its checks and grid (trainin
 - **The support goes wrong while the dead end is open:** at d = 8 it matches the frontier on
   0.66–0.69 of those hops, against 0.86–0.87 of the one-node hops.
 
+Halting by fixed point (b = 1 H, b = 2 snapped S), and the path node in the snapped support (no
+training): planned, not run.
+
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
 extrap/train_extrap.py  training of one run: python -m looped_lm.extrap.train_extrap
@@ -64,6 +67,7 @@ extrap/frozen.py        frozen context: only the query positions iterate, and th
 extrap/soft_diag.py     soft-handoff runs read with the argmax handoff, and their soft distribution: python -m looped_lm.extrap.soft_diag
 extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or the injection: python -m looped_lm.extrap.handoff_diag
 extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
+extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -2027,6 +2031,63 @@ diagnostic):
 **Not a clean resume,** as planned: the original runs had spent 30,000 steps at stage 2 before
 this.
 
+### Halting by fixed point, and the path node kept (planned, not run; no training)
+
+`halt_diag.py`, one job, on the grid's held-out sets (1,000 samples, the first query, one pass to
+n = 36 per depth):
+- **H** (`frozen_hard_s0`–`_s2`, b = 1), on its own argmax, d = 1–12;
+- **S, snapped** (`b2_stfsnap_s0`–`_s2`, b = 2), τ = 0.1 from their config, d = 1–8.
+
+The decoded node at iteration k is the argmax over the node tokens (the node H hands over).
+
+**(1) The path node kept** (S, snapped). Dropping the path node from the support is the harmful
+error; dropping the dead end's node is harmless.
+- Per k = 1 … d + 1: the rate at which the path node a_{k−1} (x at k = 1, t at k = d + 1) is in
+  the snapped support, next to the rate at which the support equals F_{k−1}.
+- Both pooled over the hops whose F_{k−1} has two nodes, and over those with one.
+- The product of the per-k kept rates over k = 1 … d + 1, against the accuracy at n = d + 1. Also
+  the rate at which it is kept at every one of those k in the same sample: the product assumes
+  the hops independent.
+
+**(2) Halting by fixed point,** run to n = 36:
+- **H:** stop at the first k ≥ 2 whose decoded node equals iteration k − 1's; the answer is that
+  node.
+- **S, snapped:** stop at the first k ≥ 2 whose snapped support is a single listed target, equal
+  to iteration k − 1's; the answer is that target.
+- **Neither stops by n = 36:** the answer is the decoded node at n = 36, counted apart.
+- **Per depth:**
+  - the accuracy, the fraction stopped and the mean stopping iteration over those;
+  - the errors split into stopped on a wrong fixed point, and never stopped (and wrong at n = 36);
+  - next to them the decoded node's accuracy at the fixed count n = 9 (the largest training count)
+    and at n = d + 1 (the oracle count), and the grid's readout (argmax over the vocabulary) at
+    n = d + 1.
+
+**Plan check:**
+- **A right stop is at k = d + 2:** the fixed point needs one iteration to be confirmed.
+- **The fixed count:** for H at d ≥ 9, n = 9 is short of d + 1, so it cannot reach the target.
+  S's depths stop at 8, so its fixed count differs from the oracle only by holding.
+- **H's rule stops on any repeated node,** a listed target or not. At b = 1 only the targets have
+  self-loops, so a right walk repeats no node before t. Derailing onto another listed target
+  holds there, a wrong fixed point.
+- **S's rule needs a single listed target,** so a support stuck elsewhere runs to n = 36 and
+  counts as never stopped.
+- **"Kept" ignores extra nodes:** a support with the path node and a wrong node counts as kept.
+  The product against the accuracy shows whether the extras cost.
+
+**Cost:** 60 passes (3 runs × 12 depths, 3 × 8) to n = 36 over 1,000 samples. `branch_diag`'s job
+(120 such passes, the attention probe and chain of thought's decoding) took 3 minutes on the A100.
+Minutes in all; a 30-minute limit.
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_halt_diag --time=00:30:00 slurm/extrap.sbatch halt_diag \
+    --h checkpoints/extrap/frozen_hard_s0 checkpoints/extrap/frozen_hard_s1 checkpoints/extrap/frozen_hard_s2 \
+    --snap checkpoints/extrap/b2_stfsnap_s0 checkpoints/extrap/b2_stfsnap_s1 checkpoints/extrap/b2_stfsnap_s2 \
+    --out checkpoints/extrap/halt_diag.json
+python -m looped_lm.extrap.halt_diag --out checkpoints/extrap/halt_diag.json --report
+```
+
+The JSON is rewritten after each run (`"complete": false` until the last). The log has every table.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -2041,6 +2102,21 @@ because they are the model's output stage. A dedicated feedback block could:
 
 Teacher forcing remains possible whenever the true intermediate state is known: an encoder of the
 true state gives the target code.
+
+**LATER: a less enforced way to get a repeatable step.** Not planned now; return to it after the
+current threads.
+
+The handoff with teacher forcing works because we dictate the internal algorithm: the format of
+the state, and the right state at every hop.
+- **What it shows:** a loop can carry out a repeatable latent step when it is shown one.
+- **What it doesn't show:** that a loop finds one.
+- **Not the same as learning without traces:** traces could still supervise what the model
+  outputs, while the internal format is left free.
+
+The candidates are inductive biases rather than dictated states:
+- a capacity-limited or discrete bottleneck between iterations, or noise in the feedback;
+- training from the model's own states at random iteration counts;
+- staged relaxation from a teacher-forced model.
 
 ## Commands
 
@@ -2378,3 +2454,11 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     snapped handoff; its grid equals `branch_diag.py`'s snapped read (accuracy and the support's
     agreement per k), and its `own` entry equals the own read; the report prints both; refused
     without the soft handoff and outside [0, 1].
+  - `halt_diag.py`:
+    - on scripted decodes, H's four cases (stopped right, stopped on a wrong fixed point, never
+      stopped and wrong, never stopped and right) and the snapped handoff's, a wrong stop on another
+      listed target and a repeated node that isn't listed (no stop); the path node kept and the
+      support's agreement per k, pooled, their product and the joint rate, all by hand;
+    - on a tiny b = 1 H run and a tiny S run with eval_snap, every count equals a per-sample
+      reference over the whole decode; the support's agreement equals `branch_diag.py`'s; the
+      report prints; each kind refuses the other's run.

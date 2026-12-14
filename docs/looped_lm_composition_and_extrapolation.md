@@ -1,6 +1,6 @@
 # Latent iteration on synthetic tasks: composition within depth, and repeating a step past training
 
-Covers `looped_lm/phop` (p-hop induction), `looped_lm/extrap` (depth-extrapolation pilots 1–5) and a cost comparison of a loop against chain of thought (stage A). Numbers are from the run reports and were checked against both READMEs and the run files. Sections marked *Interpretation* are readings, not results.
+Covers `looped_lm/phop` (p-hop induction), `looped_lm/extrap` (depth-extrapolation pilots 1–5) a cost comparison of a loop against chain of thought (stage A), a standard handoff format between iterations, and branching 2. Numbers are from the run reports. Sections 2–6 were checked against both READMEs and the run files; sections 7 and 8 have not been checked yet. Sections marked *Interpretation* are readings, not results.
 
 ## 1. Questions
 
@@ -93,10 +93,18 @@ Thesis context: iterating in latent space, before the softmax, is cheaper than c
 ## 4. What this means for the thesis
 
 - **Composition in latent space is real.** The doubling bound is met at depths 2–4, and by 300k steps at depth 5 in 2 of 6 runs; deeper bounds lie beyond the trained k. A single looped layer matches a fixed stack with a fraction of the parameters, given more training.
-- **Extrapolating in iterations is not free.** Expect looped models to work within their trained range of iteration counts.
+- **Extrapolating in iterations is not free, but it is possible.** A plain latent loop works only within its trained range of iteration counts. Handing the next iteration a token embedding over a frozen context makes the step repeatable (section 7):
+  - **H** walked three times its trained depth and held its answer four times past its trained counts.
+  - **Chain of thought** stopped at its trained length.
   - **The loopedqwen retrofit points the same way** (Qwen3.8-27B, by their own small-sample reports). It is trained at T ∈ {2, 3, 4} and used at T = 2–3. A zero-shot T = 5 is stable, but no better than T = 4. Stability comes from rescaling the state at each pass and from pass-specific parameters clamped to the last trained slot.
 - **The economy argument holds for latency, not for compute or training** (section 6). Per extra step, a loop costs fewer serial layers (core depth instead of full depth) and keeps no cache. But it re-runs every prompt position at every iteration, and it is far harder to train than chain of thought.
-- **The missing ingredient is a training signal that rewards the same step from any starting state.**
+- **What made the step repeatable:** a standard format for the state passed between iterations, plus teacher forcing on that format. Training on its own outputs reached the same quality in only one seed of three.
+- **Keeping several candidates pays off at a fork** (section 8). Carrying both branches as a blend, and snapping it to a balanced set, resolves a fork without backtracking. At depth 3, where both loops trained, accuracy is 0.95–0.96 with snapping and 0.77–0.78 when committing to one branch. At depth 4, accuracy is:
+  - 0.90–0.92 with snapping;
+  - 0.65–0.67 when committing to one branch;
+  - 0.94–0.96 for chain of thought, which takes about twice as many serial steps.
+
+  The committing loop never trained at depth 4.
 - **Two ends of a range.** p-hop with a fixed n is close to the worst case: the task needs a counter, n is fixed and there's no injection. The walk with every fix applied is close to the best-designed case we could build, and it still mostly failed.
 
 ## 5. Lessons on method
@@ -107,6 +115,7 @@ Thesis context: iterating in latent space, before the softmax, is cheaper than c
 - **Read the answer after every iteration, not only at the trained count.** That is what separated lookup from holding, exposed the n = d shortcut and showed the two-speed walk.
 - **Set predictions and thresholds in advance, tight enough to fail.**
 - **Silent plateaus can be very long.** In p-hop, loop1x5 s0 had k = 14 and 15 at chance from step 60k to 286k (about 226k steps), then solved both within 2k. Results from runs stopped by a no-progress window are lower bounds.
+- **Train the step on what it will see at inference.** S at branching 2 was trained only on exactly balanced mixes and failed on its own uneven ones; snapping to balanced sets fixed it. The stage-1 shortcut (section 7) is the same lesson in another form: at depth 1, the holding steps can be answered without a general hop.
 
 ## 6. Cost: a loop against chain of thought, inside the trained range (stage A)
 
@@ -156,14 +165,117 @@ On latency, CoT is faster only at depth 1 in the main comparison. With both orac
 - **Halting is worth up to about 2× in latency on shallow inputs** for the loop (10.2 to 5.2 ms at depth 1), and nothing at the deepest trained depth. CoT gets its halting for the price of one pass.
 - **Training is the largest cost.** Per-iteration supervision on the same intermediate nodes CoT is trained on (pilot 4) still needed about 8× the steps, and only one seed in three passed. The mask confounds this, so it isn't a clean control. It fits the framing in section 3: CoT feeds each decoded node back as a token, so every step starts from a standard format at a fresh position, while the loop has to keep its own format.
 
-## 7. Open questions and next steps
+## 7. A standard handoff format (frozen context, branching 1)
 
-- **Standard format vs keeping information.** Keep the loop, but between iterations replace the state with the embedding of the decoded node: either the argmax (hard, like CoT without writing tokens) or the probability-weighted mix of embeddings (soft, which keeps several candidates). Against the plain loop, this separates "a standard format" from "keeping information before the softmax". At branching 2, the soft version is the plural-states claim.
+### Design
+
+- **Frozen context:** iteration 1 runs over all positions. From iteration 2 on, only the query positions iterate, reading the keys and values computed in iteration 1. The target list is part of the context too.
+- **Handoff:** between iterations, the query's state goes through the coda and head, and is replaced by:
+  - **L:** the core's own state, passed through;
+  - **S:** the probability-weighted mix of node embeddings, trained end to end;
+  - **H:** one node's embedding: the true current node in training (teacher forcing), the argmax at inference.
+
+  All three are rescaled to the query's size after iteration 1.
+- **Everything else** is pilot 4's setting: the mask, self-loops, one setup iteration, per-iteration supervision, phase-1 initialization and the curriculum to depth 4.
+
+### Results (3 seeds each)
+
+Error per hop is measured with the true node handed over. Measured instead as the ratio of successive accuracies, S's s1 and s2 lose 2–3% per hop.
+
+| condition | seeds passing | steps to pass | error per hop | beyond the trained depth |
+|---|---|---|---|---|
+| H: hard, teacher-forced | 3 of 3 | 2,000–2,500 | about 0.5% | complete walks to d = 12 (0.94–0.95); holds to n = 36 |
+| H on its own argmax | 2 of 3 | 2,500 / 6,000 | 0.5% (s0); 1–2.5% (s2) | s0 like H; s2 solves to d = 8 |
+| S: soft, end to end | 3 of 3 | 13,500–25,000 | 0.5% (s0); 1.5–2.5% (s1, s2) | 0.74–0.96 at d = 12 |
+| L-frozen | 0 of 3 | – | – | – |
+
+- **H's errors are independent.** Its accuracy at each depth matches the product of its per-hop accuracies to within 0.006.
+- **S is no better with its soft mix than with the argmax.** Its weaker seeds learned a weaker step even when handed the true node, and their soft outputs never sharpened.
+- **The failed seed of H on its own argmax learned a rule that fits all of stage 1 without a general hop.** Handed x, it outputs x's successor; handed anything else, it outputs a listed target. At depth 1 every holding step's answer can be predicted from x. Lesson: without teacher forcing, stage 1 should mix depths 1 and 2.
+- **Stage A's chain of thought stops by length,** on correct path nodes, after about the number of steps it was trained on. s0 and s2 stop past depth 4. s1 solves depths 5–7 (0.92 / 0.72 / 0.89) and stops after about 7 nodes. H walks to depth 12.
+
+### Interpretation
+
+- **The handoff format made the step repeatable; the frozen context alone did not.** A token embedding handed over at every iteration, over a fixed context, is a Markov step: there is no clock, and the target is a fixed point.
+- **Teacher forcing buys reliability.** Training on its own outputs, hard or soft, reached H's quality in one seed of three.
+- **Halting by state extrapolates; halting by length doesn't.** H holds the target as a fixed point; chain of thought learns to stop after a number of steps. That holds in this setting, where chain of thought got no help with length generalization.
+
+## 8. Branching 2: keeping two candidates
+
+### Design
+
+- **The fork:** one branch point at the start.
+  - One branch leads to the target at depth d.
+  - The other is a dead end of length ℓ, uniform on 1 … d−1, ending in ⊥.
+  - The true frontier holds two nodes until the dead end ends, then one.
+- **No backward route:** the target list can't see the edges.
+- **Edge budget:** covers depths up to 8.
+- **Conditions,** 3 seeds each:
+  - **H-TF:** teacher-forced on the path node, so it has to commit at the fork.
+  - **S-TF:** teacher-forced on the even mix of the true frontier, with the uniform distribution over the frontier as the per-iteration target.
+  - **Chain of thought:** writes a depth-first trace with ⊥ at dead ends.
+
+### Results
+
+| condition | accuracy at d = 4 | at d = 8 | serial steps at d = 4 |
+|---|---|---|---|
+| H-TF (commits) | 0.65–0.67 | 0.59–0.60 | 5 iterations |
+| S-TF, own handoff (first run) | 0.59 | 0.54–0.55 | 5 iterations |
+| S-TF, snapped handoff (resumed) | 0.90–0.92 | 0.77–0.78 | 5 iterations |
+| chain of thought | 0.94–0.96 | ≤ 0.003 (s0, s1); 0.26 (s2) | 10.6–10.8 tokens |
+
+- **H looks one hop ahead and guesses otherwise.** Its accuracy tracks the audit's one-hop heuristic, within about 0.02. H-TF never passed stage 3, so it never trained at depth 4.
+- **S-TF's first run stopped at depth 2.** Teacher-forced it was near perfect. Running on its own outputs, it failed at the hop where the dead end ends.
+- **The diagnostic suggests why:**
+  - Per sample, S's split is far from even: the path's share is below 0.3 in about 20% of samples and above 0.7 in another 20%.
+  - The lookup amplifies the imbalance: in core layer 1, the path edge's share of attention rises 1.36–1.43 times as fast as the path's share in the mix.
+  - A reading, not tested: when the mix leans to the dead end, the lookup mostly retrieves the dead end's ⊥, and the path is lost.
+- **Snapping repairs depth 2.** The snapped handoff is the even mix over the nodes with readout probability ≥ τ. It scores 0.97–0.98 at τ = 0.1, against 0.98–0.99 with the exact teacher mix. τ = 0.1 was chosen after these results; at 0.2, the snapped support drops a true frontier node in about 20% of samples.
+- **Resumed from depth 2 with snapping in the checks and at inference,** with training unchanged, all three seeds passed depths 3 and 4 in 1,000–3,000 steps each.
+  - **Beyond depth 4,** accuracy falls by about 0.03 per depth.
+  - **Support match is lowest while the dead end is open** (0.66–0.69 on two-node hops at d = 8). Some mismatches do no harm, such as dropping the dead-end node.
+
+### Interpretation
+
+- **The first positive evidence for keeping several candidates.** Carrying both branches and snapping to the set beats committing from depth 3 on:
+  - 0.95–0.96 vs 0.77–0.78 at depth 3, where both trained;
+  - 0.90–0.92 vs 0.65–0.67 at depth 4;
+  - 0.775 vs 0.596 at depth 8 (seed means).
+
+  It uses the same d+1 iterations and no backtracking. At depth 2, committing is slightly better (0.997–0.999 vs 0.990–0.997).
+- **Against chain of thought:**
+  - **At the trained depths:** similar accuracy (0.90–0.92 vs 0.94–0.96 at depth 4) in about half the steps, and each step is shorter (3 layers per iteration including the readout, against 4 per token).
+  - **Beyond the trained depths:** the loop degrades gradually, while chain of thought collapses.
+- **What made it work:** the step's inference input was made to match its training input, a balanced set, by snapping. The snap is a hand-designed set projection; the clean version is a dedicated feedback block (section 9).
+- **Caveats:**
+  - one branch point, so a frontier of at most two nodes;
+  - τ chosen after the fact;
+  - narrow margins at the stage checks (0.90–0.92);
+  - the first run's 30k steps at depth 2 before the resume, which make training costs hard to compare;
+  - H-TF never trained at depth 4, while the resumed S did; depth 3 is the fair comparison point;
+  - no length-generalization help for chain of thought.
+
+## 9. Open questions and next steps
+
+- **LATER: a dedicated feedback block.** The handoff now goes through the coda and head, whose softmax over the vocabulary exists only because they are the model's output stage. A dedicated block could:
+  - decode to a learned codebook, keeping a fixed alphabet without requiring states that have token names;
+  - keep the fed-back state separate from the answer readout, as TRM separates z from y;
+  - use slots, one vector per candidate, so that no lookup sees a blend.
+
+  Teacher forcing stays possible whenever the true intermediate state is known: an encoder of that state gives the target code. To revisit once branching 2 is settled.
+- **More branch points:** a frontier larger than two nodes, to see whether lookups on blends and snapping to sets scale.
+- **Cost at branching 2:** the snapped loop against chain of thought's search, using the stage A harness.
 - **Stage B of the cost comparison:** fresh latent seeds, only if a question needs them.
 
 **Other open directions:**
-- **TRM's recipe on the walk task:** supervision at every step from detached states, plus a separate answer state. It's the closest existing recipe to "the same step from any start", and it would also settle the H/L question.
-- **Gates and norm control at each iteration boundary, as in the loopedqwen adapter.** A gated layer can write almost nothing, which makes holding a natural state. This is a small architectural test of holding and stationarity.
+- **LATER: a less enforced way to get a repeatable step.** The handoff plus teacher forcing works because we dictate the internal algorithm: the format of the state, and the correct state at every hop. That shows a loop can carry out a repeatable latent step when it is shown one. It doesn't show that a loop finds one. This is not the same as learning without traces: traces could still supervise what the model outputs, while the internal format is left free. The candidates are inductive biases rather than dictated states:
+  - a capacity-limited or discrete bottleneck between iterations, or noise in the feedback;
+  - training from the model's own states at random iteration counts;
+  - staged relaxation from a teacher-forced model.
+
+  To return to after the current threads.
+- **TRM's recipe:** supervision at every step from detached states, plus a separate answer state. For the walk, the handoff with teacher forcing does this job more directly. It matters again when the working state has no token name, or when every position must keep being refined in parallel, as in Sudoku, where a frozen context doesn't apply. It is also a natural candidate for the less enforced route above.
+- **Gates and norm control at each iteration boundary, as in the loopedqwen adapter.** A gated layer can write almost nothing, which makes holding a natural state, and norm control removes size as a clock. For the walk the handoff covers both; they matter again for a latent working state.
 - **Halting per input or per token.** Random-length training is its prerequisite.
 - **Reverse edge order without the mask.** Every edge then sees the edges after it in its chain, so the model can jump to the chain's end in about log d iterations. With self-loops, that step is the same every time.
 - **A bidirectional prompt (prefix-LM).** It brings back flood fill across positions, but moves away from causal LLMs.

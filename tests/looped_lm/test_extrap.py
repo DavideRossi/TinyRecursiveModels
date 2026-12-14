@@ -18,7 +18,7 @@ from looped_lm.dataset_generation.vocab import ASK, TARGETS, VOCAB  # noqa: E402
 from looped_lm.extrap import audit as ex_audit  # noqa: E402
 from looped_lm.extrap import edge_order as ex_order  # noqa: E402
 from looped_lm.extrap import grid as ex_grid  # noqa: E402
-from looped_lm.extrap.data import (ExtrapData, attention_mask, encode, eval_set, n_for_step, n_range,  # noqa: E402
+from looped_lm.extrap.data import (ExtrapData, attention_mask, encode, eval_set, isolation, n_for_step, n_range,  # noqa: E402
                                    train_batch)
 from looped_lm.extrap.train_extrap import (ExtrapTrainConfig, after_check, answer_loss, parse_args,  # noqa: E402
                                            stage_entry, train, walk_loss)
@@ -1507,6 +1507,161 @@ def test_eval_snap_resumed_run():
             raise AssertionError(f"accepted {kw}")
         except ValueError:
             pass
+
+
+def _halt_reference(model, s, d, n_max, n_fixed, tau, num_targets, isolate):
+    """halt_diag's halting and path-node counts, from every iteration's decode kept whole, per sample."""
+    from looped_lm.extrap.cot import listed_targets
+    from looped_lm.extrap.frozen import frozen_readout, node_ids, snap_support
+    ids = node_ids(model.config.vocab_size, "cpu")
+    nodes, sups = [], []
+
+    def readout(k, h):
+        nodes.append(ids[model.head(h[:, 0]).float()[:, ids].argmax(-1)])
+        if tau is not None:
+            sups.append(snap_support(model, h[:, :1], tau)[:, 0])
+    model.eval()
+    with torch.no_grad():
+        frozen_readout(model, s["tokens"], s["pos"], n_max, readout, attention_mask(s["tokens"], isolate),
+                       "soft" if tau is not None else "hard", None, snap=tau)
+    targets = listed_targets(s["tokens"], num_targets).tolist()
+    S, t0 = len(s["tokens"]), s["target"][:, 0].tolist()
+    c = dict(acc=0, stopped=0, stop_sum=0, wrong=0, never_wrong=0, fixed=0, oracle=0, kept_all=0)
+    kept = [0] * (d + 1)
+    for i in range(S):
+        cur = []
+        for k in range(n_max):
+            if tau is None:
+                cur.append(int(nodes[k][i]))
+            else:
+                on = ids[sups[k][i]].tolist()
+                cur.append(on[0] if len(on) == 1 and on[0] in targets[i] else None)
+        stop = next((k + 1 for k in range(1, n_max) if cur[k] is not None and cur[k] == cur[k - 1]), 0)
+        ans = cur[stop - 1] if stop else int(nodes[-1][i])
+        c["acc"] += ans == t0[i]
+        c["stopped"] += stop > 0
+        c["stop_sum"] += stop
+        c["wrong"] += stop > 0 and ans != t0[i]
+        c["never_wrong"] += stop == 0 and ans != t0[i]
+        c["fixed"] += int(nodes[n_fixed - 1][i]) == t0[i]
+        c["oracle"] += int(nodes[d][i]) == t0[i]
+        if tau is not None:
+            w = s["walk"][i, 0].tolist()
+            has = [w[min(k, len(w) - 1)] in ids[sups[k][i]].tolist() for k in range(d + 1)]
+            kept = [a + b for a, b in zip(kept, has)]
+            c["kept_all"] += all(has)
+    return c, [x / S for x in kept]
+
+
+def test_halt_set_scripted():
+    """halt_diag.halt_set on scripted decodes (d = 2, n to 6, fixed count 4; the readout's logits put
+    the support's nodes far above the rest): H stops right, on a wrong fixed point, never (wrong at
+    n = 6), never (right at n = 6); the snapped handoff the same four cases, a wrong stop on another
+    listed target and a never-stop on a repeated node that isn't listed; the path node kept and the
+    support's agreement per k, pooled, their product and the joint rate, by hand."""
+    from types import SimpleNamespace
+    from looped_lm.extrap import halt_diag as hd
+    from looped_lm.extrap.frozen import node_ids
+    V = ExtrapData(**B2).vocab_size
+    x, a1, b1, t, t2, z = node_ids(V, "cpu")[:6].tolist()
+    model = SimpleNamespace(head=torch.nn.Identity(), config=SimpleNamespace(vocab_size=V), training=False,
+                            eval=lambda: None, train=lambda was: None)
+    batch = dict(tokens=torch.tensor([[TARGETS, t, t2]] * 4), pos=torch.zeros(4, 1, dtype=torch.long),
+                 target=torch.full((4, 1), t), walk=torch.tensor([[[x, a1, t]]] * 4),
+                 frontier=torch.tensor([[[[x, -1], [a1, b1], [t, -1]]]] * 4))
+    scripts = {"h": [[x, a1, t, t, t, t], [x, a1, z, z, z, z], [x, a1, t, z, t, z], [x, a1, z, t, z, t]],
+               "snap": [[[x], [a1, b1], [t], [t], [t], [t]], [[x], [b1], [t2], [t2], [t2], [t2]],
+                        [[x], [a1], [t], [t, z], [t], [t, z]], [[x], [a1, b1], [z], [z], [z], [z]]]}
+
+    def fake(kind):
+        def run(model, tok, pos, n, readout, mask, handoff, teacher, snap=None):
+            assert handoff == ("soft" if kind == "snap" else "hard") and (snap is not None) == (kind == "snap")
+            for k in range(1, n + 1):
+                h = torch.zeros(len(tok), 1, V)
+                for i, sc in enumerate(scripts[kind]):
+                    on = sc[k - 1] if kind == "snap" else [sc[k - 1]]
+                    for j, node in enumerate(on):
+                        h[i, 0, node] = 20.5 if j == 0 else 20.0  # the first listed is the argmax
+                readout(k, h)
+        return run
+    keep = hd.frozen_readout
+    try:
+        hd.frozen_readout = fake("h")
+        r = hd.halt_set(model, batch, 2, 6, 4, "cpu", False, 2, False)
+        assert (r["acc"], r["stopped"], r["mean_stop"]) == (0.5, 0.5, 4.0), r
+        assert (r["wrong_fixed_point"], r["never"], r["never_wrong"], r["never_right"]) == (0.25, 0.5, 0.25, 0.25)
+        assert (r["acc_fixed"], r["acc_oracle"]) == (0.5, 0.5) and "path_kept" not in r
+        hd.frozen_readout = fake("snap")
+        r = hd.halt_set(model, batch, 2, 6, 4, "cpu", False, 2, False, tau=0.1)
+        assert (r["acc"], r["stopped"], r["mean_stop"]) == (0.5, 0.5, 4.0), r
+        assert (r["wrong_fixed_point"], r["never_wrong"], r["never_right"]) == (0.25, 0.25, 0.25)
+        assert (r["acc_fixed"], r["acc_oracle"]) == (0.5, 0.5)
+        assert r["path_kept"] == [1.0, 0.75, 0.5] and r["support_eq"] == [1.0, 0.5, 0.5] and r["open"] == [0, 4, 0]
+        assert (r["path_kept_open"], r["support_eq_open"], r["path_kept_closed"], r["support_eq_closed"]) == \
+            (0.75, 0.5, 0.75, 0.75)
+        assert abs(r["path_kept_product"] - 0.375) < 1e-12 and r["path_kept_all"] == 0.5
+    finally:
+        hd.frozen_readout = keep
+
+
+def test_halt_diag():
+    """halt_diag.py: on a tiny b = 1 H run and a tiny branching-2 S run with eval_snap, the halting
+    counts (accuracy, stopped, stopping iteration, wrong fixed points, never stopped), the accuracy at
+    the fixed and the oracle count and the path node kept per k match a per-sample reference over the
+    whole decode; the snapped support's agreement equals branch_diag's; kept >= equal at every k; the
+    errors and the accuracy sum to 1; the grid's readout at n = d + 1 equals the grid's; the report
+    prints; refused runs."""
+    import contextlib
+    import io
+    from looped_lm.extrap import branch_diag as bd
+    from looped_lm.extrap import halt_diag as hd
+    with tempfile.TemporaryDirectory() as d:
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="hard", stages="1,2", n_offset=1, self_loops=True, edge_isolation=True,
+                          walk_supervision=True, frozen_context=True, handoff="hard", grid_depth_max=3), tiny_cfg())
+            data2 = ExtrapData(edges=72, num_targets=8, **B2)
+            base = dict(edges=72, grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
+                        walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier", **B2)
+            train(run_cfg(d, run_name="snap", stages="1,2", eval_snap=0.1, **base), tiny_cfg(vocab_size=data2.vocab_size))
+        out = os.path.join(d, "halt.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            hd.main(["--h", os.path.join(d, "hard"), "--snap", os.path.join(d, "snap"), "--samples", "12",
+                     "--device", "cpu", "--out", out])
+        res = json.load(open(out))
+        assert res["complete"] and [r["kind"] for r in res["runs"]] == ["h", "snap"]
+        for r in res["runs"]:
+            rd = r["run"]
+            model, t, data, _ = ex_grid.load_run(rd)
+            g = json.load(open(os.path.join(rd, "grid.json")))
+            assert r["n_fixed"] == 5 and r["n_max"] == g["n_max"] and set(r["per_depth"]) == set(g["first"])
+            for ds, x in r["per_depth"].items():
+                dd = int(ds)
+                s = eval_set(data, dd, 12)
+                c, kept = _halt_reference(model, s, dd, r["n_max"], r["n_fixed"], r["tau"], data.num_targets,
+                                          isolation(t))
+                S = 12
+                assert x["acc"] == c["acc"] / S and x["stopped"] == c["stopped"] / S, (rd, dd, x, c)
+                assert x["mean_stop"] == (c["stop_sum"] / c["stopped"] if c["stopped"] else None)
+                assert x["wrong_fixed_point"] == c["wrong"] / S and x["never_wrong"] == c["never_wrong"] / S
+                assert abs(x["acc"] + x["wrong_fixed_point"] + x["never_wrong"] - 1) < 1e-9
+                assert x["acc_fixed"] == c["fixed"] / S and x["acc_oracle"] == c["oracle"] / S
+                if r["kind"] == "snap":
+                    assert x["path_kept"] == kept and x["path_kept_all"] == c["kept_all"] / S
+                    sd = bd.read_set(model, s, dd, r["n_max"], "cpu", False, 8, "targets", "snap", 0.1)
+                    assert x["support_eq"] == sd["support_eq"][:dd + 1]
+                    assert x["grid_oracle"] == sd["first"][dd]
+                    assert all(k >= e for k, e in zip(x["path_kept"], x["support_eq"]))
+                    assert abs(x["path_kept_product"] - float(torch.tensor(kept, dtype=torch.float64).prod())) < 1e-9
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            hd.main(["--out", out, "--report"])
+        assert "halting by fixed point" in rep.getvalue() and "product of kept" in rep.getvalue()
+        for kind, rd in (("h", "snap"), ("snap", "hard")):
+            try:
+                hd.diagnose(os.path.join(d, rd), kind, "cpu", samples=4)
+                raise AssertionError(f"accepted {kind} {rd}")
+            except ValueError:
+                pass
+
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
