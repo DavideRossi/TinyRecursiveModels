@@ -59,8 +59,12 @@ Halting by fixed point, and the path node in the snapped support (no training):
   support match does not.
 
 More forks (fork trees: forks along the path and decoy forks in the dead ends, frontiers of up to
-four nodes; S-TF snapped and chain of thought): the shortcut audit passed; step 0 done (the
-prediction: d = 4 at 0.865–0.883, d = 8 at 0.665–0.680); the runs planned, not run.
+four nodes; S-TF snapped and chain of thought):
+- **Wider frontiers cost more per hop** (3 of 3). At d = 4, the hop after the fork at x keeps the
+  path node at 0.904 into two nodes, 0.670 into three and 0.529 into four (pooled).
+- **S-TF misses the single-fork prediction** by 0.18–0.19 at d = 4 and 0.07–0.09 at d = 8. Its
+  accuracy at n = d + 1 is 0.68–0.69 at d = 4 and 0.59–0.61 at d = 8. No tilt toward either child.
+- **Chain of thought** is 0.66–0.84 at d = 4 and at most 0.035 from d = 5 (it stops by length).
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -2177,7 +2181,7 @@ last hop.
   - The exact pools need per-sample counts by hop type: a small addition to `halt_diag.py` and
     a 2-minute rerun (not done).
 
-## More forks: wider frontiers (planned, not run)
+## More forks: wider frontiers (wider costs more, 3 of 3)
 
 **Question:** with forks along the path and in the dead ends, the frontier holds up to four nodes.
 Does the snapped loop pay per hop for the wider frontier, or only for its forks, as measured at one
@@ -2454,6 +2458,104 @@ python -m looped_lm.extrap.grid report checkpoints/extrap/b2_mf_{stf,cot}_s{0,1,
 ```
 
 The prediction's numbers are written in from step 0 before step 2 is submitted.
+
+### Result
+
+All 6 runs completed 12,000 steps (stages 3 and 4, 6,000 each). Seed 0's runs logged 93 ms (S-TF)
+and 38 ms (chain of thought) per step, seeds 1–2 171–172 and 75.5 ms (the bench: 180 and 75.5).
+
+**The checks** (logged, not gating; the lowest over depths and counts):
+
+| run | stage 3, end | stage 4: d = 4 over its 6,000 steps (every 1,000) | stage 4, end |
+|---|---|---|---|
+| S-TF s0 | 0.931 | 0.641, 0.670, 0.686, 0.703, 0.692, 0.700 | 0.708 |
+| S-TF s1 | 0.923 | 0.643, 0.634, 0.668, 0.655, 0.655, 0.686 | 0.678 |
+| S-TF s2 | 0.899 | 0.616, 0.641, 0.652, 0.639, 0.661, 0.688 | 0.688 |
+| CoT s0 | 0.962 | 0.781, 0.812, 0.790, 0.823, 0.842, 0.836 | 0.661 |
+| CoT s1 | 0.979 | 0.740, 0.786, 0.797, 0.817, 0.827, 0.809 | 0.830 |
+| CoT s2 | 0.985 | 0.700, 0.814, 0.706, 0.702, 0.770, 0.845 | 0.841 |
+
+S-TF's d = 4 was still rising slowly at the end of the budget.
+
+**Primary: survival per hop by width** (`halt_diag_mf.json`, 4,000 samples per depth). The cell:
+d = 4, the hop after the fork at x (k = 3), from the blend {a_1, c_1}. Survival (hops), and the
+path node's mean probability:
+
+| width of F_2 | s0 | s1 | s2 | pooled | path node's probability, pooled |
+|---|---|---|---|---|---|
+| 1 | 0.998 (448) | 0.996 (450) | 1.000 (450) | 0.998 (1,348) | 0.971 |
+| 2 | 0.908 (1,060) | 0.892 (1,055) | 0.911 (1,049) | 0.904 (3,164) | 0.452 |
+| 3 | 0.671 (1,103) | 0.679 (1,108) | 0.659 (1,104) | 0.670 (3,315) | 0.454 |
+| 4 | 0.543 (1,363) | 0.515 (1,359) | 0.527 (1,365) | 0.529 (4,087) | 0.177 |
+
+- **Width 3 against width 2:** −0.237 / −0.213 / −0.252, pooled −0.234.
+- **Width 4 against width 2:** −0.365 / −0.377 / −0.384, pooled −0.375.
+- **Wider frontiers cost more per hop:** both are below width 2 by far more than 0.03, in all 3 seeds.
+- **The path node's mean probability** at width 3 equals width 2's (0.454 against 0.452; the even
+  mix would give 1/3 and 1/2). At width 4 it is 0.177 (even: 1/4).
+- Width 1 here: S2 with ℓ = 1 (the dead end ended at depth 1).
+
+**Secondary: by type and width, pooled over depths** (seeds 0 / 1 / 2):
+
+| depths | type | width 2 | width 3 | width 4 |
+|---|---|---|---|---|
+| 1–4 | after | 0.917 / 0.904 / 0.910 | 0.694 / 0.708 / 0.696 | 0.553 / 0.525 / 0.542 |
+| 1–4 | multi | 0.941 / 0.938 / 0.947 | 0.912 / 0.952 / 0.980 (146–149 hops) | — |
+| 5–8 | after | 0.904 / 0.890 / 0.902 | 0.676 / 0.673 / 0.660 | 0.563 / 0.560 / 0.563 |
+| 5–8 | multi | 0.960 / 0.955 / 0.957 | 0.964 / 0.965 / 0.968 | 0.954 / 0.959 / 0.969 |
+
+- **The cost is at the hop after a path fork.** The other hops reading three or four nodes (multi,
+  including those after a decoy fork) survive as well as those reading two: 0.954–0.969 at d = 5–8.
+- k2 (x's two children): 0.988–0.996 at every depth; one-node hops 0.996–0.999.
+- **Not separable from the JSON:** within the after hops of width 3, whether the path node has a
+  sibling (the path's child forked) or the dead child forked. The counts are by width, not by side.
+
+**Secondary: the prediction against the accuracy at n = d + 1** (seeds 0 / 1 / 2; `halt_diag`'s
+decoded node, 4,000 samples):
+
+| d | accuracy | prediction (step 0) | accuracy − prediction | halting by fixed point |
+|---|---|---|---|---|
+| 1–2 | 1.000 | 1.000 at d = 1, — at d = 2 | | 1.000 |
+| 3 | 0.958 / 0.946 / 0.943 | 0.943 / 0.938 / 0.951 | +0.015 / +0.008 / −0.008 | 0.963 / 0.950 / 0.951 |
+| 4 | 0.690 / 0.681 / 0.684 | 0.883 / 0.865 / 0.872 | −0.193 / −0.183 / −0.188 | 0.702 / 0.701 / 0.707 |
+| 5 | 0.669 / 0.646 / 0.638 | 0.805 / 0.794 / 0.804 | −0.136 / −0.148 / −0.166 | 0.684 / 0.663 / 0.661 |
+| 6 | 0.631 / 0.618 / 0.624 | 0.768 / 0.754 / 0.738 | −0.137 / −0.136 / −0.114 | 0.645 / 0.638 / 0.647 |
+| 7 | 0.618 / 0.613 / 0.606 | 0.713 / 0.694 / 0.674 | −0.095 / −0.081 / −0.068 | 0.635 / 0.629 / 0.627 |
+| 8 | 0.611 / 0.590 / 0.589 | 0.680 / 0.665 / 0.674 | −0.069 / −0.075 / −0.085 | 0.622 / 0.609 / 0.612 |
+
+- **More than 0.05 below the prediction at every d ≥ 4,** in all 3 seeds. d = 3 (the single-fork
+  task) is within 0.015.
+- **Halting by fixed point** is above the oracle count: 0.004–0.008 at d = 3, 0.011–0.023 from
+  d = 4. Its errors are mostly
+  wrong fixed points (0.27–0.35 of the samples at d ≥ 4), never stopped 0.02–0.05.
+- **Against H:** above both committing baselines at every depth (d = 4: H 0.514, H + fewer outgoing
+  edges 0.556; d = 8: 0.413, 0.486).
+- **The grid** (1,000 samples): snapped 0.678–0.708 at d = 4 and 0.589–0.609 at d = 8; the own soft
+  handoff 0.532–0.559 and 0.471–0.488.
+- **The product of the multi-fork model's own survival per type,** over the shapes, gives
+  0.627–0.641 at d = 4, below its accuracy (0.681–0.690): the pooled rates leave out how width and
+  shape go together.
+
+**S's tilt at fork hops:** none. At d = 4, at the hop reading a path fork's leaf child and forking
+child (1,316 samples per seed):
+- **The handed-over mix:** 0.500 / 0.500, 0.500 / 0.500, 0.499 / 0.501 (leaf / forking).
+- **The leaf child's share of the two probabilities:** 0.498 in each seed. By the path's side:
+  0.494 / 0.502, 0.504 / 0.491, 0.488 / 0.509 (path child the leaf / the forking one). S does not
+  tell the path's child apart at this hop.
+- At d = 5–8 the share is 0.493–0.513 (0.489–0.515 by side).
+
+**Chain of thought** (trace grid, 1,000 samples; seeds 0 / 1 / 2):
+
+| d | answer | exact trace | ended | mean tokens | data's trace |
+|---|---|---|---|---|---|
+| 3 | 0.910 / 0.989 / 0.992 | 0.901 / 0.957 / 0.983 | 0.984–0.995 | 8.12 / 8.44 / 8.40 | 8.42 |
+| 4 | 0.661 / 0.830 / 0.841 | 0.637 / 0.807 / 0.818 | 0.843–0.854 | 11.39 / 12.21 / 12.28 | 13.92 |
+| 5 | 0.008 / 0.003 / 0.013 | ≤ 0.006 | 0.967–0.979 | 11.00–11.04 | 17.59 |
+| 8 | 0.018 / 0.017 / 0.026 | ≤ 0.004 | 0.784–0.978 | 11.45–17.98 | 26.60 |
+
+- **It stops by length** past the trained depth: about 10–18 tokens from d = 5, against 17.6–26.6 in
+  the data, as stage A's and the single-fork chain of thought did.
+- At d = 4 it is below the single-fork chain of thought's 0.937–0.957, after 6,000 steps.
 
 ## Open directions
 
