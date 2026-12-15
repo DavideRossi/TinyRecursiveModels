@@ -59,8 +59,8 @@ Halting by fixed point, and the path node in the snapped support (no training):
   support match does not.
 
 More forks (fork trees: forks along the path and decoy forks in the dead ends, frontiers of up to
-four nodes; S-TF snapped and chain of thought): the shortcut audit passed; step 0 and the runs
-planned, not run.
+four nodes; S-TF snapped and chain of thought): the shortcut audit passed; step 0 done (the
+prediction: d = 4 at 0.865–0.883, d = 8 at 0.665–0.680); the runs planned, not run.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -2287,11 +2287,33 @@ Exact over the shapes:
   samples per depth): halting by fixed point, survival per hop by type, width and k, the width
   test, the tilt.
 
-### Step 0: the exact single-fork pools (no training)
+### Step 0: the exact single-fork pools (no training; done)
 
 `halt_diag.py` counts per sample, at each hop k, kept at k − 1 and kept at k, by hop type (k2,
 after, multi, one), k and width; k = 2 is its own type (0.993–1.000 at one fork, it would bias the
-multi pool). Rerun on `b2_stfsnap_s0`–`_s2`, 4,000 samples per depth.
+multi pool). Rerun on `b2_stfsnap_s0`–`_s2`, 4,000 samples per depth, n to 36
+(`halt_diag_pools.json`, L40S).
+
+**Survival per hop, P(kept at k | kept at k − 1), by type** (the range over the 3 seeds; at one
+fork every multi hop reads two nodes):
+
+| d | k2 | after | multi | one |
+|---|---|---|---|---|
+| 1 | | | | 1.000 |
+| 2 | 0.997–0.998 | 0.998 | | |
+| 3 | 0.997 | 0.943–0.956 | | 0.998–0.999 |
+| 4 | 0.996–0.998 | 0.926–0.936 | 0.905–0.920 | 0.997–0.998 |
+| 5 | 0.997–0.999 | 0.912–0.923 | 0.903–0.909 | 0.997–0.999 |
+| 6 | 0.996–0.998 | 0.912–0.919 | 0.903–0.918 | 0.998 |
+| 7 | 0.994–0.998 | 0.899–0.909 | 0.903–0.918 | 0.997–0.998 |
+| 8 | 0.993–0.998 | 0.909–0.912 | 0.913–0.918 | 0.998 |
+
+- Pooled over depths, per seed: k2 0.996–0.998, after 0.931–0.935, multi 0.908–0.916, one 0.998.
+- Returns (not kept at k − 1, kept at k): at most 0.0022 of the hops.
+- The estimate in "Halting by fixed point" (two-node hops 0.897–0.911, one-node 1.004–1.012, from
+  ratios of kept rates) is replaced by these counts: the one-node hops are 0.997–0.999, not above 1.
+- At 4,000 samples the single-fork accuracy at n = d + 1 is 0.909 / 0.897 / 0.897 at d = 4 (1,000
+  samples: 0.914 / 0.907 / 0.902).
 
 ### Tests, stated before running
 
@@ -2313,8 +2335,27 @@ against the product of its single-fork survival per hop type (step 0, the same d
 the fork-tree hops and averaged exactly over the shapes (`halt_diag.fork_tree_prediction`).
 - **More than 0.05 below it:** forks along the path and wider frontiers cost more than their hops
   did at one fork.
-- **Numbers** (seeds 0 / 1 / 2): written in from step 0 before the runs. Provisionally, on the
-  single-fork grid's ratios, d = 4 near 0.82.
+- **Numbers** (seeds 0 / 1 / 2), from step 0, next to the single-fork model's own accuracy on its
+  own task:
+
+  | d | prediction | single-fork accuracy, n = d + 1 |
+  |---|---|---|
+  | 1 | 1.000 / 1.000 / 1.000 | 1.000 / 1.000 / 1.000 |
+  | 2 | — | 0.995 / 0.996 / 0.994 |
+  | 3 | 0.943 / 0.938 / 0.951 | 0.942 / 0.939 / 0.952 |
+  | 4 | 0.883 / 0.865 / 0.872 | 0.909 / 0.897 / 0.897 |
+  | 5 | 0.805 / 0.794 / 0.804 | 0.857 / 0.858 / 0.857 |
+  | 6 | 0.768 / 0.754 / 0.738 | 0.838 / 0.831 / 0.811 |
+  | 7 | 0.713 / 0.694 / 0.674 | 0.797 / 0.785 / 0.763 |
+  | 8 | 0.680 / 0.665 / 0.674 | 0.773 / 0.766 / 0.768 |
+
+  - **d = 2 has none:** on fork trees it is a chain (one-node hops only), a hop type the
+    single-fork task at d = 2 doesn't have. At the other depths one-node hops survive at
+    0.997–1.000, so the chain costs little; not filled in.
+  - **d = 3 is the single-fork task** (S2, one fork at x), so the prediction and the accuracy agree
+    to 0.002 per seed.
+  - **The prediction at d = 4 is 0.865–0.883,** below the 0.9 threshold (hence no gate). The earlier
+    provisional 0.82 was for the old shapes (forks at x, a_1, a_2).
 
 **S's tilt at fork hops:** at the hop reading a path fork's leaf child and forking child (S3's fork
 at x, S4c's first two; d ≥ 4), the mean weight of each in the handed-over (snapped) mix, the mean probability of
