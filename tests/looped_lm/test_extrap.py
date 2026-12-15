@@ -344,7 +344,7 @@ def test_training_runs_resumes_and_writes_the_grid():
     stage_budget runs every stage to stage_steps whatever the checks (logged at every interval),
     and refuses a budget that isn't a positive multiple of check_interval; extend_steps resumes a
     completed budget run with its last stage longer (the finished result and stage checkpoint kept
-    under their step), once, and needs stage_budget."""
+    under their step), once per total (a larger total extends it again), and needs stage_budget."""
     with tempfile.TemporaryDirectory() as d:
         mc = tiny_cfg()
         res = train(run_cfg(d), mc)
@@ -410,6 +410,16 @@ def test_training_runs_resumes_and_writes_the_grid():
         checks = [json.loads(l)["step"] for l in open(os.path.join(rd, "metrics.jsonl")) if "check/value" in l]
         assert checks == [2, 4, 6, 8, 10, 12]
         assert train(run_cfg(d, **ext), mc)["end_step"] == 12  # done: not extended twice
+        # a second extension: extend_steps is the total, so 8 adds 4 more; the 12-step run kept
+        w12 = torch.load(os.path.join(rd, "ckpt_stage1.pt"), weights_only=False)["model"]
+        res = train(run_cfg(d, **dict(ext, extend_steps=8)), mc)
+        assert res["end_step"] == 16 and res["stages"][1]["extended_from"] == 12, res
+        assert json.load(open(os.path.join(rd, "result_step12.json")))["end_step"] == 12
+        assert json.load(open(os.path.join(rd, "result_step8.json")))["end_step"] == 8
+        w = torch.load(os.path.join(rd, "ckpt_step12.pt"), weights_only=False)["model"]
+        assert all(torch.equal(w[k], w12[k]) for k in w12)
+        checks = [json.loads(l)["step"] for l in open(os.path.join(rd, "metrics.jsonl")) if "check/value" in l]
+        assert checks == [2, 4, 6, 8, 10, 12, 14, 16]
         try:
             train(run_cfg(d, run_name="budget0.0", extend_steps=4), mc)
             raise AssertionError("accepted extend_steps without stage_budget")

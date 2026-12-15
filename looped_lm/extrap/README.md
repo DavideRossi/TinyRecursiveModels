@@ -2706,6 +2706,62 @@ width 2 (neither / 2) narrowed from 0.688 to 0.519.
   20,000, then 0.714–0.777 to the end (0.752 / 0.732 / 0.723 at 24,000). The rise slows over the
   last 4,000 steps; the checks are too noisy to tell whether it stopped.
 
+### Another 12,000 steps: still learning or a plateau (planned, not run)
+
+Stage 4 of the three S-TF runs extended by another 12,000 steps, to 36,000, with the same settings
+(`--extend_steps 24000`: the total extension, so 12,000 more). The 24,000-step checkpoint is kept as
+`ckpt_step24000.pt`. Then, at 36,000 steps:
+- the primary cell (`halt_diag`, 4,000 samples);
+- the split (`halt_diag --split`, 16,000 samples at d = 4);
+- the probability on F_2 by side and width (from the split).
+
+**The reading, stated before the results** (pooled over the seeds, against 24,000 steps):
+- **The two measures:**
+  - the path side's a_2 kept rate at width 3 (split; 0.455 at 24,000 steps);
+  - the width-4 primary cell (0.575).
+- **Still learning:** either measure rises by more than 0.10.
+- **Plateau:** both within 0.05 of their 24,000-step values, and each still at least 0.15 below
+  width 2:
+  - the path side against width 2 with neither side forking, in the split (0.974 at 24,000; gap
+    0.519);
+  - the width-4 cell against the width-2 cell (0.961; gap 0.386).
+
+  Read as a capacity limit of a single blended vector at this size. Slots (the LATER feedback block,
+  option c: one vector per candidate) become the next step.
+- **In between:** reported as such.
+
+**Cost:** the extension about 45–60 minutes per run; `halt_diag` about 20–40 minutes; the split about
+5–15 minutes. About 3–4 GPU-h.
+
+**Commands:**
+
+```bash
+# 0. keep the 24,000-step weights readable (login node; the extension also copies them when it starts)
+for s in 0 1 2; do
+    cp checkpoints/extrap/b2_mf_stf_s$s/ckpt_stage1.pt checkpoints/extrap/b2_mf_stf_s$s/ckpt_step24000.pt
+done
+MF="--preset pilot --branching 2 --fork_tree true --dead_end_shorter true --dead_end_terminals true --edges 248 \
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true --stages 3,4 \
+    --stage_budget true --stage_steps 6000"
+# 1. stage 4 extended to 36,000 steps (resumed in place; --init_from is ignored on resume)
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_stf_x2_s$s --time=03:00:00 slurm/extrap.sbatch train_extrap $MF \
+        --run_name b2_mf_stf_s$s --seed $s --walk_supervision true --walk_target frontier \
+        --frozen_context true --handoff soft --eval_snap 0.1 \
+        --init_from checkpoints/extrap/b2_stfsnap_s$s/ckpt_latest.pt --extend_steps 24000
+done
+# 2. after the extensions: the primary cell and the split at 36,000 steps
+sbatch -p "${PART:-l40s}" -J extrap_halt_diag_mf_x2 --time=02:00:00 slurm/extrap.sbatch halt_diag \
+    --snap checkpoints/extrap/b2_mf_stf_s0 checkpoints/extrap/b2_mf_stf_s1 checkpoints/extrap/b2_mf_stf_s2 \
+    --samples 4000 --out checkpoints/extrap/halt_diag_mf_x2.json
+sbatch -p "${PART:-l40s}" -J extrap_halt_split_x2 --time=01:00:00 slurm/extrap.sbatch halt_diag --split \
+    --snap checkpoints/extrap/b2_mf_stf_s0 checkpoints/extrap/b2_mf_stf_s1 checkpoints/extrap/b2_mf_stf_s2 \
+    --samples 16000 --out checkpoints/extrap/halt_diag_split_x2.json
+```
+
+The 24,000-step run stays on the cluster as `result_step24000.json`, `grid_step24000.json`,
+`ckpt_step24000.pt`.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.

@@ -30,7 +30,8 @@ true: a fixed budget instead, every stage runs exactly stage_steps steps (a mult
 check_interval); the checks are logged and don't gate; at the budget's end the stage ends (reason
 "budget", with whether its last check reached the threshold) and the next begins; the run completes
 after the last. --extend_steps N (with stage_budget): a completed run resumed from its checkpoint
-(weights, optimizer, step, data stream) with its last stage's budget extended by N steps; its
+(weights, optimizer, step, data stream) with its last stage's budget extended by N steps in all
+(N is the total: a run extended by 12000 is extended again by 24000, not 12000); its
 result.json and grid.json are kept as result_step<S>.json and grid_step<S>.json (S: the step it
 had completed at), and the last stage's checkpoint ckpt_stage<K>.pt copied to ckpt_step<S>.pt. The model is the
 looped LM with linear injection (prelude 1, core 2, coda 1 by default), its n_loops set to the
@@ -125,7 +126,7 @@ class ExtrapTrainConfig:
     grad_clip: float = 1.0
     stage_steps: int = 30000             # a stage still short of the threshold after this many steps fails the run
     stage_budget: bool = False           # every stage runs exactly stage_steps steps; checks logged, not gating
-    extend_steps: int = 0                # stage_budget: resume a completed run, its last stage extended by this many
+    extend_steps: int = 0                # stage_budget: resume a completed run, its last stage extended by this many in all
     check_interval: int = 500
     check_samples: int = 1000
     threshold: float = 0.9
