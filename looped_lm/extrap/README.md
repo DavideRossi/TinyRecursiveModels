@@ -65,6 +65,10 @@ four nodes; S-TF snapped and chain of thought):
 - **S-TF misses the single-fork prediction** by 0.18–0.19 at d = 4 and 0.07–0.09 at d = 8. Its
   accuracy at n = d + 1 is 0.68–0.69 at d = 4 and 0.59–0.61 at d = 8. No tilt toward either child.
 - **Chain of thought** is 0.66–0.84 at d = 4 and at most 0.035 from d = 5 (it stops by length).
+- **By side, the width-3 cost is all where the path node has a sibling:** kept 0.231, with neither
+  of the two kept in 0.619; it is not one successor per branching component. **12,000 more steps**
+  raise it to 0.455 (too little training, by the stated reading), the cell to 0.961 / 0.765 / 0.575,
+  and accuracy at n = d + 1 by 0.05–0.08 (d = 8: within 0.01 of the prediction).
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -2558,7 +2562,7 @@ child (1,316 samples per seed):
 - At d = 4 it is below the single-fork chain of thought's 0.937–0.957, after 6,000 steps.
 
 
-### Follow-ups: the cell by side, and more training (planned, not run)
+### Follow-ups: the cell by side, and more training (no single successor; too little training)
 
 **(1) The primary cell by side** (no training; `halt_diag --split`, the 12,000-step checkpoints,
 16,000 samples at d = 4). The hop after the fork at x (k = 3) by which of x's children fork:
@@ -2623,6 +2627,85 @@ sbatch -p "${PART:-l40s}" -J extrap_halt_split_x --time=01:00:00 slurm/extrap.sb
 
 The finished 12,000-step run stays on the cluster: `result_step12000.json`, `grid_step12000.json`,
 `ckpt_step12000.pt`.
+
+**Result.** All three extensions reopened at step 12,000 and completed at 24,000. 16,000 samples at
+d = 4 per seed; the counts below are pooled over the seeds (`of`: a_1 kept at k = 2).
+
+**(1) The cell by side** (kept rates, pooled, seeds 0 / 1 / 2 in brackets):
+
+| side / width | step | of | a_2 kept | sibling only | both | neither | p(a_2) / p(sibling) / p(rest of F_2) |
+|---|---|---|---|---|---|---|---|
+| neither / 2 | 12,000 | 10,331 | 0.919 [0.927 / 0.911 / 0.919] | — | — | — | 0.464 / — / 0.453 |
+| path / 2 (ℓ = 1) | 12,000 | 2,596 | 0.830 [0.843 / 0.803 / 0.843] | 0.159 | 0.688 | 0.011 | 0.439 / 0.449 / — |
+| dead / 3 | 12,000 | 8,092 | 0.976 [0.977 / 0.973 / 0.978] | — | — | — | 0.709 / — / 0.153 |
+| **path / 3** | 12,000 | 5,211 | **0.231** [0.251 / 0.229 / 0.214] | 0.149 | 0.072 | 0.619 | 0.080 / 0.077 / 0.706 |
+| both / 4 | 12,000 | 15,871 | 0.517 [0.522 / 0.508 / 0.520] | 0.269 | 0.253 | 0.214 | 0.174 / 0.176 / 0.344 |
+| neither / 2 | 24,000 | 10,374 | 0.974 [0.979 / 0.970 / 0.973] | — | — | — | 0.477 / — / 0.472 |
+| path / 2 (ℓ = 1) | 24,000 | 2,618 | 0.911 [0.924 / 0.900 / 0.907] | 0.085 | 0.833 | 0.004 | 0.460 / 0.458 / — |
+| dead / 3 | 24,000 | 8,137 | 0.978 [0.978 / 0.974 / 0.983] | — | — | — | 0.590 / — / 0.285 |
+| **path / 3** | 24,000 | 5,239 | **0.455** [0.473 / 0.455 / 0.437] | 0.270 | 0.189 | 0.275 | 0.147 / 0.144 / 0.584 |
+| both / 4 | 24,000 | 15,944 | 0.586 [0.609 / 0.560 / 0.590] | 0.252 | 0.338 | 0.162 | 0.190 / 0.191 / 0.380 |
+
+"Sibling only": the sibling kept with a_2 dropped; "neither": neither child of a_1 kept.
+Width 1 (neither / 1) keeps a_2 at 0.995–0.999.
+
+- **"One successor per branching component" is not supported.**
+  - At 12,000 steps, on the path side at width 3, a_2 is kept in 0.231 of the cases, not about half.
+    The sibling is kept instead in 0.195 of the rest (0.149 of all), not most. The most common
+    outcome is that neither child of a_1 is kept (0.619). Both are kept in 0.072.
+  - At 24,000 steps a_2 is kept in 0.455, but the sibling is kept instead in only 0.495 of the rest
+    (0.270 of all), and both are kept in 0.189.
+  - On the dead side a_2 is kept at 0.976 (12,000) and 0.978 (24,000), above the width-2 rate
+    (neither / 2: 0.919 and 0.974).
+- **The width-3 cost of the primary cell is all on the path side.** Pooled over the sides it is
+  0.693 at 12,000 steps, against 0.670 in the 4,000-sample primary cell.
+- **Where the probability goes at width 3:** the child of the non-forking node gets 0.71, and the
+  two children of the forking node 0.08 each (path side) or 0.153 together (dead side), at
+  12,000 steps. The even mix would give 1/3 each. The same split holds whichever of a_1 and c_1
+  forks; a_2 falls under τ = 0.1 when it is one of the two children.
+  - At 24,000 steps: 0.584 against 0.147 / 0.144 (path side), 0.590 against 0.285 (dead side).
+- **No preference between a_2 and its sibling:** the sibling's probability is above a_2's in
+  0.471–0.507 of the cases at widths 2–4, both steps, all seeds.
+- **The probability outside F_2 grows with width:** F_2 holds 0.917 / 0.863 / 0.694 of it at
+  widths 2 / 3 / 4 (12,000 steps; neither / 2, path / 3, both / 4), 0.949 / 0.875 / 0.761 at
+  24,000.
+
+**(2) Training against structure: too little training.** The path side's kept rate at width 3
+rose from 0.231 to 0.455 (+0.224 pooled; +0.222 / +0.226 / +0.223), more than 0.10. The gap to
+width 2 (neither / 2) narrowed from 0.688 to 0.519.
+
+**The primary cell at 24,000 steps** (`halt_diag`, 4,000 samples; seeds 0 / 1 / 2):
+
+| width | 12,000 steps, pooled | 24,000 steps | pooled | path node's probability |
+|---|---|---|---|---|
+| 1 | 0.998 | 0.998 / 0.998 / 0.998 | 0.998 | 0.969 |
+| 2 | 0.904 | 0.969 / 0.954 / 0.961 | 0.961 | 0.472 |
+| 3 | 0.670 | 0.763 / 0.765 / 0.766 | 0.765 | 0.409 |
+| 4 | 0.529 | 0.609 / 0.551 / 0.565 | 0.575 | 0.187 |
+
+- **Wider still costs more:** width 3 −0.206 / −0.189 / −0.195 against width 2 (pooled −0.196;
+  −0.234 at 12,000); width 4 −0.360 / −0.402 / −0.396 (pooled −0.386; −0.375 at 12,000).
+- **By type, pooled over depths:** after hops at d = 5–8 survive at 0.940–0.953 / 0.751–0.773 /
+  0.608–0.629 (widths 2 / 3 / 4); multi hops at 0.933–0.978.
+- **Tilt:** still none; the leaf child's share is 0.498–0.507 at d = 4, 0.494–0.506 at d = 5–8.
+
+**Accuracy at n = d + 1** (decoded node, 4,000 samples; seeds 0 / 1 / 2):
+
+| d | 12,000 steps | 24,000 steps | 24,000 − prediction (step 0) |
+|---|---|---|---|
+| 3 | 0.958 / 0.946 / 0.943 | 0.981 / 0.977 / 0.981 | +0.038 / +0.039 / +0.030 |
+| 4 | 0.690 / 0.681 / 0.684 | 0.751 / 0.727 / 0.740 | −0.132 / −0.138 / −0.132 |
+| 5 | 0.669 / 0.646 / 0.638 | 0.718 / 0.689 / 0.704 | −0.087 / −0.105 / −0.100 |
+| 6 | 0.631 / 0.618 / 0.624 | 0.692 / 0.678 / 0.692 | −0.076 / −0.076 / −0.046 |
+| 7 | 0.618 / 0.613 / 0.606 | 0.684 / 0.657 / 0.677 | −0.029 / −0.037 / +0.003 |
+| 8 | 0.611 / 0.590 / 0.589 | 0.671 / 0.657 / 0.668 | −0.009 / −0.008 / −0.006 |
+
+- **Gains of 0.05–0.08 at every d ≥ 4,** in all 3 seeds. Still more than 0.05 below the prediction
+  at d = 4–5; within 0.01 at d = 8.
+- **The d = 4 check during the extension:** 0.678–0.708 at step 12,000, rising to 0.731–0.770 at
+  20,000, then 0.714–0.777 to the end (0.752 / 0.732 / 0.723 at 24,000). The rise slows over the
+  last 4,000 steps; the checks are too noisy to tell whether it stopped.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
