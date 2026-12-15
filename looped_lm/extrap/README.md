@@ -2557,6 +2557,72 @@ child (1,316 samples per seed):
   the data, as stage A's and the single-fork chain of thought did.
 - At d = 4 it is below the single-fork chain of thought's 0.937–0.957, after 6,000 steps.
 
+
+### Follow-ups: the cell by side, and more training (planned, not run)
+
+**(1) The primary cell by side** (no training; `halt_diag --split`, the 12,000-step checkpoints,
+16,000 samples at d = 4). The hop after the fork at x (k = 3) by which of x's children fork:
+- **width 3, path side:** a_1 forks, so a_2 has a sibling (the other child of a_1); about 450 per
+  4,000 samples;
+- **width 3, dead side:** the dead child forks; about 660 per 4,000;
+- **width 4:** both fork (S4b); about 1,370 per 4,000.
+
+Per case, among the samples with a_1 kept at k = 2: a_2 kept, the sibling kept, both, the sibling
+kept with a_2 dropped, the mean probability of a_2, of the sibling and of the rest of F_2, and how
+often the sibling's probability is above a_2's.
+
+**(2) Stage 4 extended by 12,000 steps** for the three S-TF runs (`--extend_steps 12000`: resumed
+from their final checkpoints with the optimizer, the same settings), then the grid, the primary cell
+and the split again at 24,000 steps.
+
+**The reading, stated before the results:**
+- **"One successor per branching component" is supported** if, among the samples with a_1 kept at
+  k = 2:
+  - on the path side at width 3, a_2 is kept in about half the cases, the sibling is kept instead
+    in most of the rest, and both are rarely kept;
+  - on the dead side, a_2 is kept at about the width-2 rate.
+- **Training against structure,** on the path side's kept rate (width 3) at 24,000 steps against its
+  value at 12,000 steps:
+  - **too little training:** a rise of more than 0.10, toward width 2's level;
+  - **a structural limit:** within 0.05 of the 12,000-step value;
+  - in between: reported as such.
+
+**Cost:** each split about 5–15 minutes for the 3 runs; the extension about 45–60 minutes per run
+(12,000 steps at 171 ms, 93 ms on the faster GPU, with the checks and the grid); `halt_diag` at
+24,000 steps about 20–40 minutes. About 3.5–4.5 GPU-h.
+
+**Commands:**
+
+```bash
+# 0. keep the 12,000-step weights readable while the extension trains in place (login node)
+for s in 0 1 2; do
+    cp checkpoints/extrap/b2_mf_stf_s$s/ckpt_stage1.pt checkpoints/extrap/b2_mf_stf_s$s/ckpt_step12000.pt
+done
+MF="--preset pilot --branching 2 --fork_tree true --dead_end_shorter true --dead_end_terminals true --edges 248 \
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true --stages 3,4 \
+    --stage_budget true --stage_steps 6000"
+# 1. the split at 12,000 steps (no training)
+sbatch -p "${PART:-l40s}" -J extrap_halt_split --time=01:00:00 slurm/extrap.sbatch halt_diag --split \
+    --snap checkpoints/extrap/b2_mf_stf_s0 checkpoints/extrap/b2_mf_stf_s1 checkpoints/extrap/b2_mf_stf_s2 \
+    --ckpt step12000 --samples 16000 --out checkpoints/extrap/halt_diag_split.json
+# 2. stage 4 extended by 12,000 steps (resumed in place; --init_from is ignored on resume)
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_mf_stf_x_s$s --time=03:00:00 slurm/extrap.sbatch train_extrap $MF \
+        --run_name b2_mf_stf_s$s --seed $s --walk_supervision true --walk_target frontier \
+        --frozen_context true --handoff soft --eval_snap 0.1 \
+        --init_from checkpoints/extrap/b2_stfsnap_s$s/ckpt_latest.pt --extend_steps 12000
+done
+# 3. after the extensions: halting and the primary cell, and the split, at 24,000 steps
+sbatch -p "${PART:-l40s}" -J extrap_halt_diag_mf_x --time=02:00:00 slurm/extrap.sbatch halt_diag \
+    --snap checkpoints/extrap/b2_mf_stf_s0 checkpoints/extrap/b2_mf_stf_s1 checkpoints/extrap/b2_mf_stf_s2 \
+    --samples 4000 --out checkpoints/extrap/halt_diag_mf_x.json
+sbatch -p "${PART:-l40s}" -J extrap_halt_split_x --time=01:00:00 slurm/extrap.sbatch halt_diag --split \
+    --snap checkpoints/extrap/b2_mf_stf_s0 checkpoints/extrap/b2_mf_stf_s1 checkpoints/extrap/b2_mf_stf_s2 \
+    --samples 16000 --out checkpoints/extrap/halt_diag_split_x.json
+```
+
+The finished 12,000-step run stays on the cluster: `result_step12000.json`, `grid_step12000.json`,
+`ckpt_step12000.pt`.
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
