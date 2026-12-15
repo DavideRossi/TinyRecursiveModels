@@ -22,7 +22,8 @@ also has frontier [B, Q, P, F] (frontier_nodes: the nodes k hops from each query
 node first, -1 where none; ⊥ never), ell [B, Q] (the dead end's length; 0 without one) and forks
 [B, Q, P] (path_forks: whether a_p has a dead end leaving the path). fork_tree: forks along the path
 and decoy forks in the dead ends (dataset_generation/fork_tree.py); fork_kids [B, Q, P, 2]
-(fork_children: at a path fork with one leaf child and one forking child, the two; -1 elsewhere).
+(fork_children: at a path fork with one leaf child and one forking child, the two; -1 elsewhere);
+sibling [B, Q, P] (path_siblings: the other child of each path node's parent; -1 where none).
 answer_format "dfs_dead" (chain of thought with backtracking): each answer is the generator's
 dfs_dead trace, every branch in edge order written to its end, a dead end as "b_1 > ... > b_l > ⊥
 <bt>", the target's branch as "a_1 > ... > t", then ";" (lm_pos / lm_tgt as path_sep's).
@@ -127,6 +128,32 @@ def encode(samples) -> dict:
         out["frontier"], out["ell"] = (torch.from_numpy(x) for x in frontier_nodes(samples))
         out["forks"] = torch.from_numpy(path_forks(samples, out["walk"].shape[-1]))
         out["fork_kids"] = torch.from_numpy(fork_children(samples, out["walk"].shape[-1]))
+        out["sibling"] = torch.from_numpy(path_siblings(samples, out["walk"].shape[-1]))
+    return out
+
+
+def _children(q) -> dict:
+    """A query's tree as node -> set of children, from its branches (the routes from the source)."""
+    kids = {}
+    for b in q["branches"]:
+        prev = q["source"]
+        for u in b:
+            kids.setdefault(prev, set()).add(u)
+            prev = u
+    return kids
+
+
+def path_siblings(samples, P: int) -> np.ndarray:
+    """[B, Q, P]: at k >= 1, the other child of a_{k-1} when a_{k-1} has two children (the path node
+    a_k's sibling); -1 elsewhere (k = 0, one child, past the target)."""
+    out = np.full((len(samples), len(samples[0].queries), P), -1, dtype=np.int64)
+    for i, s in enumerate(samples):
+        for j, q in enumerate(s.queries):
+            kids, route = _children(q), [q["source"]] + list(q["path"])
+            for k in range(1, len(route)):
+                other = kids.get(route[k - 1], set()) - {route[k]}
+                if len(other) == 1:
+                    out[i, j, k] = next(iter(other))
     return out
 
 
@@ -138,12 +165,7 @@ def fork_children(samples, P: int) -> np.ndarray:
     out = np.full((len(samples), len(samples[0].queries), P, 2), -1, dtype=np.int64)
     for i, s in enumerate(samples):
         for j, q in enumerate(s.queries):
-            kids = {}
-            for b in q["branches"]:
-                prev = q["source"]
-                for u in b:
-                    kids.setdefault(prev, set()).add(u)
-                    prev = u
+            kids = _children(q)
             for p, a in enumerate([q["source"]] + list(q["path"])):
                 c = sorted(kids.get(a, ()), key=lambda u: len(kids.get(u, ())))
                 if len(c) == 2 and len(kids.get(c[0], ())) <= 1 and len(kids.get(c[1], ())) == 2:

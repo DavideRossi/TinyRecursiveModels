@@ -2,7 +2,8 @@
 (README.md, "Branching 2: plural states", "Halting by fixed point, and the path node kept").
 
     python -m looped_lm.extrap.halt_diag --h RUN_DIR [RUN_DIR ...] --snap RUN_DIR [RUN_DIR ...] --out PATH
-        [--depth_max 0] [--n_max 0] [--samples 0] [--device cuda] [--report]
+        [--depth_max 0] [--n_max 0] [--samples 0] [--device cuda] [--ckpt latest] [--report]
+    python -m looped_lm.extrap.halt_diag --split --snap RUN_DIR [...] --out PATH [--split_depths 4] [--ckpt latest]
 
 Both kinds run on the grid's held-out sets (d = 1 ... depth_max, the first query, n = 1 ... n_max;
 the grid's defaults: 3 D_train or the edge budget, 4x the largest training count), in one pass to
@@ -40,6 +41,10 @@ D_train and beyond it, by type and width; and the primary cell, d = 4, the hop a
 fork's leaf child and forking child, the weight and probability of each, by which one is the path
 child. And fork_tree_prediction: the product of these rates over the hops of the
 fork-tree shapes (dataset_generation/fork_tree.py), averaged exactly over them, per depth and run.
+
+--split (README "More forks", the follow-up): only the hop after the fork at x (k = 3) of each --snap
+fork-tree run, at --split_depths (default 4), split by which of x's children fork and by the width
+of F_2 (cell_split): the path node kept, its sibling kept, their probabilities.
 
 Writes the JSON (rewritten after each run; "complete": false until the last) and prints the tables;
 --report prints them again from the JSON.
@@ -176,6 +181,104 @@ def halt_set(model, batch: dict, d: int, n_max: int, n_fixed: int, device, amp: 
     return out
 
 
+SIDES = ("neither", "path", "dead", "both")
+SPLIT = ("n", "of", "kept", "sib_kept", "both_kept", "sib_only", "p_path", "p_sib", "p_rest", "sib_wins")
+
+
+@torch.no_grad()
+def cell_split(model, batch: dict, tau: float, isolate, k: int = 3, bs: int = 256) -> dict:
+    """The hop after the fork at x (iteration k = 3, reading F_2 from the snapped blend of F_1), split by
+    which of x's two children fork (SIDES: neither, the path's child a_1, the dead child, both) and by
+    the width of F_2. Per case, {side/width: SPLIT}: n samples; of: kept at k - 1; over those: kept
+    (the path node a_2 in the snapped support at k), sib_kept (a_2's sibling, the other child of a_1,
+    in it), both_kept, sib_only (the sibling kept, a_2 dropped); the sums of a_2's probability
+    (softmax over the node tokens), the sibling's and the rest of F_2's; sib_wins (the sibling's
+    probability above a_2's). Fork trees, d >= 3 (a fork at x)."""
+    was = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    ids = node_ids(model.config.vocab_size, device)
+    col = torch.full((model.config.vocab_size,), -1, dtype=torch.long, device=device)
+    col[ids] = torch.arange(len(ids), device=device)
+    out = {}
+    for i in range(0, len(batch["tokens"]), bs):
+        tok, pos, walk = (batch[x][i:i + bs].to(device) for x in ("tokens", "pos", "walk"))
+        front = batch["frontier"][i:i + bs, 0].to(device)  # [b, P, F]
+        fk0 = batch["fork_kids"][i:i + bs, 0, 0].to(device)  # [b, 2] at x
+        sib = batch["sibling"][i:i + bs, 0, k - 1].to(device)  # a_{k-1}'s sibling
+        a1, a = walk[:, 0, 1], walk[:, 0, k - 1]
+        if not (batch["forks"][i:i + bs, 0, 0]).all():
+            raise ValueError("cell_split needs a fork at x (fork trees, d >= 3)")
+        mixed = fk0[:, 0] >= 0
+        side = torch.where(mixed & (fk0[:, 1] == a1), 1, torch.where(mixed, 2, torch.where(sib >= 0, 3, 0)))
+        f = front[:, k - 1]
+        width = (f >= 0).sum(-1)
+        st = {}
+
+        def readout(kk, h):
+            if kk == k - 1:
+                st["prev"] = snap_support(model, h[:, :1], tau)[:, 0].gather(1, col[a1][:, None])[:, 0]
+            if kk != k:
+                return
+            sup = snap_support(model, h[:, :1], tau)[:, 0]
+            p = torch.softmax(model.head(h[:, 0])[:, ids].float(), -1)
+            has = sup.gather(1, col[a][:, None])[:, 0]
+            cs = col[sib.clamp(min=0)].clamp(min=0)
+            sk = sup.gather(1, cs[:, None])[:, 0] & (sib >= 0)
+            pa = p.gather(1, col[a][:, None])[:, 0]
+            ps = torch.where(sib >= 0, p.gather(1, cs[:, None])[:, 0], torch.zeros_like(pa))
+            pf = torch.where(f >= 0, p.gather(1, col[f.clamp(min=0)].clamp(min=0)), torch.zeros_like(f, dtype=p.dtype))
+            prev = st["prev"]
+            rows = torch.stack([torch.ones_like(pa), prev.float(), (prev & has).float(), (prev & sk).float(),
+                                (prev & has & sk).float(), (prev & sk & ~has).float(), prev * pa, prev * ps,
+                                prev * (pf.sum(-1) - pa - ps), (prev & (ps > pa)).float()], -1).double()
+            for sd in range(len(SIDES)):
+                for w in width.unique().tolist():
+                    m = (side == sd) & (width == w)
+                    if m.any():
+                        key = f"{SIDES[sd]}/{w}"
+                        acc = out.setdefault(key, [0.0] * len(SPLIT))
+                        out[key] = [x + y for x, y in zip(acc, rows[m].sum(0).tolist())]
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            frozen_readout(model, tok, pos, k, readout, attention_mask(tok, isolate), "soft", None, snap=tau)
+    model.train(was)
+    return {key: dict(zip(SPLIT, v)) for key, v in sorted(out.items())}
+
+
+def split_run(run_dir: str, device, depths=(4,), samples: int = 0, ckpt: str = "latest") -> dict:
+    model, train, data, ck = load_run(run_dir, ckpt, device)
+    if frozen_handoff(train) != "soft" or not train.get("eval_snap") or not train.get("fork_tree"):
+        raise ValueError(f"{run_dir}: --split reads fork-tree S runs with eval_snap")
+    samples = samples or train.get("grid_samples", 1000)
+    out = {"run": run_dir, "kind": "split", "step": ck.get("step"), "tau": train["eval_snap"], "samples": samples,
+           "per_depth": {}}
+    for d in depths:
+        out["per_depth"][str(d)] = cell_split(model, eval_set(data, d, samples), train["eval_snap"], isolation(train))
+    return out
+
+
+def print_split(r: dict) -> None:
+    print(f"\n## {r['run']} (the hop after the fork at x, k = 3, by side and the width of F_2; step {r['step']}, "
+          f"{r['samples']} samples per depth, tau = {r['tau']:g})\n")
+    print("over the samples whose a_1 was kept at k = 2 (of): a_2 kept, its sibling (the other child of a_1) kept, "
+          "both, the sibling kept with a_2 dropped; mean probability of a_2, the sibling and the rest of F_2; "
+          "the sibling's probability above a_2's\n")
+    print("| d | side / width | n | of | a_2 kept | sibling kept | both | sibling only | p(a_2) | p(sibling) "
+          "| p(rest) | sibling above a_2 |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for d, cases in r["per_depth"].items():
+        for key, v in cases.items():
+            m = v["of"]
+            if not m:
+                continue
+            f = lambda x: f"{v[x] / m:.3f}"  # noqa: E731
+            sib = key.split("/")[0] in ("path", "both")
+            cells = [str(int(v["n"])), str(int(m)), f("kept")] + ([f("sib_kept"), f("both_kept"), f("sib_only")]
+                                                                if sib else ["-", "-", "-"])
+            cells += [f("p_path"), f("p_sib") if sib else "-", f("p_rest"), f("sib_wins") if sib else "-"]
+            print(f"| {d} | {key} | " + " | ".join(cells) + " |")
+
+
 HOP_TYPES = ("k2", "after", "multi", "one")
 TILT = ("n", "w_leaf", "w_fork", "p_leaf", "p_fork", "share_leaf")
 
@@ -248,8 +351,9 @@ def fork_tree_prediction(rates: dict, d: int):
     return total
 
 
-def diagnose(run_dir: str, kind: str, device, depth_max: int = 0, n_max: int = 0, samples: int = 0) -> dict:
-    model, train, data, ck = load_run(run_dir, "latest", device)
+def diagnose(run_dir: str, kind: str, device, depth_max: int = 0, n_max: int = 0, samples: int = 0,
+             ckpt: str = "latest") -> dict:
+    model, train, data, ck = load_run(run_dir, ckpt, device)
     h = frozen_handoff(train)
     if kind == "h" and (h != "hard" or train.get("branching", 1) != 1):
         raise ValueError(f"{run_dir}: --h reads the b = 1 H runs (frozen context, hard handoff)")
@@ -432,16 +536,20 @@ def main(argv=None):
     p.add_argument("--samples", type=int, default=0)
     p.add_argument("--device", default="cuda")
     p.add_argument("--report", action="store_true", help="print the tables of an existing JSON (--out) only")
+    p.add_argument("--split", action="store_true",
+                   help="only the hop after the fork at x by side and width (cell_split), for the --snap runs")
+    p.add_argument("--split_depths", default="4")
+    p.add_argument("--ckpt", default="latest", help="the checkpoint read: ckpt_<this>.pt in each run")
     a = p.parse_args(argv)
     if a.report:
         runs = json.load(open(a.out))["runs"]
         for r in runs:
-            print_run(r)
-        print_prediction(runs)
+            print_split(r) if r["kind"] == "split" else print_run(r)
+        print_prediction([r for r in runs if r["kind"] != "split"])
         return 0
     for rd in a.h + a.snap:
-        if not os.path.exists(os.path.join(rd, "ckpt_latest.pt")):
-            p.error(f"{rd}: no ckpt_latest.pt")
+        if not os.path.exists(os.path.join(rd, f"ckpt_{a.ckpt}.pt")):
+            p.error(f"{rd}: no ckpt_{a.ckpt}.pt")
     device = torch.device(a.device if a.device != "cuda" or torch.cuda.is_available() else "cpu")
     res = {"complete": False, "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
            "runs": []}
@@ -451,9 +559,17 @@ def main(argv=None):
         with open(tmp, "w") as f:
             json.dump(res, f)
         os.replace(tmp, a.out)
+    if a.split:
+        for rd in a.snap:
+            res["runs"].append(split_run(rd, device, [int(x) for x in a.split_depths.split(",")], a.samples, a.ckpt))
+            save()
+            print_split(res["runs"][-1])
+        res["complete"] = True
+        save()
+        return 0
     for kind, rds in (("h", a.h), ("snap", a.snap)):
         for rd in rds:
-            res["runs"].append(diagnose(rd, kind, device, a.depth_max, a.n_max, a.samples))
+            res["runs"].append(diagnose(rd, kind, device, a.depth_max, a.n_max, a.samples, a.ckpt))
             save()
             print_run(res["runs"][-1])
     res["complete"] = True

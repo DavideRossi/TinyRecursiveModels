@@ -29,7 +29,10 @@ and counts). A stage that hasn't passed after stage_steps steps fails the run. -
 true: a fixed budget instead, every stage runs exactly stage_steps steps (a multiple of
 check_interval); the checks are logged and don't gate; at the budget's end the stage ends (reason
 "budget", with whether its last check reached the threshold) and the next begins; the run completes
-after the last. The model is the
+after the last. --extend_steps N (with stage_budget): a completed run resumed from its checkpoint
+(weights, optimizer, step, data stream) with its last stage's budget extended by N steps; its
+result.json and grid.json are kept as result_step<S>.json and grid_step<S>.json (S: the step it
+had completed at), and the last stage's checkpoint ckpt_stage<K>.pt copied to ckpt_step<S>.pt. The model is the
 looped LM with linear injection (prelude 1, core 2, coda 1 by default), its n_loops set to the
 largest training count. --bptt full: gradients through every iteration; truncated:k: through the
 last k only. --edge_isolation true: every attention layer (prelude, core at every iteration, coda)
@@ -54,6 +57,7 @@ import argparse
 import dataclasses
 import json
 import os
+import shutil
 import statistics
 import sys
 import time
@@ -121,6 +125,7 @@ class ExtrapTrainConfig:
     grad_clip: float = 1.0
     stage_steps: int = 30000             # a stage still short of the threshold after this many steps fails the run
     stage_budget: bool = False           # every stage runs exactly stage_steps steps; checks logged, not gating
+    extend_steps: int = 0                # stage_budget: resume a completed run, its last stage extended by this many
     check_interval: int = 500
     check_samples: int = 1000
     threshold: float = 0.9
@@ -345,7 +350,8 @@ def after_check(state: dict, value: float, step: int, cfg: ExtrapTrainConfig, nu
     entry["check"] = value
     k = state["stage"]
     if cfg.stage_budget:
-        if step - state["stage_start"] < cfg.stage_steps:
+        budget = cfg.stage_steps + (state.get("extended", 0) if k + 1 == num_stages else 0)
+        if step - state["stage_start"] < budget:
             return None
         last = k + 1 == num_stages
         entry.update(end_step=step, reason="budget", check_passed=value >= cfg.threshold)
@@ -408,6 +414,32 @@ def compile_blocks(model: LoopedLM) -> None:
             m.compile()
 
 
+def reopen_completed(cfg: ExtrapTrainConfig) -> None:
+    """--extend_steps on a run with result.json: if its checkpoint's last stage hasn't had this extension,
+    reopen it (status running, the last stage's budget extended) and keep the finished run's result,
+    grid and last-stage checkpoint under their step; otherwise leave it (done)."""
+    ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    state, step = ck["state"], ck["step"]
+    if state.get("extended", 0) >= cfg.extend_steps or state["status"] != "completed":
+        return
+    if state["log"][-1]["reason"] != "budget":
+        raise ValueError(f"{cfg.run_dir}: extend_steps resumes a run completed under stage_budget")
+    k = state["stage"]
+    state["log"][-1].update(end_step=None, reason="running", extended_from=step)
+    state.update(status="running", extended=cfg.extend_steps)
+    for a, b in (("result.json", f"result_step{step}.json"), ("grid.json", f"grid_step{step}.json")):
+        if os.path.exists(os.path.join(cfg.run_dir, a)):
+            os.replace(os.path.join(cfg.run_dir, a), os.path.join(cfg.run_dir, b))
+    a, b = (os.path.join(cfg.run_dir, x) for x in (f"ckpt_stage{k}.pt", f"ckpt_step{step}.pt"))
+    if os.path.exists(a) and not os.path.exists(b):
+        shutil.copyfile(a, b)
+    ck["state"] = state
+    torch.save(ck, ckpt_path + ".tmp")
+    os.replace(ckpt_path + ".tmp", ckpt_path)
+    print(f"{cfg.run_dir}: completed at step {step}; stage {k} extended by {cfg.extend_steps} steps", flush=True)
+
+
 def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None) -> dict:
     """Train (or resume) a run; returns result.json's content. stop_after: save a checkpoint and
     return at this step, without a result (an interruption, in tests)."""
@@ -423,6 +455,10 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     bench = cfg.bench_steps > 0
     result_path = os.path.join(cfg.run_dir, "result.json")
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
+    if cfg.extend_steps and not cfg.stage_budget:
+        raise ValueError("extend_steps needs stage_budget true")
+    if not bench and os.path.exists(result_path) and cfg.extend_steps:
+        reopen_completed(cfg)
     if not bench and os.path.exists(result_path):
         print(f"{cfg.run_dir}: done ({result_path})", flush=True)
         with open(result_path) as f:

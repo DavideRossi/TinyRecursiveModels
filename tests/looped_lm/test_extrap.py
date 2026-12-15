@@ -342,7 +342,9 @@ def test_training_runs_resumes_and_writes_the_grid():
     grid of depths 1-4 by counts 1-16); an interrupted run resumed from its checkpoint ends with
     the same weights and logs as the uninterrupted one; threshold > 1 fails at the stage limit;
     stage_budget runs every stage to stage_steps whatever the checks (logged at every interval),
-    and refuses a budget that isn't a positive multiple of check_interval."""
+    and refuses a budget that isn't a positive multiple of check_interval; extend_steps resumes a
+    completed budget run with its last stage longer (the finished result and stage checkpoint kept
+    under their step), once, and needs stage_budget."""
     with tempfile.TemporaryDirectory() as d:
         mc = tiny_cfg()
         res = train(run_cfg(d), mc)
@@ -394,6 +396,25 @@ def test_training_runs_resumes_and_writes_the_grid():
                 raise AssertionError(f"accepted {kw}")
             except ValueError:
                 pass
+        # extend_steps: the completed run resumed, its last stage 4 steps longer; the finished run kept
+        rd = os.path.join(d, "budget0.0")
+        w8 = torch.load(os.path.join(rd, "ckpt_stage1.pt"), weights_only=False)["model"]
+        ext = dict(run_name="budget0.0", threshold=0.0, stage_budget=True, grid=False, extend_steps=4)
+        res = train(run_cfg(d, **ext), mc)
+        assert res["status"] == "completed" and res["end_step"] == 12, res
+        assert [(e["start_step"], e["end_step"], e["reason"]) for e in res["stages"]] == \
+            [(0, 4, "budget"), (4, 12, "budget")] and res["stages"][1]["extended_from"] == 8
+        assert json.load(open(os.path.join(rd, "result_step8.json")))["end_step"] == 8
+        w = torch.load(os.path.join(rd, "ckpt_step8.pt"), weights_only=False)["model"]
+        assert all(torch.equal(w[k], w8[k]) for k in w8)
+        checks = [json.loads(l)["step"] for l in open(os.path.join(rd, "metrics.jsonl")) if "check/value" in l]
+        assert checks == [2, 4, 6, 8, 10, 12]
+        assert train(run_cfg(d, **ext), mc)["end_step"] == 12  # done: not extended twice
+        try:
+            train(run_cfg(d, run_name="budget0.0", extend_steps=4), mc)
+            raise AssertionError("accepted extend_steps without stage_budget")
+        except ValueError:
+            pass
 
         # counts D_s + 1 ... 2 D_s + 1 (check and training), self-loops and reverse order in the data
         res = train(run_cfg(d, run_name="off", n_offset=1, self_loops=True, edge_order="reverse", grid_n_max=6), mc)
@@ -1746,6 +1767,12 @@ def test_fork_tree_samples():
                             mixed = len(c) == 2 and [len(kids.get(v, [])) for v in c] in ([0, 2], [1, 2])
                             assert fk[k].tolist() == (c if mixed else [-1, -1])
                             n_mixed[d] += mixed
+                        route = [x] + path
+                        sib = b["sibling"][i, j]
+                        for k in range(1, d + 1):
+                            other = [v for v in kids.get(route[k - 1], []) if v != route[k]]
+                            assert int(sib[k]) == (other[0] if other else -1), (k, other, sib)
+                        assert int(sib[0]) == -1
                     else:
                         ans = [int(t) for t in s.tokens[q["answer_start"]:q["answer_end"]]]
                         pos = {e: k for k, e in enumerate(p.edges)}
@@ -1887,6 +1914,26 @@ def test_halt_diag():
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             hd.print_run(r)
         assert "the width test" in rep.getvalue() and "the tilt" in rep.getvalue()
+        # the split by side sums to the primary cell; the sibling only where a_1 forks
+        sp = hd.split_run(os.path.join(d, "tree"), "cpu", [4], samples=8)["per_depth"]["4"]
+        pc = hd.primary_cell(r)
+        assert sum(v["n"] for v in sp.values()) == 8
+        for w in {int(k.split("/")[1]) for k in sp} | set(pc):
+            cases = [v for k, v in sp.items() if int(k.split("/")[1]) == w]
+            got = (sum(v["kept"] for v in cases), sum(v["of"] for v in cases), sum(v["p_path"] for v in cases))
+            want = pc.get(w, (0.0, 0.0, 0.0))
+            assert got[:2] == want[:2] and abs(got[2] - want[2]) < 1e-4, (w, got, want)
+        for k, v in sp.items():
+            assert v["kept"] <= v["of"] <= v["n"] and v["both_kept"] <= min(v["kept"], v["sib_kept"])
+            assert v["sib_only"] == v["sib_kept"] - v["both_kept"]
+            if k.split("/")[0] in ("neither", "dead"):
+                assert v["sib_kept"] == v["p_sib"] == v["sib_wins"] == 0
+        out2 = os.path.join(d, "split.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            hd.main(["--split", "--snap", os.path.join(d, "tree"), "--samples", "8", "--device", "cpu", "--out", out2])
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            hd.main(["--out", out2, "--report"])
+        assert json.load(open(out2))["runs"][0]["per_depth"]["4"] == sp and "side / width" in rep.getvalue()
         # its grid: the single-fork entries left out, the frontier table instead of the branch table
         g = json.load(open(os.path.join(d, "tree", "grid.json")))
         assert g["fork_tree"] and g["branch"] and g["own"]["branch"]
