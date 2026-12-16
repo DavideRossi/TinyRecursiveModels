@@ -101,7 +101,7 @@ extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or
 extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
 extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
 extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
-extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading: python -m looped_lm.extrap.offset_diag
+extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading; --interventions (swap, scale, restrict): python -m looped_lm.extrap.offset_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3339,6 +3339,56 @@ explains it.
   - The boosted trees: −0.058 / −0.024 / −0.042.
   - No single feature correlates with b_s beyond 0.07 in absolute value.
 
+## Interventions on the offset (no training; planned, not run)
+
+The offset b_s is unexplained by the embeddings and the edge positions. These interventions change
+one input of the step at a time and watch b_s.
+
+**Setup.** `offset_diag.py --interventions` on the 18,000-step graded checkpoints, the control cell
+(the same 2,000 samples), condition U, all 16 α values:
+1. **Injection swap:** at iterations ≥ 3 (here: 3, where r_3 is read) the query's injected input
+   (the prelude's output at "?") is another sample's: the donor, the previous sample of the batch,
+   cyclically. The handoff is unchanged. Reported: the correlation of the new b_s with the
+   sample's own b_s and with the donor's.
+2. **Fixed handoff scale:** every handoff (iterations 2 and 3) is rescaled to one global RMS, the
+   mean over the cell of the per-sample scale, instead of the query's own. Reported: the sd of
+   b_s and the mean pair correlation.
+3. **Restricted context:** at k = 3, in every core and coda layer, the query attends only to the
+   edges a_1 > a_2 and b_1 > b_2 (their six tokens), BOS and itself. Reported: the sd of b_s.
+
+For every intervention the report also gives the sd's ratio to the unchanged one, the mean pair
+correlation, the correlation with the unchanged b_s, and the median r_3 per α.
+
+**Added to the regression** (the "injection" group, also in "all" and in the trees): the
+per-sample handoff scale, the norm of the injected input, and that input's cosine with E[a_1] and
+with E[b_1]. The five cases still read the embedding and position groups; the new group is
+reported with its class.
+
+**Lines, stated before running** (per seed):
+- **follows the donor:** the correlation of the new b_s with the donor's b_s ≥ 0.5, and higher than
+  with the sample's own;
+- **the sd of b_s,** as a ratio to the unchanged sd: ≤ 0.5 shrinks; 0.5–0.8 partly shrinks; above
+  0.8 unchanged.
+
+**The reading:**
+- **b_s follows the donor** under the swap: the injection carries the bias;
+- **the sd shrinks under the fixed scale:** the scale;
+- **the sd shrinks under the restricted context:** context leakage;
+- **if b_s doesn't follow the donor and no intervention shrinks the sd to 0.8 or below:** the source
+  remains unknown.
+
+The report applies these per seed; a partial shrink is reported as such. If only the swap's sd
+shrinks, without b_s following the donor, the report says so; that case isn't in the reading.
+
+**Command:**
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_offset_diag --time=01:00:00 slurm/extrap.sbatch offset_diag --interventions \
+    --runs checkpoints/extrap/b2_graded_s0 checkpoints/extrap/b2_graded_s1 checkpoints/extrap/b2_graded_s2 \
+    --out checkpoints/extrap/branch_diag_offset_interv_graded.json
+python -m looped_lm.extrap.offset_diag --out checkpoints/extrap/branch_diag_offset_interv_graded.json --report
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -3755,5 +3805,15 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       keep at least 20 samples per leaf;
     - the reading at its thresholds' edges (0.9, 0.7, 0.5, 0.2) and its five cases, with both
       groups and with the trees against "neither";
-    - on a tiny S-TF run, the CLI writes the JSON and the report prints with the reading; a
-      hard-handoff run and a cell with dead ends shorter than 2 refused.
+    - the injection features: the scale is the RMS of the query's s_1 and the injected input the
+      prelude's output at "?", recomputed by hand;
+    - the interventions: their identity versions (the own input, the own scale, the full mask)
+      equal the unchanged walk and the real ones change it; the restricted mask holds exactly BOS
+      and the two edges' six tokens, within the original mask; the donors are the batch's previous
+      samples, cyclically; the global scale is the cell's mean; a batch of one sample refused; the
+      summary's correlations and sd ratios on known inputs;
+    - the interventions' reading at its lines (the donor: 0.5 and above its own; the sd ratio: 0.5,
+      0.8) and its cases, "unknown" included;
+    - on a tiny S-TF run, the CLI writes the JSON and the report prints with the reading, and with
+      `--interventions` the interventions' table; a hard-handoff run and a cell with dead ends
+      shorter than 2 refused.

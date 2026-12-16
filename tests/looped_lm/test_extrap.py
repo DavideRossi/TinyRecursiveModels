@@ -2371,8 +2371,8 @@ def test_offset_diag():
         stf = os.path.join(d, "stf")
         model, t, _, _ = ex_grid.load_run(stf)
         batch = asw.cell_set(data, 3, 2, 2, 10, chunk=8)
-        r3, f = od.r3_and_features(model, batch, isolation(t), "cpu", bs=4)
-        assert r3.shape == (10, 16)
+        r3, f, extra = od.r3_and_features(model, batch, isolation(t), "cpu", bs=4)
+        assert r3.shape == (10, 16) and extra is None
         tok, pos = batch["tokens"], batch["pos"]
         c = asw.context(model, tok, pos, attention_mask(tok, isolation(t)))
         b0 = {"tok": tok, "walk": batch["walk"][:, 0], "front": batch["frontier"][:, 0], "ell": batch["ell"][:, 0],
@@ -2389,6 +2389,67 @@ def test_offset_diag():
             assert tok[row, 1 + 3 * ia] == a1[row] and tok[row, 1 + 3 * ia + 2] == fr[row, 2, 0]
             assert tok[row, 1 + 3 * ib] == b1[row] and tok[row, 1 + 3 * ib + 2] == fr[row, 2, 1]
             assert f["distance"][row] == ia - ib and f["path_first"][row] == float(ia < ib)
+        # the injection features
+        from looped_lm.extrap.frozen import full_block, rms
+        eq = c["e"][:, 0].float()
+        with torch.no_grad():  # the scale: the RMS of the query's s_1 (iteration 1's core output)
+            e_, cos_, sin_ = model.inputs(tok)
+            m_ = attention_mask(tok, isolation(t))
+            for blk in model.prelude:
+                e_ = blk(e_, cos_, sin_, m_)
+            x_ = e_
+            for blk in model.core:
+                x_ = full_block(blk, x_, cos_, sin_, m_)[0]
+        q0 = pos[:, 0]
+        assert np.allclose(f["scale"], rms(x_[torch.arange(10), q0]).flatten().numpy(), atol=1e-5)
+        assert torch.allclose(c["e"][:, 0], e_[torch.arange(10), q0], atol=1e-6)
+        assert np.allclose(f["e_norm"], eq.norm(dim=-1).numpy(), atol=1e-5)
+        assert np.allclose(f["cos_e_b1"], torch.cosine_similarity(eq, E[b1], dim=-1).detach().numpy(), atol=1e-5)
+        # the interventions: the identity versions equal the unchanged walk; the real ones change it
+        f0 = fr
+        base = od.walk3(model, c, f0, 0.5)
+        assert torch.allclose(od.walk3(model, c, f0, 0.5, e3=c["e"]), base, atol=1e-6)
+        assert torch.allclose(od.walk3(model, c, f0, 0.5, scale=c["scale"].clone()), base, atol=1e-6)
+        assert torch.allclose(od.walk3(model, c, f0, 0.5, ctx3=c["ctx"]), base, atol=1e-6)
+        perm = torch.roll(torch.arange(10), 1)
+        assert not torch.allclose(od.walk3(model, c, f0, 0.5, e3=c["e"][perm]), base, atol=1e-4)
+        assert not torch.allclose(od.walk3(model, c, f0, 0.5, scale=torch.full_like(c["scale"], 3.0)), base, atol=1e-4)
+        rm = od.restricted_mask(c, tok, a1, b1)
+        assert rm.shape == c["ctx"].shape and not (rm & ~c["ctx"]).any() and rm[..., 0].all()
+        assert (rm.sum((1, 2, 3)) == 7).all()  # BOS and the two edges' three tokens
+        for row in range(10):
+            on = set(torch.nonzero(rm[row, 0, 0]).flatten().tolist())
+            assert on == {0} | set(asw.edge_spans(tok, a1)[row].tolist()) | set(asw.edge_spans(tok, b1)[row].tolist())
+        assert not torch.allclose(od.walk3(model, c, f0, 0.5, ctx3=rm), base, atol=1e-4)
+        r3i, _, ex = od.r3_and_features(model, batch, isolation(t), "cpu", bs=5, interventions=True)
+        assert np.allclose(r3i, r3, atol=1e-6) and set(ex["r3"]) == set(od.INTERVENTIONS)
+        assert ex["donor"].tolist() == [4, 0, 1, 2, 3, 9, 5, 6, 7, 8]
+        assert np.isclose(ex["global_scale"], c["scale"].mean().item(), atol=1e-6)
+        try:
+            od.r3_and_features(model, batch, isolation(t), "cpu", bs=3, interventions=True)  # a batch of 1
+            raise AssertionError("a swap batch of one sample accepted")
+        except ValueError:
+            pass
+        fake = {"r3": {"swap": r3i[ex["donor"]], "scale": r3i, "restrict": r3i * 0.5 + 0.25},
+                "donor": ex["donor"], "global_scale": 1.0}
+        iv = od.intervention_summary(r3i, fake)
+        assert np.isclose(iv["swap"]["corr_donor"], 1) and np.isclose(iv["scale"]["sd_ratio"], 1)
+        assert np.isclose(iv["scale"]["corr_own"], 1) and np.isclose(iv["restrict"]["sd_ratio"], 0.5)
+        # the interventions' reading at its lines
+        assert [od.sd_class(x) for x in (0.5, 0.5001, 0.8, 0.8001, float("nan"))] == \
+            ["shrinks", "partly", "partly", "unchanged", "unchanged"]
+
+        def ivf(donor=0.1, own=0.9, swap=1.0, scale=1.0, restrict=1.0):
+            return {"swap": {"corr_donor": donor, "corr_own": own, "sd_ratio": swap},
+                    "scale": {"sd_ratio": scale}, "restrict": {"sd_ratio": restrict}}
+        rd = od.intervention_reading
+        assert rd(ivf(donor=0.5, own=0.4))["follows_donor"] and not rd(ivf(donor=0.49, own=0.1))["follows_donor"]
+        assert not rd(ivf(donor=0.6, own=0.6))["follows_donor"]
+        assert rd(ivf())["reading"] == ["none: the source remains unknown"]
+        assert "injection carries the bias" in rd(ivf(donor=0.7, own=0.2))["reading"][0]
+        assert "the scale" in rd(ivf(scale=0.5))["reading"][0] and "partly" in rd(ivf(scale=0.8))["reading"][0]
+        assert "context leakage" in rd(ivf(restrict=0.3))["reading"][0] and len(rd(ivf(scale=0.4, restrict=0.4))["reading"]) == 2
+        assert "unknown" not in rd(ivf(swap=0.7))["reading"][0]
         out = os.path.join(d, "offset.json")
         with contextlib.redirect_stdout(io.StringIO()) as log:
             assert od.main(["--runs", stf, stf, "--out", out, "--device", "cpu", "--samples", "12", "--bs", "8",
@@ -2397,6 +2458,15 @@ def test_offset_diag():
         assert res["complete"] and len(res["runs"]) == 2 and len(res["runs"][0]["r3"]) == 12
         assert res["runs"][0]["summary"] == res["runs"][1]["summary"]
         assert "(1) monotonicity" in log.getvalue() and "**all**" in log.getvalue() and "(4) the reading" in log.getvalue()
+        assert "(5) interventions" not in log.getvalue() and "| **injection** |" in log.getvalue()
+        out2 = os.path.join(d, "offset_iv.json")
+        with contextlib.redirect_stdout(io.StringIO()) as log2:
+            assert od.main(["--runs", stf, "--out", out2, "--device", "cpu", "--samples", "12", "--bs", "6",
+                            "--cell", "control", "3", "2", "2", "--interventions"]) == 0
+        r_iv = json.load(open(out2))["runs"][0]
+        assert set(r_iv["interventions"]) == {"global_scale", "unchanged", "swap", "scale", "restrict"}
+        assert "corr_donor" in r_iv["interventions"]["swap"] and len(r_iv["r3_interventions"]["restrict"]) == 12
+        assert "(5) interventions" in log2.getvalue() and "the reading: follows the donor" in log2.getvalue()
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             od.main(["--out", out, "--report"])
         assert "(3) what explains b_s" in rep.getvalue()
