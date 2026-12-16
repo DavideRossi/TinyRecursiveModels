@@ -2289,6 +2289,87 @@ def test_graded_handoff():
     runs.append({"run": "s2", "step": 6000, "checkpoint": "step6000", "cells": {"control": fake()}})
     assert asw.graded_verdict(runs)["checkpoints"]["s2"] == "latest"  # each run's last checkpoint
 
+def test_offset_diag():
+    """offset_diag.py: r_3 per sample equals alpha_sweep's (condition U, path side) at every alpha; the
+    features are the embeddings' cosine and norms and the edges' list indices; Spearman, monotonicity,
+    the correlations, R^2 (in sample and cross-validated) on known inputs; on a tiny S-TF run the CLI
+    writes the JSON and the report prints; refused runs and cells."""
+    import contextlib
+    import io
+    import numpy as np
+    from looped_lm.extrap import alpha_sweep as asw
+    from looped_lm.extrap import offset_diag as od
+    assert len(od.ALPHAS) == 16 and list(od.ALPHAS) == sorted(od.ALPHAS) and 0.5 in od.ALPHAS
+    # statistics on known inputs
+    al = np.asarray(od.ALPHAS)
+    r = np.stack([al, al[::-1], np.full(16, 0.3), np.where(al < 0.5, 0.0, 1.0), al + 0.2 * (np.arange(16) % 2)])
+    rho = od.spearman(r)
+    assert np.isclose(rho[0], 1) and np.isclose(rho[1], -1) and np.isnan(rho[2]) and 0.8 < rho[3] < 1 and rho[4] < 1
+    assert od.monotone(r, 1e-6).tolist() == [True, False, True, True, False]
+    assert od.ranks(np.array([[3.0, 1.0, 3.0, 2.0]])).tolist() == [[3.5, 1.0, 3.5, 2.0]]
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(500, 3))
+    y = 2 * X[:, 0] - X[:, 2] + 0.5
+    assert np.isclose(od.r2(X, y), 1) and np.isclose(od.r2_cv(X, y), 1)
+    assert od.r2(X[:, [1]], y) < 0.05 and od.r2_cv(X[:, [1]], y) < 0.05
+    assert np.isclose(od.corr(X[:, 0], 3 * X[:, 0] + 1), 1)
+    # a stable offset: r = alpha + b_s exactly -> pair correlations 1, all variance between samples
+    b = rng.uniform(-0.1, 0.1, size=200)
+    feats = {k: rng.normal(size=200) for g in od.GROUPS.values() for k in g}
+    feats["norm_a1"] = b * 3 + 1
+    sm = od.summarize(al[None] + b[:, None], feats)
+    assert np.isclose(sm["offset"]["mean_pair_corr"], 1) and np.isclose(sm["offset"]["between_share"], 1)
+    assert np.isclose(sm["offset"]["within_sd"], 0, atol=1e-12)
+    assert np.isclose(sm["explained"]["features"]["norm_a1"]["r2"], 1)
+    assert np.isclose(sm["explained"]["groups"]["embedding"]["r2_cv"], 1)
+    assert sm["explained"]["groups"]["position"]["r2_cv"] < 0.1 and sm["monotonicity"]["monotone"] == 1
+    data = ExtrapData(edges=72, num_targets=8, **B2)
+    base = dict(edges=72, stages="1,2", grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
+                walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier", **B2)
+    with tempfile.TemporaryDirectory() as d:
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="stf", **base), tiny_cfg(vocab_size=data.vocab_size))
+            train(run_cfg(d, run_name="htf", **dict(base, handoff="hard", walk_target="path")),
+                  tiny_cfg(vocab_size=data.vocab_size))
+        stf = os.path.join(d, "stf")
+        model, t, _, _ = ex_grid.load_run(stf)
+        batch = asw.cell_set(data, 3, 2, 2, 10, chunk=8)
+        r3, f = od.r3_and_features(model, batch, isolation(t), "cpu", bs=4)
+        assert r3.shape == (10, 16)
+        tok, pos = batch["tokens"], batch["pos"]
+        c = asw.context(model, tok, pos, attention_mask(tok, isolation(t)))
+        b0 = {"tok": tok, "walk": batch["walk"][:, 0], "front": batch["frontier"][:, 0], "ell": batch["ell"][:, 0],
+              "target": batch["target"][:, 0]}
+        for i, a in enumerate(od.ALPHAS):
+            ref = asw.setting_arrays(model, c, b0, 3, "U", "path", a)["r"][:, 0]
+            assert np.allclose(r3[:, i], ref, atol=1e-5), a
+        fr, E = batch["frontier"][:, 0], model.embed.weight.float()
+        a1, b1 = fr[:, 1, 0], fr[:, 1, 1]
+        assert np.allclose(f["cos_a1_b1"], torch.cosine_similarity(E[a1], E[b1], dim=-1).detach().numpy(), atol=1e-6)
+        assert np.allclose(f["norm_b2"], E[fr[:, 2, 1]].norm(dim=-1).detach().numpy(), atol=1e-5)
+        for row in range(10):
+            ia, ib = int(f["edge_a"][row]), int(f["edge_b"][row])
+            assert tok[row, 1 + 3 * ia] == a1[row] and tok[row, 1 + 3 * ia + 2] == fr[row, 2, 0]
+            assert tok[row, 1 + 3 * ib] == b1[row] and tok[row, 1 + 3 * ib + 2] == fr[row, 2, 1]
+            assert f["distance"][row] == ia - ib and f["path_first"][row] == float(ia < ib)
+        out = os.path.join(d, "offset.json")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            assert od.main(["--runs", stf, stf, "--out", out, "--device", "cpu", "--samples", "12", "--bs", "8",
+                            "--cell", "control", "3", "2", "2"]) == 0
+        res = json.load(open(out))
+        assert res["complete"] and len(res["runs"]) == 2 and len(res["runs"][0]["r3"]) == 12
+        assert res["runs"][0]["summary"] == res["runs"][1]["summary"]
+        assert "(1) monotonicity" in log.getvalue() and "**all**" in log.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            od.main(["--out", out, "--report"])
+        assert "(3) what explains b_s" in rep.getvalue()
+        for args in ((os.path.join(d, "htf"), "cpu"), (stf, "cpu", ("c", 3, 1, 2))):
+            try:
+                od.offset_run(*args, samples=4)
+                raise AssertionError(f"accepted {args}")
+            except ValueError:
+                pass
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

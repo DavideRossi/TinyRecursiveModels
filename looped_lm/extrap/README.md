@@ -97,6 +97,7 @@ extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or
 extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
 extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
 extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
+extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it: python -m looped_lm.extrap.offset_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3645,3 +3646,12 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       line, the graded prediction and its trend printed, a missing checkpoint refused;
     - the prediction's thresholds at their edges (0.1, 0.15, 0.8), the main cell left out of the
       verdict, and the verdict read on each run's last checkpoint.
+  - `offset_diag.py`:
+    - r_3 per sample equals `alpha_sweep.py`'s (U, path side) at each of the 16 alphas;
+    - the features: the embeddings' cosine and norms, and the list indices of the two edges read at
+      k = 3 (each holds a_1 > a_2 or b_1 > b_2), their distance and order;
+    - on known inputs: Spearman (ties averaged, NaN when constant), monotonicity, R² in sample and
+      cross-validated (1 for an exact linear target, about 0 for noise), and a stable offset (pair
+      correlations 1, all of the variance between samples);
+    - on a tiny S-TF run, the CLI writes the JSON and the report prints; a hard-handoff run and a
+      cell with dead ends shorter than 2 refused.
