@@ -2839,6 +2839,14 @@ The 24,000-step run stays on the cluster as `result_step24000.json`, `grid_step2
   in every window: seed 0 0.758, 0.767, 0.768, 0.779; seed 1 0.732, 0.741, 0.749, 0.770; seed 2
   0.738, 0.745, 0.761, 0.769. At 36,000: 0.794 / 0.775 / 0.772.
 
+**Decision: stop extending.** The rule's "still learning" rests on +0.102 against a 0.10
+threshold, with seed 1 below it (+0.086). The width-4 cell meets the plateau condition (+0.046,
+gap 0.352). The path side's gains are halving (+0.224, then +0.102). The probability outside F_2
+at width 4 fell by 0.067 over the first extension and only 0.014 over the second (0.306 → 0.239 →
+0.225). We stop extending and treat it as a practical limit of a single blended vector at this
+size: the imbalance between shares is still being learned, slowly; the leakage at width 4 has
+nearly stopped falling.
+
 ## The blend at the fork: a no-training sweep (planned, not run)
 
 What a single blended vector does with relative weights, on the single-fork S-TF runs
