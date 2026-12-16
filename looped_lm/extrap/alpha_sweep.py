@@ -47,7 +47,8 @@ sample D_k = (r_k(high) - r_k(low)) / (high - low) for the PAIRS (path side), pe
 hop; D_3 at 0.49/0.51 is the map's slope at 0.5 (local only). The reading's verdicts (README; computed
 when printing, so --report gives them too): U and R against B's accuracy at the same alpha
 (ACC_SUCCEEDS, ACC_FAILS), per setting, at alpha = 0.5 and over SUMMARY_RANGE; the medians of D_k
-at the two-node hops through DYN_K against [D_LO, D_HI].
+at the two-node hops through DYN_K against [D_LO, D_HI]; B's absolute line, per run: its accuracy at
+alpha = 0.5 >= B_LINE in every cell, else the reading is "all three fail", whatever U and R show.
 
 Writes the JSON (rewritten after each run; "complete": false until the last) and prints the tables;
 --report prints them again from the JSON.
@@ -83,6 +84,7 @@ ACC_SUCCEEDS, ACC_FAILS = 0.05, 0.10   # within 0.05 below B (or above): succeed
 D_LO, D_HI = 0.8, 1.25                  # [0.8, 1.25] preservation, above amplification, below equalization
 DYN_K = 7                               # D_k read at k = 3 ... 7
 SUMMARY_RANGE = (0.2, 0.8)
+B_LINE = 0.90                           # B succeeds: accuracy at alpha = 0.5 >= 0.90 in every cell
 
 
 def settings() -> list:
@@ -597,11 +599,23 @@ def print_verdicts(x: dict) -> None:
               + f" -> {dd['verdict']}")
 
 
+def b_line(r: dict) -> dict:
+    """B's absolute line for one run: its accuracy at n = d + 1 with alpha = 0.5 per cell, and whether
+    it is >= B_LINE in every cell."""
+    acc = {name: x["conditions"]["B"]["settings"][skey("path", 0.5)]["acc"] for name, x in r["cells"].items()}
+    return {"acc": acc, "succeeds": all(a >= B_LINE for a in acc.values())}
+
+
 def print_run(r: dict) -> None:
     print(f"\n## {r['run']} (step {r['step']}, checkpoint {r['checkpoint']}; tau {r['tau']:g}; layers "
           f"{', '.join(r['layers'])}, primary {r['primary']})")
     for name, x in r["cells"].items():
         print_cell(name, x)
+    b = b_line(r)
+    print(f"\nB's absolute line (accuracy at n = d + 1 with alpha = 0.5, >= {B_LINE:g} in every cell): "
+          + ", ".join(f"{n} {a:.3f}" for n, a in b["acc"].items()) + " -> B " + ("succeeds" if b["succeeds"] else "fails"))
+    if not b["succeeds"]:
+        print("the reading: all three fail, a basic lookup or traversal problem (whatever U and R show)")
 
 
 def main(argv=None):

@@ -2082,6 +2082,15 @@ def test_alpha_sweep():
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             asw.main(["--out", out, "--report"])
         assert "(4) the lookup in core 1" in rep.getvalue() and "(6) the reading's verdicts" in rep.getvalue()
+        assert "B's absolute line" in rep.getvalue()
+        bl = asw.b_line(r)
+        assert set(bl["acc"]) == {"main", "control"} and bl["succeeds"] == all(v >= 0.9 for v in bl["acc"].values())
+        assert ("all three fail" in rep.getvalue()) == (not bl["succeeds"])
+        fake = {"cells": {n: {"conditions": {"B": {"settings": {"path 0.5": {"acc": a}}}}}
+                          for n, a in (("main", 0.9), ("control", 0.95))}}
+        assert asw.b_line(fake)["succeeds"]
+        fake["cells"]["main"]["conditions"]["B"]["settings"]["path 0.5"]["acc"] = 0.899
+        assert not asw.b_line(fake)["succeeds"]
         v = asw.verdicts(r["cells"]["main"])
         assert v["summary"]["range"]["U"]["settings"] == 14 and len(v["per_setting"]) == len(asw.settings())
         assert all(dd["k"] == [3] for dd in v["dynamics"].values())  # d = 4, l 2-3: two nodes at every sample's k = 3

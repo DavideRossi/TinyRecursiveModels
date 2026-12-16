@@ -2922,6 +2922,10 @@ means.
 
   Reported per α (and side) and per seed. Summarized at α = 0.5, and over α ∈ [0.2, 0.8] (the
   grid's 0.2, 0.3, …, 0.8, on both sides): the count of each verdict and the mean difference.
+- **B's absolute line** (added before the run): B succeeds if its final accuracy at n = d + 1
+  with α = 0.5 (the exact teacher mix from k = 3 on) is ≥ 0.90 in both cells, per seed. If B
+  fails, the reading is "all three fail: a basic lookup or traversal problem", whatever U and R
+  show.
 - **Dynamics** (thresholds added before the run): the main cell, D_k at k = 3 … 7 (the hops with
   two nodes in every sample), the median of the per-sample D_k at each hop, per pair and
   condition (U and R; B's is 0 from k = 4 by construction):
@@ -3337,7 +3341,8 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     - every position's p W_O v plus the query's own term sums to the attention output, and each
       edge's |c| is at most its attention × value norm;
     - α on the dead end equals 1 − α on the path;
-    - the verdicts at their thresholds' edges (accuracy against B: −0.05, −0.10; D_k: 0.8, 1.25);
+    - the verdicts at their thresholds' edges (accuracy against B: −0.05, −0.10; D_k: 0.8, 1.25;
+      B's line: 0.90 in every cell);
     - on a tiny S-TF run: k = 3 the same in every condition, B's D_k 0 after k = 3, the counts
       add up, the JSON written and the report printed with the verdicts; a hard-handoff run
       refused.
