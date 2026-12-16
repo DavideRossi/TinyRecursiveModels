@@ -44,7 +44,10 @@ for the PRIMARY layer, as n / mean / median for the others. The one-step map: at
 every condition), the alpha node's share of r and of the lookup (attention, attention x value norm)
 against alpha, with f(a) = a and g(a) = a^2 / (a^2 + (1 - a)^2) for reference. Perturbations: per
 sample D_k = (r_k(high) - r_k(low)) / (high - low) for the PAIRS (path side), per condition and
-hop; D_3 at 0.49/0.51 is the map's slope at 0.5 (local only). The reading's verdicts (README; computed
+hop; D_3 at 0.49/0.51 is the map's slope at 0.5 (local only). Saturation-aware: per hop the fraction of
+samples still uncommitted (r in COMMIT), and uncommitted at every hop K0 ... k (among the samples
+whose hops K0 ... k all have two nodes); per pair and hop the fraction of pairs on opposite branches
+(one r below COMMIT[0], the other above COMMIT[1]). The reading's verdicts (README; computed
 when printing, so --report gives them too): U and R against B's accuracy at the same alpha
 (ACC_SUCCEEDS, ACC_FAILS), per setting, at alpha = 0.5 and over SUMMARY_RANGE; the medians of D_k
 at the two-node hops through DYN_K against [D_LO, D_HI]; B's absolute line, per run: its accuracy at
@@ -85,6 +88,8 @@ D_LO, D_HI = 0.8, 1.25                  # [0.8, 1.25] preservation, above amplif
 DYN_K = 7                               # D_k read at k = 3 ... 7
 SUMMARY_RANGE = (0.2, 0.8)
 B_LINE = 0.90                           # B succeeds: accuracy at alpha = 0.5 >= 0.90 in every cell
+COMMIT = (0.1, 0.9)                     # r in [0.1, 0.9]: uncommitted; below / above: committed to a branch
+SAT_SHOW = (0.3, 0.5, 0.7)              # the alphas of the saturation table
 
 
 def settings() -> list:
@@ -318,9 +323,17 @@ def lookup_summary(look: np.ndarray, names: list) -> dict:
     return out
 
 
+def uncommitted(r: np.ndarray) -> np.ndarray:
+    lo, hi = COMMIT
+    return (r >= lo) & (r <= hi)
+
+
 def setting_summary(a: dict, ks: list, names: list) -> dict:
     kept = a["pa"] >= TAU
     kept_all = kept.all(1)
+    unc = uncommitted(a["r"])
+    two_so_far = np.cumprod(a["typ"] == 0, axis=1).astype(bool)  # hops K0 ... k all with two nodes
+    unc_so_far = np.cumprod(unc, axis=1).astype(bool)
     hops = {}
     for ki, k in enumerate(ks):
         g = {"all": {"n": int(len(kept)), "kept": float(kept[:, ki].mean()), "outside": dist(a["outside"][:, ki], True)}}
@@ -332,6 +345,10 @@ def setting_summary(a: dict, ks: list, names: list) -> dict:
                  "lookup": lookup_summary(a["look"][m, ki], names)}
             if name != "one":
                 x["r"] = dist(a["r"][m, ki], True)
+                x["uncommitted"] = float(unc[m, ki].mean())
+            if name == "two" and two_so_far[:, ki].any():
+                sel = two_so_far[:, ki]
+                x["uncommitted_through"] = {"n": int(sel.sum()), "rate": float(unc_so_far[sel, ki].mean())}
             g[name] = x
         hops[str(k)] = g
     return {"acc": float(a["acc"].mean()), "kept_all": float(kept_all.mean()),
@@ -369,10 +386,15 @@ def pair_summary(arrs: dict, ks: list) -> dict:
     for lo, hi in PAIRS:
         a, b = arrs[("path", lo)], arrs[("path", hi)]
         dk = (b["r"] - a["r"]) / (hi - lo)
+        lo_c, hi_c = COMMIT
+        opp = ((a["r"] < lo_c) & (b["r"] > hi_c)) | ((a["r"] > hi_c) & (b["r"] < lo_c))
         per = {}
         for ki, k in enumerate(ks):
-            per[str(k)] = {name: dist(dk[a["typ"][:, ki] == ti, ki]) for ti, name in enumerate(TYPES[:2])
-                           if (a["typ"][:, ki] == ti).any()}
+            per[str(k)] = {}
+            for ti, name in enumerate(TYPES[:2]):
+                m = a["typ"][:, ki] == ti
+                if m.any():
+                    per[str(k)][name] = dict(dist(dk[m, ki]), opposite=float(opp[m, ki].mean()))
         out[f"{lo:g}/{hi:g}"] = per
     return out
 
@@ -523,7 +545,36 @@ def print_cell(name: str, x: dict) -> None:
         for c in CONDITIONS:
             per = cs[c]["pairs"][pair]
             print(f"| {pair} | {c} | " + " | ".join(_span(per[k].get(t, {})) for k, t in dcols) + " |")
+    print_saturation(x)
     print_verdicts(x)
+
+
+def print_saturation(x: dict) -> None:
+    """Saturation-aware statistics (module docstring); "-" where the JSON predates them."""
+    cs = x["conditions"]
+    cols = [k for k, c in x["hop_types"].items() if c["two"]]
+    lo, hi = COMMIT
+    print(f"\n(5b) saturation: the fraction of samples uncommitted (r in [{lo:g}, {hi:g}]) at the hop, and at every "
+          f"hop from k = {K0} on (path side; hops with two nodes)\n")
+    print("| cond | alpha | " + " | ".join(f"k = {k}: at / through" for k in cols) + " |")
+    print("|---|---|" + "---|" * len(cols))
+    for c in CONDITIONS:
+        for a in SAT_SHOW:
+            hops = cs[c]["settings"][skey("path", a)]["hops"]
+            cells = []
+            for k in cols:
+                g = hops[k]["two"]
+                th = g.get("uncommitted_through")
+                cells.append(f"{_f(g.get('uncommitted'))} / {_f(th['rate']) if th else '-'}")
+            print(f"| {c} | {a:g} | " + " | ".join(cells) + " |")
+    print("\nthe paired runs: the fraction of pairs on opposite branches (one r below "
+          f"{lo:g}, the other above {hi:g}), per hop with two nodes\n")
+    print("| pair | cond | " + " | ".join(f"k = {k}" for k in cols) + " |")
+    print("|---|---|" + "---|" * len(cols))
+    for pair in (f"{p:g}/{q:g}" for p, q in PAIRS):
+        for c in CONDITIONS:
+            per = cs[c]["pairs"][pair]
+            print(f"| {pair} | {c} | " + " | ".join(_f(per[k]["two"].get("opposite")) for k in cols) + " |")
 
 
 def acc_verdict(diff: float) -> str:

@@ -2083,6 +2083,21 @@ def test_alpha_sweep():
             asw.main(["--out", out, "--report"])
         assert "(4) the lookup in core 1" in rep.getvalue() and "(6) the reading's verdicts" in rep.getvalue()
         assert "B's absolute line" in rep.getvalue()
+        assert "(5b) saturation" in rep.getvalue()
+        for x in r["cells"].values():
+            for cond in asw.CONDITIONS:
+                for key, v in x["conditions"][cond]["settings"].items():
+                    h3, prev = v["hops"]["3"]["two"], 1.0
+                    assert h3["uncommitted_through"]["rate"] == h3["uncommitted"], key
+                    for k in sorted(v["hops"], key=int):
+                        th = v["hops"][k].get("two", {}).get("uncommitted_through")
+                        if th:  # uncommitted at every hop so far: never rises with k
+                            assert th["rate"] <= prev + 1e-12 and 0 <= v["hops"][k]["two"]["uncommitted"] <= 1
+                            prev = th["rate"]
+                for pair, per in x["conditions"][cond]["pairs"].items():
+                    assert all(0 <= g["opposite"] <= 1 for hop in per.values() for g in hop.values())
+                    if cond == "B":  # B forgets alpha after k = 3: no pair splits later unless at k = 3
+                        assert all(g["opposite"] == 0 for k, hop in per.items() if int(k) > 3 for g in hop.values())
         bl = asw.b_line(r)
         assert set(bl["acc"]) == {"main", "control"} and bl["succeeds"] == all(v >= 0.9 for v in bl["acc"].values())
         assert ("all three fail" in rep.getvalue()) == (not bl["succeeds"])

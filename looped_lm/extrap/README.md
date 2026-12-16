@@ -41,7 +41,8 @@ The diagnostic on the S-TF checkpoints (no training):
 - **At d = 2, S-TF's trained depth,** snapping the handoff to the predicted support (τ = 0.1, fixed
   after these results) gives 0.970–0.979 in 3 of 3 seeds. Its own soft handoff gives 0.835–0.867,
   the exact teacher mix 0.983–0.993.
-- **S's split is even only on average,** and core layer 1's lookup amplifies the imbalance.
+- **S's split is even only on average,** and core layer 1's lookup amplifies the imbalance away
+  from balance. Near balance it changes gently, and the switch comes after it (the α sweep).
 - **Stage A's chain of thought stops by length,** on correct path nodes, while H walks to d = 12.
 
 S-TF resumed at stage 2 with the snapped handoff in its checks and grid (training unchanged):
@@ -71,6 +72,10 @@ four nodes; S-TF snapped and chain of thought):
   and accuracy at n = d + 1 by 0.05–0.08 (d = 8: within 0.01 of the prediction). **12,000 more**
   (36,000): the path side 0.557 (+0.102: still learning, 0.002 over the line), the width-4 cell
   0.621 (+0.046); accuracy at n = d + 1 0.76–0.78 at d = 4, at the prediction from d = 7.
+- **The blend at the fork** (single-fork S-TF, no training): the step from a blend is close to a
+  switch. Fed back its own readout (U), it keeps the path in about half the samples starting from
+  the exact teacher mix (accuracy 0.52–0.59 at α = 0.5); with the even mix handed over (B),
+  0.99–1.00. R fails too. By the stated reading, sensitivity to relative weights.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -1895,6 +1900,9 @@ attention at iteration 3, d ≥ 2, 7,000 samples per seed):
 - Reading, not tested: when the mix leans to b_1, the lookup mostly retrieves `b_1 > ⊥`. ⊥ is
   never in the frontier, so the output leaks to other targets and off the path. An even mix
   (oracle, or snapped) avoids it.
+- **Revised by the α sweep** ("The blend at the fork"): "amplifies the imbalance" doesn't hold near
+  balance. There the path edge's share goes from about 0.42 to 0.58 for α from 0.4 to 0.6, while the
+  readout switches; the switch happens after core layer 1's attention.
 
 **At d ≥ 3** (beyond S-TF's training for every handoff):
 - **The exact teacher mix:** 0.992–1.000 at n = d + 1, at every d = 3–8, with a step trained only
@@ -2847,7 +2855,7 @@ at width 4 fell by 0.067 over the first extension and only 0.014 over the second
 size: the imbalance between shares is still being learned, slowly; the leakage at width 4 has
 nearly stopped falling.
 
-## The blend at the fork: a no-training sweep (planned, not run)
+## The blend at the fork: a no-training sweep (U and R fail, B succeeds; amplification to commitment)
 
 What a single blended vector does with relative weights, on the single-fork S-TF runs
 (`b2_stfsnap_s0`–`_s2`, resumed with the snapped handoff; their final checkpoints), with no
@@ -2957,6 +2965,78 @@ python -m looped_lm.extrap.alpha_sweep --out checkpoints/extrap/branch_diag_alph
 ```
 
 The JSON is rewritten after each run (`"complete": false` until the last).
+
+**Result** (job log; 3 minutes on an L40S; 2,000 samples per cell; seeds 0 / 1 / 2 at steps
+6,000 / 4,500 / 3,000 of their snapped resumption).
+
+**B's absolute line: B succeeds** in every seed: 0.998 / 0.998 / 0.998 (main) and 0.992 / 0.998 /
+0.993 (control).
+
+**U and R against B: both fail, in every seed and both cells.**
+
+| cell | α = 0.5: U / R / B (seeds 0 / 1 / 2) | α ∈ [0.2, 0.8], 14 settings: U | R |
+|---|---|---|---|
+| main | 0.526 / 0.530 / 0.522; 0.771 / 0.775 / 0.766; 0.998 (all) | fails 10 / 10 / 10, succeeds 4 | fails 8, partial 2, succeeds 4 (each seed) |
+| control | 0.586 / 0.577 / 0.571; 0.591 / 0.584 / 0.570; 0.992 / 0.998 / 0.993 | fails 10 / 10 / 8, partial 0 / 0 / 2, succeeds 4 | the same as U |
+
+- **The reading: "U and R fail, B succeeds": sensitivity to relative weights matters.**
+- **U and R succeed only when the path node has at least 0.7 of the blend** (path side α = 0.7,
+  0.8; dead side 0.2, 0.3): within 0.027 of B there. At α = 0.6 U is 0.109–0.150 below B (main)
+  and 0.090–0.120 (control).
+- **R's lead over U in the main cell is not R's weights.** R reads the truth once the dead end has
+  ended: for ℓ = 6 (1,003 of the 2,000 samples) the handoff into k = 9 is a_7 alone. R's accuracy
+  at α ≤ 0.2 is 0.508–0.520, about the ℓ = 6 share; U's is 0.020–0.043. In the control (no such
+  hop) R equals U within 0.007 at every α.
+- **Leakage is small:** the mass outside F_2 at k = 3 has median 0.04–0.05 (q90 0.14–0.19) at
+  α = 0.5, and B's is the same at every two-node hop.
+
+**The one-step map is a steep switch.** r_3, the α node's share (main; median [q10, q90]):
+
+| α | 0.3 | 0.4 | 0.5 | 0.6 | 0.7 |
+|---|---|---|---|---|---|
+| seed 0 | 0.00 [0.00, 0.11] | 0.08 [0.00, 0.59] | 0.50 [0.11, 0.89] | 0.93 [0.42, 1.00] | 1.00 [0.88, 1.00] |
+| seed 1 | 0.00 [0.00, 0.09] | 0.09 [0.00, 0.61] | 0.51 [0.11, 0.90] | 0.91 [0.40, 1.00] | 1.00 [0.90, 1.00] |
+| seed 2 | 0.00 [0.00, 0.06] | 0.07 [0.00, 0.56] | 0.51 [0.10, 0.91] | 0.93 [0.48, 1.00] | 1.00 [0.96, 1.00] |
+| g(α) | 0.16 | 0.31 | 0.50 | 0.69 | 0.84 |
+
+- **Steeper than g:** at α ≤ 0.2 and ≥ 0.8 the median is 0.00 and 1.00. The control's medians
+  are within 0.03 of the main cell's.
+- **Even from the exact teacher mix (α = 0.5), the split per sample is wide:** q10 0.10–0.12, q90
+  0.88–0.91.
+- **The slope at 0.5** (local only): median 1.99–2.24 (main) and 1.70–2.14 (control); mean
+  3.7–4.2.
+- **Symmetric:** α on the dead node gives the path side's medians within 0.016 (main) and 0.038
+  (control).
+- **The mechanism: core 1's attention changes gently near 0.5, so the switch happens after it.**
+  - The path edge's share goes from about 0.42 to 0.58 for α from 0.4 to 0.6 (0.41–0.44 and
+    0.56–0.59, main), while r goes from 0.07–0.09 to 0.91–0.93.
+  - Attention × value norm gives the same shares within 0.03.
+  - Further out the attention saturates: 0.02–0.06 at α = 0.2, 0.94–0.98 at 0.8.
+  - The earlier reading, "core layer 1's lookup amplifies the imbalance" (the diagnostic on the
+    S-TF checkpoints), doesn't hold near balance.
+
+**Dynamics: by the thresholds, mixed (0.49 / 0.51) and equalization (0.20 / 0.22), in every seed,
+U and R.**
+- **0.49 / 0.51:** the median D_3 is 2.02 / 1.99 / 2.24, then ≤ 0.01 at k = 4 … 7 (main; control
+  1.70–2.14, then 0.01).
+- **0.20 / 0.22:** 0.00 at every hop.
+- **Why the medians are 0:** r saturates at 0 or 1; it doesn't return to 0.5. Past k = 3 most
+  samples' r is at 0 or 1 at both ends of the pair. At 0.20 r_3 is already 0.00.
+  - At 0.49 / 0.51 under U, q90 of D_k rises from 9.6–11.3 at k = 3 to 50 (1 / 0.02: the pair on
+    opposite branches) by k = 6–7 in seeds 0 and 2 (seed 1: 16.2 at k = 4, then 0 by k = 7). The
+    mean is 3.7–4.2 at k = 3 and 4.0–5.8 after.
+  - Under U at α = 0.5, the path is kept at k = 3 in 0.89–0.90 of the samples, at k = 4 in
+    0.60–0.62, and in 0.51–0.53 from k = 6 (main): each sample commits to one branch within two
+    hops, about as often to either.
+- **Saturation-aware statistics,** added to the report (table (5b)): per hop, the fraction of
+  samples still uncommitted (r ∈ [0.1, 0.9]), and uncommitted at every hop so far; for the paired
+  runs, the fraction of pairs on opposite branches (one r below 0.1, the other above 0.9).
+  - The per-hop fraction, from this run's r histograms (bins of 0.05; U, main): at α = 0.5, 0.80–0.82
+    at k = 3, 0.18–0.22 at k = 4, 0.04–0.06 at k = 5, at most 0.01 at k = 6–7. At α = 0.3 and 0.7,
+    0.06–0.11 at k = 3 and at most 0.02 after. R is the same within 0.01.
+  - The other two need the per-sample pairs: they come with the sweep rerun (below).
+- **Reading: amplification to commitment.** The map pushes every sample's share away from balance,
+  and within two hops nearly every sample has committed to one branch.
 
 ## Open directions
 
@@ -3343,6 +3423,9 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     - α on the dead end equals 1 − α on the path;
     - the verdicts at their thresholds' edges (accuracy against B: −0.05, −0.10; D_k: 0.8, 1.25;
       B's line: 0.90 in every cell);
+    - the saturation statistics: uncommitted at every hop so far never rises with k and equals the
+      per-hop fraction at k = 3; pairs on opposite branches are a fraction, and 0 under B after
+      k = 3;
     - on a tiny S-TF run: k = 3 the same in every condition, B's D_k 0 after k = 3, the counts
       add up, the JSON written and the report printed with the verdicts; a hard-handoff run
       refused.
