@@ -93,6 +93,8 @@ four nodes; S-TF snapped and chain of thought):
   not attributed to the lookup, seeds 1 and 2 created at it, all near the 0.5 line; the edges'
   content drives it, not position, in every seed. Core 1's heads work in pairs, each head
   committing to one edge; the pair's residual imbalance explains a quarter to a third of b_s.
+- **Heads as slots** (planned, not run): does the width cost at the hop after a fork fall with
+  8 heads × 32 instead of 4 × 64, at the same width and parameter count?
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -110,6 +112,7 @@ extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, atte
 extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
 extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
 extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading; --interventions (swap, scale, restrict); --lookup (the lookup asymmetry, the position swap): python -m looped_lm.extrap.offset_diag
+extrap/head_slots.py    fork-tree S runs: per head of the lookup layer, which candidate it commits to, the coverage by width; --verdict (heads as slots): python -m looped_lm.extrap.head_slots
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3543,6 +3546,204 @@ pair; their number may bound how many candidates a blend carries.
 
 **The offset thread is closed here.**
 
+## Heads as slots (planned, not run)
+
+**Question:** does the cost of wider frontiers at the hop after a fork fall with more attention
+heads?
+
+**Hypothesis:** heads act as slots for candidates. In the 4-head models of the offset check, the
+lookup layer's heads work in pairs, each head committing to one edge and the pair splitting the two
+candidates.
+
+**The one change:** 8 heads × 32 dims instead of 4 × 64, in every layer, at width 256.
+- **The same parameter count, exactly:** the attention's projections keep their shapes (qkv 768 ×
+  256, output 256 × 256) and RoPE has no parameters. The smoke test below gives 4,855,040 for
+  both.
+- **Confirmed for the existing 4-head models:** `extrap_p1` was built with WIDTH / 64 = 4 heads, and
+  the graded models report 4 heads.
+
+### Pipeline
+
+Identical for 4 and 8 heads, seeds 0–2:
+1. **Phase 1:** the existing `extrap_p1_s<seed>` (4 heads); for 8 heads, the same recipe into
+   `extrap_p1h8_s<seed>` (`HEAD_DIM=32`).
+2. **Single fork:** S-TF (frozen context, soft handoff, frontier targets, the mask, self-loops,
+   n_offset 1) with the snapped handoff (`--eval_snap 0.1`) in the stage checks from the start,
+   stages 1–4, gated (threshold 0.9, 30,000-step stage limit), from phase 1. Runs
+   `b2_h{4,8}_stf_s<seed>`.
+   - A run that hits a stage limit is flagged, and step 3 continues from its last checkpoint.
+3. **Multi-fork:** fork trees, stages 3–4 with a fixed budget, stage 3 6,000 steps and stage 4
+   18,000, from step 2's last checkpoint. Runs `b2_h{4,8}_mf_s<seed>`.
+   - **Stage 4's 18,000 steps through the extension:** a 6,000 + 6,000 run, then
+     `--extend_steps 12000`. The learning rate is constant after warm-up, and the resume restores
+     the weights, the optimizer, the step and the data stream (tested equal to an uninterrupted
+     run), so this is the 6,000 / 18,000 budget.
+   - **The 12,000-step trend** comes with it: the extension keeps `ckpt_step12000.pt`,
+     `grid_step12000.json` and `result_step12000.json`.
+
+The existing 4-head runs (`b2_mf_stf`) are not reused: they come from S-TF trained 30,000 steps at
+stage 2 on its own handoff, then resumed with the snapped one. Their numbers at the same budget
+(24,000 steps: width-3 and width-4 gaps 0.196 and 0.386) are the scale of the effect, not the
+comparison.
+
+### Measures
+
+**Primary: path survival at d = 4, k = 3 by the width of F_2 (2 / 3 / 4)**, the primary cell of
+"More forks" (`halt_diag`, 4,000 samples), at 24,000 steps and at 12,000 for the trend; with the
+same split by side (`halt_diag --split`, 16,000 samples).
+
+**Mechanism** (`head_slots.py`, 4,000 samples at d = 4, the same cell):
+- **The input:** the model's snapped forward, kept to the samples whose snapped support at k = 2
+  equals F_1 = {a_1, c_1}. The vector handed to k = 3 is then exactly the even mix of a_1 and
+  c_1, the same input for both head counts.
+- **The candidates:** the nodes of F_2, each read through its edge from its parent in F_1 (three
+  tokens). A forking a_1 has two such edges.
+- **Per head, in the lookup layer (core 1):** each candidate's share of the head's attention on the
+  candidates' edges. The head **commits** to the candidate with the largest share if that share is
+  ≥ 0.75 (also reported at 0.6 and 0.9), else to none; and the role of that candidate (a_2, its
+  sibling, or one of c_1's children).
+- **The pairing structure:** per pair of heads, the fraction committing to the same candidate; at
+  width 2 also the correlation of their share differences (a_2's edge minus the other's), as in
+  the offset check.
+- **Coverage:** the number of distinct candidates the committed heads cover, by width (at most the
+  number of heads), and the fraction with every candidate covered.
+- **The link to survival:** a_2 kept at k = 3 when a committed head covers a_2, and when none does.
+- Reported per width and per side / width, for both head counts.
+
+### The prediction, stated before results
+
+Gaps: gap_w = survival at width 2 − survival at width w, in the primary cell at 24,000 steps. The
+4-head reference is pooled over its 3 runs (the seeds aren't paired across head counts: different
+initializations sharing only the data stream).
+- **Uninformative widths:** where the 4-head pooled gap is below 0.10, halving it is within noise (the
+  SE of a gap is about 0.02); that width is reported as uninformative instead of a verdict.
+- **The gaps halve:** in at least 2 of the 3 8-head runs, the gap at every informative width (3 and
+  4) is at most half the 4-head pooled gap, in the same run.
+- **The coverage tracks the width:** the 8-head runs' mean coverage (at 0.75, pooled) is ≥ w − 0.5
+  at widths 2, 3 and 4.
+- **Heads as slots is supported** if the gaps halve and the coverage tracks.
+- **Otherwise:**
+  - the gaps halve without the coverage tracking: the width cost falls with more heads, but not
+    through slots;
+  - the coverage tracks without the gaps halving: the heads cover the candidates, and the loss
+    happens downstream;
+  - neither: heads aren't the binding limit. Caveat: 32-dim heads may be too narrow; the follow-up
+    would be 8 × 64 at width 512.
+- **The verdict's scope:** full with both widths informative; partial (on the informative width
+  alone, so marked) with one; none with neither.
+- **The guard:** a gap can also shrink because width 2 gets worse. If the 8-head width-2 survival
+  (pooled) is more than 0.03 below the 4-head one, the report flags it next to the verdict.
+
+`head_slots.py --verdict` applies these from `halt_diag`'s and its own JSONs.
+
+### Plan check: what is ill-defined or confounded
+
+- **Step 2 is gated,** so the training before step 3 can differ between head counts and seeds. The
+  steps per stage are reported next to the result; a run that hits a stage limit is flagged.
+- **32-dim heads differ in more than their number:** the logits' scale (1 / √32), 16 RoPE frequency
+  pairs instead of 32, and less room per query and key for content. The offset check found the
+  lookup driven by content, not position, so narrower keys are the likelier cost (the caveat above).
+- **Phase 1 ends by its criterion,** not at a fixed length, so 8 heads may train a different number
+  of steps there. Reported (the 4-head runs ended at 5,500–5,750).
+- **Width comes with shape** (width 2: S2, 3: S3, 4: S4b), as in "More forks". The split by side
+  isolates the path side, where all of the width-3 cost was.
+- **Commitment is a definition,** set here; coverage is capped at 4 for the 4-head models. Width 4
+  can still be covered with 4 heads, so "tracks" doesn't favour 8 heads by construction; the pairs
+  seen at 4 heads would cover 2 distinct candidates.
+- **τ = 0.1 is fixed:** an even readout gives 1/w per node (0.25 at width 4). A cost from the snap is
+  the same for both head counts.
+- **The mechanism's samples are a subset:** those whose support at k = 2 equals F_1 (at one fork,
+  d = 4, the support matched at k = 2 in 0.993–0.999 of the samples; the fraction is reported). The
+  coverage reads the lookup on an exact input; the survival is over every sample of the cell.
+
+### Implementation
+
+- **`slurm/train_looped_lm.sbatch`:** `HEAD_DIM` (default 64), heads = WIDTH / HEAD_DIM.
+- **`train_extrap.py`:** unchanged; `--num_heads` and `--head_dim` were already flags, and
+  `--init_from` refuses a different model config.
+- **`head_slots.py`:** the mechanism and the verdict, with tests. `halt_diag.py` and the grid don't
+  depend on the number of heads.
+- **The smoke test** (CPU, done): phase 1 for 4 × 64 and 8 × 32 (4 steps each), then S-TF with
+  `--eval_snap 0.1` from those weights, stages 1–2 (the ⊥ row added to the embedding, the snapped
+  checks and grid); then fork trees, stages 3–4 with the budget and the extension (resumed at the
+  budget's end, the earlier checkpoint kept); then `halt_diag`, `head_slots` and `--verdict` on
+  them. All ran, for both head counts. The untrained weights keep no sample at k = 2, so the
+  mechanism's and the verdict's numbers were empty there (the verdict reports the widths as
+  missing); the unit test covers them.
+
+### Cost (estimates)
+
+| part | per run | total |
+|---|---|---|
+| Phase 1, 8 heads (3 runs) | about 8–20 minutes | about 0.5 GPU-h |
+| Step 2, single fork, gated (6 runs) | 10 minutes – 2 h; about 3–6 h at every stage limit | about 3–8 GPU-h; up to about 30 |
+| Step 3, fork trees, 24,000 steps (6 runs) | 1.5–2 h (93–171 ms per step at 774 tokens) | about 9–12 GPU-h |
+| `halt_diag` (cell and split), 12,000 and 24,000 steps; `head_slots` | | about 2–4 GPU-h |
+
+**Total:** about 15–25 GPU-h expected; up to about 45 if step 2 runs to its stage limits.
+
+### Commands
+
+```bash
+# 0. phase 1, 8 heads (the 4-head runs exist)
+for s in 0 1 2; do
+    RUN_NAME=extrap_p1h8_s$s DEPTH=2 WIDTH=256 HEAD_DIM=32 SEED=$s sbatch -p "${PART:-l40s}" \
+        -J looped_lm_extrap_p1h8_s$s --time=01:00:00 slurm/train_looped_lm.sbatch --prelude_layers 1 \
+        --coda_layers 1 --mlp_hidden 1024 --n_loops 2 --injection linear --n_loops_min 1 --n_loops_max 2 \
+        --data_config looped_lm/diagnostics/configs/induction_long.json --steps 15000 --lr 3e-4 \
+        --min_lr_ratio 1.0 --compile true --end_logs 3 --end_threshold 0.95 --end_extra 2000
+done
+
+B2="--preset pilot --branching 2 --dead_end_shorter true --dead_end_terminals true --edges 136 \
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true"
+STF="--walk_supervision true --walk_target frontier --frozen_context true --handoff soft --eval_snap 0.1"
+# 1. single fork: the 4-head runs now; the 8-head runs once their phase 1 has ended (end.json completed)
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_h4_stf_s$s --time=08:00:00 slurm/extrap.sbatch train_extrap $B2 $STF \
+        --num_heads 4 --head_dim 64 --run_name b2_h4_stf_s$s --seed $s \
+        --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+done
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_h8_stf_s$s --time=08:00:00 slurm/extrap.sbatch train_extrap $B2 $STF \
+        --num_heads 8 --head_dim 32 --run_name b2_h8_stf_s$s --seed $s \
+        --init_from checkpoints/looped_lm/extrap_p1h8_s$s/ckpt_latest.pt
+done
+
+MF="--preset pilot --branching 2 --fork_tree true --dead_end_shorter true --dead_end_terminals true --edges 248 \
+    --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true --stages 3,4 \
+    --stage_budget true --stage_steps 6000"
+# 2. fork trees, once step 2 has ended: 6,000 + 6,000, then stage 4 extended by 12,000 (queued behind it)
+for h in 4 8; do
+    if [ $h = 4 ]; then HD="--num_heads 4 --head_dim 64"; else HD="--num_heads 8 --head_dim 32"; fi
+    for s in 0 1 2; do
+        A="$MF $STF $HD --run_name b2_h${h}_mf_s$s --seed $s --init_from checkpoints/extrap/b2_h${h}_stf_s$s/ckpt_latest.pt"
+        jid=$(sbatch --parsable -p "${PART:-l40s}" -J extrap_b2_h${h}_mf_s$s --time=04:00:00 \
+            slurm/extrap.sbatch train_extrap $A)
+        sbatch -p "${PART:-l40s}" --dependency=afterok:$jid -J extrap_b2_h${h}_mf_x_s$s --time=04:00:00 \
+            slurm/extrap.sbatch train_extrap $A --extend_steps 12000
+    done
+done
+
+# 3. after the extensions: the cell, the split and the mechanism, at 24,000 and 12,000 steps
+for h in 4 8; do
+    R="checkpoints/extrap/b2_h${h}_mf_s0 checkpoints/extrap/b2_h${h}_mf_s1 checkpoints/extrap/b2_h${h}_mf_s2"
+    for c in latest step12000; do
+        sbatch -p "${PART:-l40s}" -J extrap_halt_h${h}_$c --time=02:00:00 slurm/extrap.sbatch halt_diag --snap $R \
+            --ckpt $c --samples 4000 --out checkpoints/extrap/halt_diag_h${h}_$c.json
+        sbatch -p "${PART:-l40s}" -J extrap_split_h${h}_$c --time=01:00:00 slurm/extrap.sbatch halt_diag --split \
+            --snap $R --ckpt $c --samples 16000 --out checkpoints/extrap/halt_diag_split_h${h}_$c.json
+        sbatch -p "${PART:-l40s}" -J extrap_head_slots_h${h}_$c --time=01:00:00 slurm/extrap.sbatch head_slots \
+            --runs $R --ckpt $c --out checkpoints/extrap/branch_diag_head_slots_h${h}_$c.json
+    done
+done
+
+# 4. the verdict (locally, after fetching)
+python -m looped_lm.extrap.head_slots --verdict \
+    --halt4 checkpoints/extrap/halt_diag_h4_latest.json --halt8 checkpoints/extrap/halt_diag_h8_latest.json \
+    --slots4 checkpoints/extrap/branch_diag_head_slots_h4_latest.json \
+    --slots8 checkpoints/extrap/branch_diag_head_slots_h8_latest.json
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -3978,3 +4179,15 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     - on a tiny S-TF run, the CLI writes the JSON and the report prints with the reading, with
       `--interventions` the interventions' table and with `--lookup` the lookup's; a hard-handoff
       run and a cell with dead ends shorter than 2 refused.
+  - `head_slots.py`:
+    - the candidates' edges: each F_2 node's edge from its parent in F_1 (parent, `>`, the node);
+    - on a tiny fork-tree S run with eval_snap, with 2 × 16 and 4 × 8 heads (the same parameter
+      count): per sample the width, the roles (a_2 once, its sibling where it has one), the
+      snapped support at k = 2 against F_1, a_2 kept at k = 3 and each head's share of each
+      candidate's edge in core 1, all against a direct reference; the sides give `halt_diag`'s split
+      counts;
+    - the commitments (at 0.75 exactly), the coverage and the summary on known inputs (per head,
+      the roles, the pairs, the share differences' correlation, kept when a_2 is covered or not);
+    - the verdict at its lines (0.10 uninformative, halving at exactly 0.5, 2 of 3 runs, w − 0.5,
+      the guard at 0.03) and its cases, partial and none included; the CLI, the report and the
+      verdict print; a single-fork run and a lookup layer past the core refused.

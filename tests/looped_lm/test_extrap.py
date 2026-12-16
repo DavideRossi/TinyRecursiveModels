@@ -2579,6 +2579,197 @@ def test_offset_diag():
             except ValueError:
                 pass
 
+def _fake_halt(rates: dict, n: int = 1024) -> dict:
+    """A halt_diag run whose primary cell (d = 4, k = 3) has survival rates[w] at each width w."""
+    W = 5
+    kept = [[0.0] * W for _ in range(4)]
+    of = [[0.0] * W for _ in range(4)]
+    for w, r in rates.items():
+        kept[3][w], of[3][w] = r * n, float(n)
+    return {"kind": "snap", "per_depth": {"4": {"hops": {"after": {"kept_k": kept, "of_k": of,
+                                                                   "p_path_k": [[0.0] * W for _ in range(4)]}}}}}
+
+
+def _fake_slots(cov: dict, n: int = 100) -> dict:
+    return {"by_width": {str(w): {"n": n, "by_thr": {"0.75": {"coverage": c}}} for w, c in cov.items()}}
+
+
+def test_head_slots():
+    """head_slots.py (README "Heads as slots"): the candidates' edges (parent in F_1 > candidate); on a
+    tiny fork-tree S run with eval_snap, per sample the width, the side (halt_diag's split counts), the
+    roles, the support at k = 2 against F_1, a_2 kept at k = 3 and each head's share of each
+    candidate's edge in the lookup layer, all against a direct reference; 4 x 8 and 2 x 16 heads with
+    the same parameter count; the commitments, the coverage and the summary on known inputs; the
+    verdict at its lines (0.10 uninformative, halving at 0.5, 2 of 3 runs, w - 0.5, the guard 0.03) and
+    its cases; the CLI, the report and the verdict print; refused runs."""
+    import contextlib
+    import io
+    import numpy as np
+    from looped_lm.dataset_generation.vocab import ARROW
+    from looped_lm.extrap import halt_diag as hd
+    from looped_lm.extrap import head_slots as hs
+    from looped_lm.extrap.frozen import frozen_readout, node_ids, snap_support
+    # the commitments and the coverage on known shares
+    sh = torch.tensor([[[0.75, 0.125, 0.125], [0.25, 0.25, 0.0], [0.0, 0.0, 0.0], [0.0, 0.375, 0.125]]])
+    assert hs.commitments(sh, 0.75).tolist() == [[0, -1, -1, 1]]     # 0.75 of the candidates' attention commits
+    assert hs.commitments(sh, 0.5).tolist() == [[0, 0, -1, 1]]
+    assert hs.commitments(sh, 0.76).tolist() == [[-1, -1, -1, -1]]
+    assert hs.coverage(torch.tensor([[0, -1, -1, 1], [2, 2, 2, -1], [-1, -1, -1, -1]]), 3).tolist() == [2, 1, 0]
+    spans = torch.tensor([[[1, 2, 3], [7, 8, 9], [-1, -1, -1]]])
+    probs = torch.zeros(1, 2, 12)
+    probs[0, 0, 1:4] = 0.1
+    probs[0, 1, 8] = 0.5
+    assert torch.allclose(hs.candidate_shares(probs, spans), torch.tensor([[[0.3, 0.0, 0.0], [0.0, 0.5, 0.0]]]))
+    # a tiny fork-tree S run (and one with twice the heads at half the size, the same parameters)
+    data = ExtrapData(edges=248, num_targets=8, fork_tree=True, **B2)
+    tree = dict(edges=248, grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
+                walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier", fork_tree=True,
+                eval_snap=0.1, **B2)
+    with tempfile.TemporaryDirectory() as d:
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="t2", stages="3,4", **tree), tiny_cfg(vocab_size=data.vocab_size))
+            train(run_cfg(d, run_name="t4", stages="3,4", **tree),
+                  tiny_cfg(vocab_size=data.vocab_size, num_heads=4, head_dim=8))
+            single = dict(tree, edges=72, fork_tree=False)
+            train(run_cfg(d, run_name="one", stages="1,2", **single),
+                  tiny_cfg(vocab_size=ExtrapData(edges=72, num_targets=8, **B2).vocab_size))
+        m2, t, _, _ = ex_grid.load_run(os.path.join(d, "t2"))
+        m4, _, _, _ = ex_grid.load_run(os.path.join(d, "t4"))
+        assert m4.config.num_heads == 4 and m2.config.num_heads == 2
+        assert sum(p.numel() for p in m2.parameters()) == sum(p.numel() for p in m4.parameters())
+        batch = eval_set(data, 4, 12)
+        tok, front = batch["tokens"], batch["frontier"][:, 0]
+        sp = hs.candidate_edges(tok, front[:, 1], front[:, 2])
+        for row in range(12):
+            for f in range(front.shape[-1]):
+                cnd = int(front[row, 2, f])
+                if cnd < 0:
+                    assert (sp[row, f] == -1).all()
+                    continue
+                p0 = int(sp[row, f, 0])
+                assert int(tok[row, p0]) in front[row, 1].tolist() and int(tok[row, p0 + 1]) == ARROW
+                assert int(tok[row, p0 + 2]) == cnd and (p0 - 1) % 3 == 0
+        for model, H in ((m2, 2), (m4, 4)):
+            s = hs.slot_samples(model, batch, 0.1, isolation(t), bs=5)
+            assert s["shares"].shape == (12, H, front.shape[-1])
+            assert s["width"].tolist() == (front[:, 2] >= 0).sum(-1).tolist()
+            a2, sib = batch["walk"][:, 0, 2], batch["sibling"][:, 0, 2]
+            for row in range(12):
+                rl = s["role"][row].tolist()
+                assert rl.count(0) == 1 and rl.count(1) == int(sib[row] >= 0)
+                assert front[row, 2, rl.index(0)] == a2[row]
+            # the reference: the support at k = 2 and 3, and core 1's attention at k = 3, read directly
+            ids = node_ids(model.config.vocab_size, "cpu")
+            col = {int(v): i for i, v in enumerate(ids)}
+            st, probe = {}, {"k": 3}
+
+            def readout(kk, h):
+                st[kk] = snap_support(model, h[:, :1], 0.1)[:, 0]
+            with torch.no_grad():
+                frozen_readout(model, tok, batch["pos"], 3, readout, attention_mask(tok, isolation(t)), "soft", None,
+                               snap=0.1, probe=probe)
+            att = probe["attn"][hs.LOOKUP_LAYER][:, :, 0]
+            for row in range(12):
+                f1 = {int(v) for v in front[row, 1] if v >= 0}
+                sup2 = {int(ids[j]) for j in torch.nonzero(st[2][row]).flatten()}
+                assert bool(s["cond"][row]) == (sup2 == f1)
+                assert bool(s["kept"][row]) == bool(st[3][row, col[int(a2[row])]])
+                for f in range(front.shape[-1]):
+                    want = 0.0 if front[row, 2, f] < 0 else float(att[row, :, sp[row, f]].sum(-1)[0])
+                    for h in range(H):
+                        w_h = 0.0 if front[row, 2, f] < 0 else float(att[row, h, sp[row, f]].sum())
+                        assert abs(s["shares"][row, h, f] - w_h) < 1e-5
+                    assert want >= 0
+        # the sides: the same counts per side / width as halt_diag's split
+        s = hs.slot_samples(m2, batch, 0.1, isolation(t), bs=5)
+        split = hd.cell_split(m2, batch, 0.1, isolation(t))
+        got = {}
+        for sd_, w in zip(s["side"].tolist(), s["width"].tolist()):
+            key = f"{hd.SIDES[sd_]}/{w}"
+            got[key] = got.get(key, 0) + 1
+        assert got == {k: int(v["n"]) for k, v in split.items()}
+        # the summary on known inputs: 4 heads, width 2; heads 0 / 1 commit to a_2 / the other, head 2 to
+        # a_2 in half the samples, head 3 never
+        N = 8
+        shares = np.zeros((N, 4, 4))
+        shares[:, 0, 0], shares[:, 1, 1] = 1.0, 1.0
+        shares[:4, 2, 0], shares[4:, 2, 1] = 1.0, 1.0
+        shares[:, 3, :2] = 0.5
+        shares[:, 0, 1] = np.linspace(0.0, 0.2, N)      # a share difference that varies for the correlations
+        shares[:, 1, 0] = np.linspace(0.0, 0.2, N)
+        syn = {"shares": shares, "role": np.tile([0, 2, -1, -1], (N, 1)), "kept": np.array([1, 1, 1, 0, 1, 0, 0, 0]),
+               "width": np.full(N, 2), "side": np.zeros(N, dtype=int), "cond": np.ones(N, dtype=bool)}
+        x = hs.summarize(syn, np.ones(N, dtype=bool), 2)
+        assert x["n"] == N and x["heads"] == 4 and x["kept"] == 0.5
+        assert x["by_thr"]["0.75"]["coverage"] == 2 and x["by_thr"]["0.75"]["all_covered"] == 1
+        assert x["by_thr"]["0.75"]["committed"] == 3
+        ph = x["per_head"]
+        assert [p["committed"] for p in ph] == [1, 1, 1, 0]
+        assert ph[0]["role"] == {"a2": 1, "sibling": 0, "other": 0} and ph[1]["role"]["other"] == 1
+        assert ph[2]["role"] == {"a2": 0.5, "sibling": 0, "other": 0.5}
+        assert x["same"][0][2] == 0.5 and x["same"][1][2] == 0.5 and x["same"][0][1] == 0 and x["same"][0][3] == 0
+        assert x["link"] == {"covered_n": N, "covered_kept": 0.5, "uncovered_n": 0, "uncovered_kept": None}
+        assert abs(x["delta_corr"][0][1] + 1) < 1e-9          # head 0's difference falls as head 1's rises: a pair
+        syn["shares"][:4, 0, :] = 0.0                          # head 0 silent on the first four: a_2 uncovered there
+        syn["shares"][:4, 2, :] = 0.0
+        x = hs.summarize(syn, np.ones(N, dtype=bool), 2)
+        assert x["link"]["uncovered_n"] == 4 and x["link"]["uncovered_kept"] == 0.75 and x["link"]["covered_kept"] == 0.25
+        # the verdict at its lines
+        h4 = [_fake_halt({2: 0.75, 3: 0.5, 4: 0.25})] * 3      # 4-head gaps 0.25 and 0.5
+        ok8 = _fake_halt({2: 0.75, 3: 0.625, 4: 0.5})           # gaps exactly half: halved
+        no8 = _fake_halt({2: 0.75, 3: 0.5, 4: 0.5})
+        tracks, not_tracks = [_fake_slots({2: 1.5, 3: 2.5, 4: 3.5})], [_fake_slots({2: 1.5, 3: 2.5, 4: 3.4})]
+        v = hs.verdict(h4, [ok8, ok8, no8], tracks)
+        assert v["halve"] and v["tracks"] and v["case"] == "heads as slots supported" and v["scope"] == "full"
+        assert v["widths"][3]["halved"] == [True, True, False] and not v["guard"]
+        assert not hs.verdict(h4, [ok8, no8, no8], tracks)["halve"]
+        assert "not through slots" in hs.verdict(h4, [ok8, ok8, ok8], not_tracks)["case"]
+        assert "downstream" in hs.verdict(h4, [no8] * 3, tracks)["case"]
+        assert "binding limit" in hs.verdict(h4, [no8] * 3, not_tracks)["case"]
+        w3_small = [_fake_halt({2: 0.75, 3: 0.6875, 4: 0.25})] * 3    # 4-head gap 0.0625 at width 3
+        v = hs.verdict(w3_small, [ok8] * 3, tracks)
+        assert v["widths"][3]["result"] == "uninformative" and v["scope"] == "partial" and "partial" in v["case"]
+        both_small = [_fake_halt({2: 0.75, 3: 0.6875, 4: 0.6875})] * 3
+        assert hs.verdict(both_small, [ok8] * 3, tracks)["case"].startswith("no verdict")
+        edge = [_fake_halt({2: 0.75, 3: 0.65, 4: 0.25})] * 3            # gap 0.10: informative
+        assert hs.verdict(edge, [ok8] * 3, tracks)["widths"][3]["result"] != "uninformative"
+        low = _fake_halt({2: 0.71875, 3: 0.59375, 4: 0.46875})          # width 2 0.03125 below the 4-head one
+        assert hs.verdict(h4, [low] * 3, tracks)["guard"]
+        assert not hs.verdict(h4, [_fake_halt({2: 0.734375, 3: 0.609375, 4: 0.484375})] * 3, tracks)["guard"]
+        # the CLI, the report, the verdict; refused runs
+        out = os.path.join(d, "slots.json")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            assert hs.main(["--runs", os.path.join(d, "t2"), os.path.join(d, "t4"), "--samples", "12", "--bs", "6",
+                            "--device", "cpu", "--out", out]) == 0
+        res = json.load(open(out))
+        assert res["complete"] and [r["heads"] for r in res["runs"]] == [2, 4]
+        assert set(res["runs"][0]["by_width"]) == {"2", "3", "4"} and "per head (at 0.75)" in log.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            hs.main(["--out", out, "--report"])
+        assert "coverage" in rep.getvalue()
+        h4p, h8p = os.path.join(d, "h4.json"), os.path.join(d, "h8.json")
+        json.dump({"runs": h4}, open(h4p, "w"))
+        json.dump({"runs": [ok8, ok8, no8]}, open(h8p, "w"))
+        with contextlib.redirect_stdout(io.StringIO()) as ver:  # the tiny runs' slots: few samples with cond
+            hs.main(["--verdict", "--halt4", h4p, "--halt8", h8p, "--slots4", out, "--slots8", out])
+        want = hs.verdict(h4, [ok8, ok8, no8], res["runs"])["case"]
+        assert "the prediction" in ver.getvalue() and f"**{want}**" in ver.getvalue() and "## t4" in ver.getvalue()
+        for bad in (os.path.join(d, "one"),):
+            try:
+                hs.slots_run(bad, "cpu", samples=4)
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        hs.LOOKUP_LAYER = 2
+        try:
+            hs.slot_samples(m2, batch, 0.1, isolation(t))
+            raise AssertionError("a lookup layer past the core accepted")
+        except ValueError:
+            pass
+        finally:
+            hs.LOOKUP_LAYER = 1
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
