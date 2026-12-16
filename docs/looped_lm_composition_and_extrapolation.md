@@ -230,6 +230,7 @@ Error per hop is measured with the true node handed over. Measured instead as th
   - Per sample, S's split is far from even: the path's share is below 0.3 in about 20% of samples and above 0.7 in another 20%.
   - The lookup amplifies the imbalance: in core layer 1, the path edge's share of attention rises 1.36–1.43 times as fast as the path's share in the mix.
   - A reading, not tested: when the mix leans to the dead end, the lookup mostly retrieves the dead end's ⊥, and the path is lost.
+  - Corrected by the later sweep (see "The blend's dynamics" below): near balance, core 1's attention moves only gently, and the switch happens after it.
 - **Snapping repairs depth 2.** The snapped handoff is the even mix over the nodes with readout probability ≥ τ. It scores 0.97–0.98 at τ = 0.1, against 0.98–0.99 with the exact teacher mix. τ = 0.1 was chosen after these results; at 0.2, the snapped support drops a true frontier node in about 20% of samples.
 - **Resumed from depth 2 with snapping in the checks and at inference,** with training unchanged, all three seeds passed depths 3 and 4 in 1,000–3,000 steps each.
   - **Beyond depth 4,** accuracy falls by about 0.03 per depth.
@@ -255,12 +256,50 @@ Error per hop is measured with the true node handed over. Measured instead as th
   - H-TF never trained at depth 4, while the resumed S did; depth 3 is the fair comparison point;
   - no length-generalization help for chain of thought.
 
+### More forks (not yet fact-checked)
+
+- **Shapes:** each sample is a binary tree with 2–4 leaves. At every fork, a coin picks which child the path takes, so dead ends fork with the same statistics as the path (decoy forks), and no fork reveals the path locally. The frontier is up to 4 wide.
+- **Training:** S-TF and chain of thought were continued from their single-fork checkpoints, with a fixed step budget per stage instead of the 0.9 gate.
+- **Primary test:** survival of the path node at the hop after the fork at x (d = 4, k = 3), by frontier width. After 12k, 24k and 36k steps of stage 4:
+
+  | width | 12k | 24k | 36k |
+  |---|---|---|---|
+  | 2 | 0.904 | 0.961 | 0.973 |
+  | 3 | 0.670 | 0.765 | 0.805 |
+  | 4 | 0.529 | 0.575 | 0.621 |
+
+  Wider frontiers cost more. The cost appears only where a node inside the blend branches on the path side; widening after a decoy fork is harmless.
+- **The mechanism is not "one successor per branching component".** Both children of a node that branches inside a blend get shrunk shares (0.08 each against 0.71 for the other child, at 12k), and both fall under τ together. With training, the shares move toward even, but slowly.
+- **Training stopped at 36k steps:**
+  - the path-side gains halved (+0.224, then +0.102);
+  - width 4 rose only +0.046 per extension;
+  - the mass outside the frontier at width 4 fell by 0.067, then by only 0.014.
+
+  This is treated as a practical limit of a single blended vector at this size.
+
+### The blend's dynamics (no-training sweep, not yet fact-checked)
+
+- **Setup:** at the first two-node hop, the model is handed a controlled mix α of the two branches. Three kinds of feedback are compared at the following hops: its own soft readout (U); its readout restricted to the two true nodes (R); and the true frontier, evenly weighted (B).
+- **Results:**
+  - **B succeeds** (0.99+).
+  - **U and R fail** even at α = 0.5 (U: 0.52–0.53 at d = 8). They succeed only when the path holds at least 0.7 of the blend.
+  - **Leakage is small,** 4–5% outside the frontier, the same under B.
+- **The one-step map is a near-step function.** The output share goes from about 0.08 at α = 0.4 to about 0.92 at α = 0.6, much steeper than the amplification curve α²/(α² + (1−α)²). Even at α = 0.5, the share per sample ranges from 0.1 to 0.9.
+- **Each sample commits to one branch within about two hops,** about equally often to either. Pairs started at 0.49 and 0.51 end on opposite branches.
+- **The switch is not in the lookup.** Near balance, core 1's attention moves gently (0.42 → 0.58 for α 0.4 → 0.6); the sharpening happens after it.
+- **Interpretation:**
+  - Left to its own soft dynamics, the loop destroys uncertainty, and it does so almost at once. Snapping kept both branches alive by re-equalizing them at every hop, which keeps whether each branch is possible but discards how likely it is.
+  - Training only ever showed the step pure (0 or 1) or exactly even (0.5) inputs, and a steep switch is compatible with that. So this shows what the network does when never asked to keep graded weights, not what it can do.
+  - The next test is training it to carry graded weights handed in only through the handoff.
+
 ## 9. Open questions and next steps
 
 - **LATER: a dedicated feedback block.** The handoff now goes through the coda and head, whose softmax over the vocabulary exists only because they are the model's output stage. A dedicated block could:
   - decode to a learned codebook, keeping a fixed alphabet without requiring states that have token names;
   - keep the fed-back state separate from the answer readout, as TRM separates z from y;
-  - use slots, one vector per candidate, so that no lookup sees a blend.
+  - use slots, one vector per candidate, so that no lookup sees a blend. Slots with a rule for allocating them amount to a beam search in latent space, and they can't be retrofitted into an existing architecture. They are useful only as a reference for what is achievable. Their accuracy can be estimated from measured numbers without building them: H's per-hop accuracy (about 0.995), and the single-node fork readout at k = 2 (0.99+).
+
+  The version that could be retrofitted is a learned head at the loop boundary that writes a structured handoff into the latent vector, possibly into a few added dimensions. That would be an adapter on a frozen base, in the place loopedqwen puts its gated workspace adapter. It would separate the candidates' identities from their confidence without leaving the single-vector format.
 
   Teacher forcing stays possible whenever the true intermediate state is known: an encoder of that state gives the target code. To revisit once branching 2 is settled.
 - **More branch points:** a frontier larger than two nodes, to see whether lookups on blends and snapping to sets scale.
