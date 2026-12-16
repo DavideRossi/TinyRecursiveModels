@@ -292,8 +292,31 @@ Error per hop is measured with the true node handed over. Measured instead as th
   - Training only ever showed the step pure (0 or 1) or exactly even (0.5) inputs, and a steep switch is compatible with that. So this shows what the network does when never asked to keep graded weights, not what it can do.
   - The next test is training it to carry graded weights handed in only through the handoff.
 
+### Carrying graded weights (not yet fact-checked)
+
+- **Graded handoff training:** starting from the single-fork S checkpoints, 18k steps. At each two-node hop, the teacher hands over the true frontier weighted α : 1−α, with α drawn per query from [0.05, 0.95]. The per-iteration targets carry the same weights. α enters only through the handoff, never through the context.
+- **Result (control cell, d = 4): the switch is gone.**
+  - The local slope at α = 0.5 fell from about 2 to 0.3–0.5.
+  - The median output tracks α from 0.2 to 0.8.
+  - Accuracy from an even mix rose from 0.57 to 0.82–0.84.
+- **What remains is spread from sample to sample:** at α = 0.5, the per-sample output ranges from about 0.15 to 0.85 (q10–q90). The rule's verdict is "switch persists", because the tightness and uncommitted checks fail. Over training, the median check and the uncommitted fraction improve but slow down; the tails stay flat.
+- **The per-sample offset:**
+  - Each sample's output follows the order of α (median Spearman 1.00).
+  - Each sample has an offset of about ±0.25, strongest near α = 0.5.
+  - The offset isn't explained by summaries of the four nodes' embeddings, by edge positions, by the injected input or by the handoff scale.
+  - Swapping the two edges' positions leaves it unchanged, so it comes from their content, not their positions.
+- **How the lookup handles two candidates:**
+  - In the lookup layer, the heads work in pairs. Each head attends almost entirely to one of the two edges, and the two heads of a pair split the edges between them, in a way that depends on node identity.
+  - The small imbalance left after the pairs cancel explains about a quarter to a third of the offset's variance; the rest arises later.
+- **Interpretation:**
+  - When trained to, the loop stops destroying uncertainty and carries the order of graded weights, but not their per-sample calibration.
+  - The network handles several candidates by assigning them to heads, so the heads act as slots, and confidence leaks through which head takes which candidate.
+  - **Hypothesis, untested:** the number of heads limits how many candidates a blend can carry, which would explain why wider frontiers cost more.
+
 ## 9. Open questions and next steps
 
+- **Heads as slots.** Does the cost of wider frontiers fall with more heads in the lookup layer? If the heads act as slots for candidates, a model with more heads should carry wider frontiers, and LLMs, with dozens of heads per layer, would have room for plural states.
+- **A confidence channel.** The learned head below, aimed specifically at per-sample calibration: separating each candidate's confidence from which head takes it.
 - **LATER: a dedicated feedback block.** The handoff now goes through the coda and head, whose softmax over the vocabulary exists only because they are the model's output stage. A dedicated block could:
   - decode to a learned codebook, keeping a fixed alphabet without requiring states that have token names;
   - keep the fed-back state separate from the answer readout, as TRM separates z from y;
