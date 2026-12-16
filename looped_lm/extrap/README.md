@@ -85,6 +85,10 @@ four nodes; S-TF snapped and chain of thought):
   monotone". But the order of α is carried (median Spearman 1.00, no sample decreasing overall);
   each sample has an offset (sd about 0.25), stable near α = 0.5 and fading toward the ends, and
   unexplained by any measured feature, linear or trees.
+- **Interventions on the offset** (no training): by the rule, "none: the source remains unknown".
+  The injection swap and the fixed scale were weak tests (those inputs barely vary across
+  samples); restricting the step's context to BOS and the two relevant edges changes r_3 a lot
+  and keeps about half of b_s.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -3339,7 +3343,7 @@ explains it.
   - The boosted trees: −0.058 / −0.024 / −0.042.
   - No single feature correlates with b_s beyond 0.07 in absolute value.
 
-## Interventions on the offset (no training; planned, not run)
+## Interventions on the offset (no training; none, source unknown, by the rule)
 
 The offset b_s is unexplained by the embeddings and the edge positions. These interventions change
 one input of the step at a time and watch b_s.
@@ -3388,6 +3392,56 @@ sbatch -p "${PART:-l40s}" -J extrap_offset_diag --time=01:00:00 slurm/extrap.sba
     --out checkpoints/extrap/branch_diag_offset_interv_graded.json
 python -m looped_lm.extrap.offset_diag --out checkpoints/extrap/branch_diag_offset_interv_graded.json --report
 ```
+
+**Result** (about a minute on an L40S; 2,000 samples; seeds 0 / 1 / 2 at 18,000 steps). Sections
+(1)–(4) of the same job repeat the previous analysis, with the same numbers except "all" and the
+trees, which now include the injection group (cross-validated R² −0.011 / 0.003 / 0.002; trees
+−0.060 / −0.031 / −0.036).
+
+**The verdict, as the rule produced it: none, the source remains unknown, in every seed.** b_s
+doesn't follow the donor, and no intervention brings the sd to 0.8 or below.
+
+| seed | swap: corr with own / donor's | swap sd ratio | scale sd ratio | restrict sd ratio | restrict: corr with own | restrict: median r_3 at 0.3 / 0.5 / 0.7 |
+|---|---|---|---|---|---|---|
+| 0 | 1.00 / 0.02 | 1.00 | 1.00 | 0.95 | 0.71 | 0.41 / 0.49 / 0.57 |
+| 1 | 1.00 / −0.01 | 1.00 | 1.00 | 0.87 | 0.63 | 0.42 / 0.51 / 0.60 |
+| 2 | 1.00 / 0.02 | 1.00 | 1.00 | 0.94 | 0.73 | 0.29 / 0.48 / 0.71 |
+
+Unchanged: b_s sd 0.243 / 0.253 / 0.259, median r_3 0.30 / 0.48 / 0.69, 0.33 / 0.49 / 0.67,
+0.27 / 0.49 / 0.72.
+
+**What the numbers show.**
+- **The swap and the fixed scale were weak tests:** the inputs they replace barely vary across
+  samples.
+  - The injected input's norm has a coefficient of variation of 0.3–1.2% (0.0028 / 0.0121 /
+    0.0077); its cosine with E[a_1] has sd about 0.05.
+  - The per-sample scale's coefficient of variation is 2–6% (0.032 / 0.022 / 0.059) around the
+    global value (4.49 / 5.66 / 3.43).
+  - Accordingly r_3 hardly moves (computed from the JSON): mean |Δr_3| over samples and α 0.0006 /
+    0.0031 / 0.0011 under the swap, 0.009 / 0.008 / 0.016 under the scale.
+  - So they rule out the injection and the scale as sources, but could only have shown them if
+    those small differences carried the bias. The injection group's cross-validated R² agrees:
+    −0.004 / −0.002 / 0.010, no feature of it beyond 0.006.
+- **Restrict changes r_3 substantially and keeps about half of b_s.**
+  - Mean |Δr_3| 0.119 / 0.122 / 0.091; mean |Δb_s| 0.12–0.14.
+  - b_s's correlation with the unchanged b_s is 0.71 / 0.63 / 0.73: 0.51 / 0.39 / 0.54 of its
+    variance kept. The rest is replaced by new variance of about the same size, so the sd ratio
+    stays at 0.87–0.95.
+  - In seeds 0 and 1 the restriction also flattens the tracking of α (median r_3 0.41–0.42 at 0.3,
+    0.57–0.60 at 0.7; monotone with the 0.01 tolerance 0.41 in both); seed 2 tracks α almost as
+    before (0.82 monotone).
+- **What the restriction removes, and what it keeps.** At k = 3 it removes every context position
+  but BOS and the edges a_1 > a_2 and b_1 > b_2. It doesn't remove those edges' contents:
+  - the frozen context's keys and values are iteration 1's under the runs' mask (edge isolation
+    and isolated targets), so each edge's depend only on its own tokens, BOS and its positions,
+    not on the rest of the prompt;
+  - at k = 3 the handoff is the blend itself (no dependence on h_2), and the only other inputs are
+    the injected input and the scale, both ruled out above.
+  - So under the restriction r_3, and the b_s with sd 0.22–0.24 it still has, are a function of
+    a_1, b_1, the two edges' six tokens and their positions (with the nearly constant injected
+    input and scale): an offset of about the same size arises from the lookup on the two edges
+    alone. The full context changes which offset a sample gets by about half.
+
 
 ## Open directions
 
