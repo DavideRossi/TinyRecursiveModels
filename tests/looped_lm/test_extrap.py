@@ -2390,7 +2390,7 @@ def test_offset_diag():
             assert tok[row, 1 + 3 * ib] == b1[row] and tok[row, 1 + 3 * ib + 2] == fr[row, 2, 1]
             assert f["distance"][row] == ia - ib and f["path_first"][row] == float(ia < ib)
         # the injection features
-        from looped_lm.extrap.frozen import full_block, rms
+        from looped_lm.extrap.frozen import full_block, query_block, rms
         eq = c["e"][:, 0].float()
         with torch.no_grad():  # the scale: the RMS of the query's s_1 (iteration 1's core output)
             e_, cos_, sin_ = model.inputs(tok)
@@ -2450,6 +2450,95 @@ def test_offset_diag():
         assert "the scale" in rd(ivf(scale=0.5))["reading"][0] and "partly" in rd(ivf(scale=0.8))["reading"][0]
         assert "context leakage" in rd(ivf(restrict=0.3))["reading"][0] and len(rd(ivf(scale=0.4, restrict=0.4))["reading"]) == 2
         assert "unknown" not in rd(ivf(swap=0.7))["reading"][0]
+        # the lookup check: the probe's logits give query_block's probabilities; the probe changes nothing
+        blk, kv1 = model.core[od.LOOKUP_LAYER], c["kv_core"][od.LOOKUP_LAYER]
+        xq = torch.randn(10, 1, model.embed.weight.shape[1])
+        probs = []
+        with torch.no_grad():
+            query_block(blk, xq, c["cos"], c["sin"], kv1, c["ctx"], probs)
+            sc = od.attention_scores(blk, xq, c["cos"], c["sin"], kv1, c["ctx"])
+        assert sc.shape == probs[0].shape and torch.allclose(sc.softmax(-1), probs[0], atol=1e-6)
+        probe = {}
+        assert torch.allclose(od.walk3(model, c, f0, 0.5, probe=probe), base, atol=1e-6)
+        assert probe["scores"].shape == (10, model.core[0].attn.num_heads, 1, tok.shape[1] + 1)
+        # the asymmetry on hand-made logits
+        hs = torch.full((1, 2, 1, 8), -1e9)
+        hs[0, 0, 0, :7] = torch.tensor([0.0, 1.0, 2.0, 0.5, -1.0, 0.0, 3.0])
+        hs[0, 1, 0, :7] = 0.0
+        sa_, sb_ = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5, 6]])
+        dl, ds = od.edge_asymmetry(hs, sa_, sb_)
+        p0 = hs[0, 0, 0].softmax(-1)
+        assert np.isclose(dl[0, 0].item(), (torch.logsumexp(hs[0, 0, 0, 1:4], 0) - torch.logsumexp(hs[0, 0, 0, 4:7], 0)).item(), atol=1e-6)
+        assert np.isclose(ds[0, 0].item(), (p0[1:4].sum() - p0[4:7].sum()).item(), atol=1e-6)
+        assert abs(dl[0, 1].item()) < 1e-6 and abs(ds[0, 1].item()) < 1e-6
+        hs[0, 1, 0, 5] = float("-inf")
+        try:
+            od.edge_asymmetry(hs, sa_, sb_)
+            raise AssertionError("a masked edge accepted")
+        except ValueError:
+            pass
+        # the position swap: the two edges exchanged, nothing else; twice is the identity
+        sa, sb = asw.edge_spans(tok, a1), asw.edge_spans(tok, b1)
+        tok2 = od.swap_edges(tok, sa, sb)
+        assert torch.equal(od.swap_edges(tok2, sa, sb), tok)
+        assert torch.equal(asw.edge_spans(tok2, a1), sb) and torch.equal(asw.edge_spans(tok2, b1), sa)
+        keep = torch.ones_like(tok, dtype=torch.bool)
+        keep[torch.arange(10)[:, None], sa] = False
+        keep[torch.arange(10)[:, None], sb] = False
+        assert torch.equal(tok2[keep], tok[keep])
+        # point 0: with the runs' mask (edges and targets isolated) the other edges' kept keys and values
+        # don't change; with causal attention they do
+        c2 = asw.context(model, tok2, pos, attention_mask(tok2, isolation(t)))
+        assert isolation(t) == "targets" and od.other_edges_kv_change(c, c2, tok, sa, sb) < 1e-6
+        cn, cn2 = asw.context(model, tok, pos, None), asw.context(model, tok2, pos, None)
+        assert od.other_edges_kv_change(cn, cn2, tok, sa, sb) > 1e-4
+        # and so, with the restricted context at k = 3, r_3 doesn't depend on any other edge (given the
+        # injected input and the scale)
+        tok3 = tok.clone()
+        t0 = int((tok[0] == asw.TARGETS).nonzero()[0])
+        for row in range(10):
+            used = {int(sa[row, 0] - 1) // 3, int(sb[row, 0] - 1) // 3}
+            free = [j for j in range((t0 - 1) // 3) if j not in used]
+            j1, j2 = free[0], free[-1]
+            for o in range(3):
+                tok3[row, 1 + 3 * j1 + o], tok3[row, 1 + 3 * j2 + o] = tok[row, 1 + 3 * j2 + o], tok[row, 1 + 3 * j1 + o]
+        assert not torch.equal(tok3, tok)
+        c3 = asw.context(model, tok3, pos, attention_mask(tok3, isolation(t)))
+        h_r = od.walk3(model, c, f0, 0.5, ctx3=rm)
+        drest = (od.walk3(model, c3, f0, 0.5, ctx3=rm, e3=c["e"], scale=c["scale"]) - h_r).abs().max().item()
+        dfull = (od.walk3(model, c3, f0, 0.5, e3=c["e"], scale=c["scale"]) - base).abs().max().item()
+        assert drest < 1e-6 and dfull > 1e-6  # the full context sees the moved edges (a small change here)
+        # the summary and its reading
+        r3l, _, exl = od.r3_and_features(model, batch, isolation(t), "cpu", bs=4, lookup=True)
+        lkx = exl["lookup"]
+        H = model.core[0].attn.num_heads
+        assert np.allclose(r3l, r3, atol=1e-6) and "r3" not in exl
+        assert lkx["dlogit"].shape == (10, H) and lkx["dshare"].shape == (10, H) and lkx["r3_posswap"].shape == (10, 16)
+        assert lkx["other_edges_kv_change"] < 1e-6
+        i5 = od.ALPHAS.index(0.5)
+        bb = r3l[:, i5] - 0.5
+        fk = {"dlogit": np.column_stack([2 * bb + 1] + [rng.normal(size=10)] * (H - 1)), "dshare": -lkx["dshare"],
+              "r3_posswap": 1 - r3l, "other_edges_kv_change": 0.0}
+        ls = od.lookup_summary(r3l, fk)
+        assert np.isclose(ls["corr"]["dlogit"]["heads"][0], 1) and np.isclose(ls["posswap"]["corr_own"], -1)
+        assert np.isclose(ls["posswap"]["sd_ratio"], 1)
+        assert od.lookup_reading(ls)["at_lookup"] and od.lookup_reading(ls)["swap"] == "position"
+
+        def lkf(best=0.1, sw=0.0):
+            return {"corr": {"dlogit": {"sum": best, "heads": [0.0, 0.0]}, "dshare": {"sum": 0.0, "heads": [0.0, 0.0]}},
+                    "posswap": {"corr_own": sw}}
+        lr = od.lookup_reading
+        assert lr(lkf(0.5))["at_lookup"] and lr(lkf(-0.5))["at_lookup"] and not lr(lkf(0.4999))["at_lookup"]
+        assert [lr(lkf(sw=x))["swap"] for x in (-0.5, -0.4999, 0.4999, 0.5)] == ["position", "mixed", "mixed", "content"]
+        assert "not attributed" in lr(lkf())["reading"][0] and "created at the lookup" in lr(lkf(0.7))["reading"][0]
+        od.LOOKUP_LAYER = 2
+        try:
+            od.r3_and_features(model, batch, isolation(t), "cpu", bs=4, lookup=True)
+            raise AssertionError("a lookup layer past the core accepted")
+        except ValueError:
+            pass
+        finally:
+            od.LOOKUP_LAYER = 1
         out = os.path.join(d, "offset.json")
         with contextlib.redirect_stdout(io.StringIO()) as log:
             assert od.main(["--runs", stf, stf, "--out", out, "--device", "cpu", "--samples", "12", "--bs", "8",
@@ -2467,6 +2556,19 @@ def test_offset_diag():
         assert set(r_iv["interventions"]) == {"global_scale", "unchanged", "swap", "scale", "restrict"}
         assert "corr_donor" in r_iv["interventions"]["swap"] and len(r_iv["r3_interventions"]["restrict"]) == 12
         assert "(5) interventions" in log2.getvalue() and "the reading: follows the donor" in log2.getvalue()
+        assert "(6) the offset at the lookup" not in log2.getvalue()
+        out3 = os.path.join(d, "offset_lk.json")
+        with contextlib.redirect_stdout(io.StringIO()) as log3:
+            assert od.main(["--runs", stf, "--out", out3, "--device", "cpu", "--samples", "12", "--bs", "6",
+                            "--cell", "control", "3", "2", "2", "--lookup"]) == 0
+        r_lk = json.load(open(out3))["runs"][0]
+        assert "interventions" not in r_lk and r_lk["lookup"]["other_edges_kv_change"] < 1e-6
+        assert len(r_lk["lookup_samples"]["r3_posswap"]) == 12 and len(r_lk["lookup_samples"]["dlogit"][0]) == H
+        assert "(6) the offset at the lookup" in log3.getvalue() and "the position swap" in log3.getvalue()
+        assert "(5) interventions" not in log3.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()) as rep3:
+            od.main(["--out", out3, "--report"])
+        assert "(6) the offset at the lookup" in rep3.getvalue() and "**" in rep3.getvalue().split("(6)")[1]
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             od.main(["--out", out, "--report"])
         assert "(3) what explains b_s" in rep.getvalue()

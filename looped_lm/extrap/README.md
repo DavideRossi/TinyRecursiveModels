@@ -105,7 +105,7 @@ extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or
 extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
 extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
 extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
-extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading; --interventions (swap, scale, restrict): python -m looped_lm.extrap.offset_diag
+extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading; --interventions (swap, scale, restrict); --lookup (the lookup asymmetry, the position swap): python -m looped_lm.extrap.offset_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3443,6 +3443,59 @@ Unchanged: b_s sd 0.243 / 0.253 / 0.259, median r_3 0.30 / 0.48 / 0.69, 0.33 / 0
     alone. The full context changes which offset a sample gets by about half.
 
 
+## The offset at the lookup (no training; planned, not run)
+
+The last check on the offset; the thread closes after it. The restriction above left an offset of
+about the same size with only the two relevant edges in view, so these look at that lookup.
+
+**0. Does the edge-isolation mask apply in iteration 1 of the frozen context? Yes.**
+- `alpha_sweep.context` builds iteration 1 with the run's mask (`attention_mask(tok, isolation(t))`)
+  in the prelude, core and coda, and keeps those keys and values for every later iteration. The
+  graded runs have `edge_isolation` and `isolate_targets`.
+- So each edge's kept keys and values depend only on its own three tokens, BOS and its positions
+  (the keys carry the rotary position).
+- Checked in the test on a tiny run with the same mask: exchanging the two relevant edges leaves
+  every other edge's keys and values unchanged (they change without the mask). With the restricted
+  context at k = 3 and the injected input and scale held, moving two other edges changes the
+  step's output by exactly 0. The run below records the same check on the real checkpoints (the
+  largest change of any other edge's keys and values under the position swap).
+
+**Setup.** `offset_diag.py --lookup` on the 18,000-step graded checkpoints, the control cell (the
+same 2,000 samples), condition U:
+1. **Lookup asymmetry:** at α = 0.5, iteration 3, in the lookup layer (core 1), per head:
+   - the path edge's attention logit minus the dead end's. An edge's logit is the logsumexp of its
+     three tokens' logits (pre-softmax, SDPA's scale);
+   - the path edge's attention share minus the dead end's. An edge's share is its three tokens'
+     probabilities summed.
+
+   Each per head and summed over heads; reported: the correlation with b_s, and the summed
+   asymmetry's median and q10–q90. Positive: more attention on the path's edge (b_s > 0 is a bias
+   toward the path).
+2. **Position swap:** the edges a_1 > a_2 and b_1 > b_2 exchanged in the prompt (each edge's three
+   tokens at the other's positions, content unchanged), the context recomputed, r_3 at all 16 α
+   and b_s again. Reported: the correlation with the original b_s, the sd ratio, the median r_3.
+   - Every other edge and the target list are unchanged (isolated). The query's own prompt tokens
+     see the edges causally, so their keys and values can change with the order alone; the
+     injected input and the scale did not carry the offset.
+
+**The reading, set before running** (per seed):
+- **|corr(asymmetry, b_s)| ≥ 0.5:** the offset is created at the lookup. The measure is the largest
+  |correlation| over the asymmetries reported (logits and shares, summed and per head); the report
+  names which.
+- **The position swap's correlation ≤ −0.5:** position (RoPE) drives it; **≥ 0.5:** the edges'
+  content drives it; **in between:** mixed.
+
+**Cost:** one more context per batch and 16 α on it, plus one probed step: a few minutes in all.
+
+**Command:**
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_offset_lookup --time=01:00:00 slurm/extrap.sbatch offset_diag --lookup \
+    --runs checkpoints/extrap/b2_graded_s0 checkpoints/extrap/b2_graded_s1 checkpoints/extrap/b2_graded_s2 \
+    --out checkpoints/extrap/branch_diag_offset_lookup_graded.json
+python -m looped_lm.extrap.offset_diag --out checkpoints/extrap/branch_diag_offset_lookup_graded.json --report
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -3868,6 +3921,13 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       summary's correlations and sd ratios on known inputs;
     - the interventions' reading at its lines (the donor: 0.5 and above its own; the sd ratio: 0.5,
       0.8) and its cases, "unknown" included;
-    - on a tiny S-TF run, the CLI writes the JSON and the report prints with the reading, and with
-      `--interventions` the interventions' table; a hard-handoff run and a cell with dead ends
-      shorter than 2 refused.
+    - the lookup check: the probe's logits give `query_block`'s probabilities and change nothing; the
+      asymmetry (logsumexp and shares) on hand-made logits, a masked edge refused; the position
+      swap exchanges exactly the two edges (twice: the identity); with the runs' mask the other
+      edges' keys and values don't change under it (they do without the mask), and with the
+      restricted context moving two other edges leaves the step unchanged; the summary on known
+      inputs and the reading at its lines (0.5; −0.5 and 0.5); a lookup layer past the core
+      refused;
+    - on a tiny S-TF run, the CLI writes the JSON and the report prints with the reading, with
+      `--interventions` the interventions' table and with `--lookup` the lookup's; a hard-handoff
+      run and a cell with dead ends shorter than 2 refused.

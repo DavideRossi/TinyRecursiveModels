@@ -3,7 +3,7 @@ training": what fails is the spread per sample).
 
     python -m looped_lm.extrap.offset_diag --runs RUN_DIR [RUN_DIR ...] --out PATH [--ckpt latest]
         [--cell NAME D ELL_MIN ELL_MAX] [--samples 2000] [--bs 256] [--device cuda] [--interventions]
-        [--report]
+        [--lookup] [--report]
 
 On single-fork S-TF runs (graded or not; alpha_sweep's requirements), one cell (default: the
 control, d = 4, ell = 3; alpha_sweep.cell_set's samples, the same as the sweep's): per sample, r_3
@@ -49,6 +49,20 @@ SHRINKS, partly up to PARTLY_SHRINKS, else unchanged; the swap: the injection ca
 scale: the scale; the restriction: context leakage; if b_s doesn't follow the donor and no
 intervention shrinks the sd to PARTLY_SHRINKS or below, the source remains unknown.
 
+--lookup (README, "The offset at the lookup"): the same samples, condition U:
+- lookup asymmetry: at alpha = LOOKUP_ALPHA, iteration 3, in the lookup layer (core LOOKUP_LAYER),
+  per head, the edge a_1 > a_2's attention logit minus b_1 > b_2's (an edge's logit: the logsumexp
+  of its three tokens' logits) and its attention share minus b's (an edge's share: its three
+  tokens' probabilities summed); per head and summed over heads, the correlation with b_s;
+- position swap: the two edges' three tokens exchanged in the prompt (content unchanged, each
+  edge at the other's positions), the context recomputed, r_3 at all 16 alphas and b_s again; the
+  correlation of the new b_s with the original. Recorded alongside: the largest change of any
+  other edge's kept keys and values (0 when the iteration-1 mask isolates the edges).
+The reading (lookup_reading): the largest |correlation| over the asymmetry measures (the logits
+and the shares, summed and per head) >= LOOKUP_LINE: the offset is created at the lookup; the
+position swap's correlation <= POSITION_LINE: position (RoPE) drives it, >= CONTENT_LINE: the
+edges' content drives it, in between: mixed.
+
 The reading (README, "The per-sample offset"), per run, computed when printing (so --report gives
 it too): monotone if at least MONO_LINE of the samples are monotone with the MONO_TOL_LOOSE
 tolerance; a stable offset if the mean pair correlation is >= STABLE_LINE; a group explains b_s if
@@ -63,6 +77,7 @@ tables; --report prints them again from the JSON.
 """
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -71,7 +86,7 @@ import torch
 
 from . import alpha_sweep as asw
 from .data import attention_mask, isolation
-from .frozen import query_block, rms
+from .frozen import _qkv, query_block, rms
 from .grid import frozen_handoff, load_run
 
 ALPHAS = tuple(a for side, a in asw.settings() if side == "path")  # 16 alphas, increasing
@@ -92,15 +107,21 @@ READING_GROUPS = ("embedding", "position")   # the five cases' groups
 INTERVENTIONS = ("swap", "scale", "restrict")
 DONOR_LINE = 0.5                 # follows the donor: corr with the donor's b_s >= this and > with its own
 SHRINKS, PARTLY_SHRINKS = 0.5, 0.8   # the sd ratio: <= 0.5 shrinks, <= 0.8 partly, else unchanged
+LOOKUP_LAYER = 1                 # core 1: the lookup layer
+LOOKUP_ALPHA = 0.5
+LOOKUP_LINE = 0.5                # |corr(asymmetry, b_s)| >= this: the offset is created at the lookup
+POSITION_LINE, CONTENT_LINE = -0.5, 0.5   # the position swap's corr: <= -0.5 position, >= 0.5 content
 
 
 @torch.no_grad()
-def walk3(model, c: dict, front0: torch.Tensor, alpha: float, scale=None, e3=None, ctx3=None) -> torch.Tensor:
+def walk3(model, c: dict, front0: torch.Tensor, alpha: float, scale=None, e3=None, ctx3=None,
+          probe: dict = None) -> torch.Tensor:
     """h_3 [B, W] of query 0 on the shared context c (alpha_sweep.context), as alpha_sweep.walk with the
     U handoff and the blend at iteration 3: iteration 2 handed the run's own soft handoff, iteration 3
     alpha E[a_1] + (1 - alpha) E[b_1]; each rescaled to scale ([B, 1, 1]; default c["scale"], the
     query's own). e3: the injected input at iteration 3 (default c["e"]); ctx3: the context mask at
-    iteration 3 (default c["ctx"])."""
+    iteration 3 (default c["ctx"]). probe: a dict that receives "scores", the attention logits of the
+    lookup layer (core LOOKUP_LAYER) at iteration 3 (attention_scores)."""
     fn = asw.handoff_fn(model, "U", front0, "path", alpha)
     sc = c["scale"] if scale is None else scale
     h = c["h1"]
@@ -110,10 +131,64 @@ def walk3(model, c: dict, front0: torch.Tensor, alpha: float, scale=None, e3=Non
         v = fn(k, h)
         x = model.inject_input((v.float() * (sc / rms(v))).to(e.dtype), e)
         for blocks, kvs in ((model.core, c["kv_core"]), (model.coda, c["kv_coda"])):
-            for block, kv in zip(blocks, kvs):
+            for li, (block, kv) in enumerate(zip(blocks, kvs)):
+                if probe is not None and k == 3 and blocks is model.core and li == LOOKUP_LAYER:
+                    probe["scores"] = attention_scores(block, x, c["cos"], c["sin"], kv, ctx)
                 x = query_block(block, x, c["cos"], c["sin"], kv, ctx)
         h = model.final_norm(x)
     return h[:, 0]
+
+
+def attention_scores(block, xq, cos_q, sin_q, kv, ctx_mask) -> torch.Tensor:
+    """query_block's attention logits [B, H, Q, S + Q] (float32, SDPA's scale; -inf where masked)."""
+    q, k, _ = _qkv(block, xq, cos_q, sin_q)
+    keys = torch.cat([kv[0], k], dim=2)
+    B, Q = xq.shape[:2]
+    own = torch.eye(Q, dtype=torch.bool, device=xq.device).expand(B, 1, Q, Q)
+    mask = torch.cat([ctx_mask, own], dim=-1)
+    s = (q.float() @ keys.float().transpose(-1, -2)) / math.sqrt(q.shape[-1])
+    return s.masked_fill(~mask, float("-inf"))
+
+
+def edge_asymmetry(scores: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor) -> tuple:
+    """scores [B, H, 1, S + 1] (one query), sa / sb [B, 3] the positions of the edges a_1 > a_2 and
+    b_1 > b_2. Returns (dlogit [B, H]: a's edge logit, the logsumexp of its tokens' logits, minus
+    b's; dshare [B, H]: a's attention share, its tokens' probabilities summed, minus b's)."""
+    s = scores[:, :, 0].float()
+    H = s.shape[1]
+    ia, ib = sa[:, None].expand(-1, H, -1), sb[:, None].expand(-1, H, -1)
+    la, lb = s.gather(2, ia), s.gather(2, ib)
+    if not bool(torch.isfinite(la).all() and torch.isfinite(lb).all()):
+        raise ValueError("a relevant edge masked from the query")
+    p = s.softmax(-1)
+    return la.logsumexp(-1) - lb.logsumexp(-1), p.gather(2, ia).sum(-1) - p.gather(2, ib).sum(-1)
+
+
+def swap_edges(tok: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor) -> torch.Tensor:
+    """tok [B, S] with the tokens at positions sa and sb [B, 3] exchanged (two edges' slots)."""
+    rows = torch.arange(len(tok), device=tok.device)[:, None]
+    out = tok.clone()
+    out[rows, sa], out[rows, sb] = tok[rows, sb], tok[rows, sa]
+    return out
+
+
+def other_edges_kv_change(c: dict, c2: dict, tok: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor) -> float:
+    """The largest |change| between contexts c and c2 of the kept keys and values (every core and
+    coda layer) at the edge-list positions other than sa and sb."""
+    S = tok.shape[1]
+    pos = torch.arange(S, device=tok.device)[None]
+    t0 = (tok == asw.TARGETS).int().argmax(1)[:, None]
+    m = (pos >= 1) & (pos < t0)
+    rows = torch.arange(len(tok), device=tok.device)[:, None]
+    m[rows, sa] = False
+    m[rows, sb] = False
+    out = 0.0
+    for kvs, kvs2 in ((c["kv_core"], c2["kv_core"]), (c["kv_coda"], c2["kv_coda"])):
+        for kv, kv2 in zip(kvs, kvs2):
+            for t, t2 in zip(kv, kv2):  # [B, H, S, D]
+                d = (t.float() - t2.float()).abs().amax((1, 3))  # [B, S]
+                out = max(out, float(d[m].max()) if bool(m.any()) else 0.0)
+    return out
 
 
 def restricted_mask(c: dict, tok: torch.Tensor, a1: torch.Tensor, b1: torch.Tensor) -> torch.Tensor:
@@ -128,16 +203,22 @@ def restricted_mask(c: dict, tok: torch.Tensor, a1: torch.Tensor, b1: torch.Tens
 
 
 @torch.no_grad()
-def r3_and_features(model, batch: dict, iso, device, bs: int = 256, interventions: bool = False) -> tuple:
+def r3_and_features(model, batch: dict, iso, device, bs: int = 256, interventions: bool = False,
+                    lookup: bool = False) -> tuple:
     """(r [N, len(ALPHAS)], features {name: [N]}, extra) of one cell's samples (alpha_sweep.cell_set).
-    extra (interventions; else None): {"r3": {intervention: [N, len(ALPHAS)]}, "donor": [N] (the
-    swap's donor of each sample), "global_scale"}."""
+    extra (None without interventions and lookup): interventions: "r3": {intervention: [N,
+    len(ALPHAS)]}, "donor": [N] (the swap's donor of each sample), "global_scale"; lookup: "lookup":
+    {"dlogit", "dshare": [N, H] (edge_asymmetry at LOOKUP_ALPHA), "r3_posswap": [N, len(ALPHAS)],
+    "other_edges_kv_change": float}."""
+    if lookup and len(model.core) <= LOOKUP_LAYER:
+        raise ValueError(f"the lookup layer is core {LOOKUP_LAYER}; the model has {len(model.core)} core layers")
     E = model.embed.weight.float()
     N = len(batch["tokens"])
     starts = list(range(0, N, bs))
     rs, feats = [], {k: [] for g in GROUPS.values() for k in g}
     conds = INTERVENTIONS if interventions else ()
     rx, donors, gscale = {k: [] for k in conds}, [], None
+    lk, kv_change = {"dlogit": [], "dshare": [], "r3_posswap": []}, 0.0
 
     def inputs(i):
         tok, pos = batch["tokens"][i:i + bs].to(device), batch["pos"][i:i + bs].to(device)
@@ -153,10 +234,10 @@ def r3_and_features(model, batch: dict, iso, device, bs: int = 256, intervention
         if bool((b2 < 0).any()):
             raise ValueError("a sample whose dead end is shorter than 2 (no b_2)")
 
-        def r3(**kw):
+        def r3(cc=c, **kw):
             out = []
             for alpha in ALPHAS:
-                lg = model.head(walk3(model, c, front0, alpha, **kw)).float()
+                lg = model.head(walk3(model, cc, front0, alpha, **kw)).float()
                 out.append(torch.sigmoid(lg.gather(1, a2[:, None])[:, 0] - lg.gather(1, b2[:, None])[:, 0]))
             return torch.stack(out, 1).cpu()
         rs.append(r3())
@@ -167,6 +248,17 @@ def r3_and_features(model, batch: dict, iso, device, bs: int = 256, intervention
                    "restrict": {"ctx3": restricted_mask(c, tok, a1, b1)}}
             for k in conds:
                 rx[k].append(r3(**kws[k]))
+        if lookup:
+            sa, sb = asw.edge_spans(tok, a1), asw.edge_spans(tok, b1)
+            probe = {}
+            walk3(model, c, front0, LOOKUP_ALPHA, probe=probe)
+            dl, ds = edge_asymmetry(probe["scores"], sa, sb)
+            lk["dlogit"].append(dl.cpu())
+            lk["dshare"].append(ds.cpu())
+            tok2 = swap_edges(tok, sa, sb)
+            c2 = asw.context(model, tok2, pos, attention_mask(tok2, iso))
+            lk["r3_posswap"].append(r3(c2))
+            kv_change = max(kv_change, other_edges_kv_change(c, c2, tok, sa, sb))
         ea, eb = asw.edge_spans(tok, a1)[:, 0], asw.edge_spans(tok, b1)[:, 0]
         ia, ib = (ea - 1).div(3, rounding_mode="floor"), (eb - 1).div(3, rounding_mode="floor")
         f = {"cos_a1_b1": torch.cosine_similarity(E[a1], E[b1], dim=-1), "norm_a1": E[a1].norm(dim=-1),
@@ -178,10 +270,14 @@ def r3_and_features(model, batch: dict, iso, device, bs: int = 256, intervention
                  cos_e_a1=torch.cosine_similarity(eq, E[a1], dim=-1), cos_e_b1=torch.cosine_similarity(eq, E[b1], dim=-1))
         for k, v in f.items():
             feats[k].append(v.cpu())
-    extra = None
+    extra = {}
     if interventions:
-        extra = {"r3": {k: torch.cat(v).numpy().astype(float) for k, v in rx.items()},
-                 "donor": torch.cat(donors).numpy(), "global_scale": gscale}
+        extra.update({"r3": {k: torch.cat(v).numpy().astype(float) for k, v in rx.items()},
+                      "donor": torch.cat(donors).numpy(), "global_scale": gscale})
+    if lookup:
+        extra["lookup"] = {k: torch.cat(v).numpy().astype(float) for k, v in lk.items()}
+        extra["lookup"]["other_edges_kv_change"] = kv_change
+    extra = extra or None
     return (torch.cat(rs).numpy().astype(float), {k: torch.cat(v).numpy().astype(float) for k, v in feats.items()},
             extra)
 
@@ -343,6 +439,44 @@ def intervention_summary(r: np.ndarray, extra: dict) -> dict:
     return out
 
 
+def lookup_summary(r: np.ndarray, lk: dict) -> dict:
+    """The lookup asymmetry's correlations with b_s (per head and summed; logits and shares), its
+    distribution, and the position swap's b_s against the original (as an intervention's)."""
+    i5 = ALPHAS.index(0.5)
+    b0 = r[:, i5] - 0.5
+    out = {"layer": f"core {LOOKUP_LAYER}", "alpha": LOOKUP_ALPHA, "corr": {}, "dist": {},
+           "other_edges_kv_change": lk["other_edges_kv_change"]}
+    for k in ("dlogit", "dshare"):
+        x = lk[k]
+        out["corr"][k] = {"sum": corr(x.sum(1), b0), "heads": [corr(x[:, h], b0) for h in range(x.shape[1])]}
+        out["dist"][k] = {"mean": float(x.sum(1).mean()), "sd": float(x.sum(1).std()),
+                          "q": [float(v) for v in np.quantile(x.sum(1), asw.QUANTILES)]}
+    x = lk["r3_posswap"]
+    b = x[:, i5] - 0.5
+    out["posswap"] = {"b_sd": float(b.std()), "sd_ratio": float(b.std() / b0.std()) if b0.std() > 0 else float("nan"),
+                      "pair_corr": pair_corr(x)[0], "corr_own": corr(b, b0), "median_r": [float(v) for v in np.median(x, 0)]}
+    out["unchanged"] = {"b_sd": float(b0.std()), "median_r": [float(v) for v in np.median(r, 0)]}
+    return out
+
+
+def lookup_reading(lk: dict) -> dict:
+    """The reading of one run's lookup summary (module docstring)."""
+    measures = []
+    for k in ("dlogit", "dshare"):
+        measures.append((f"{k} summed", lk["corr"][k]["sum"]))
+        measures += [(f"{k} head {h}", v) for h, v in enumerate(lk["corr"][k]["heads"])]
+    measures = [(n, v) for n, v in measures if not np.isnan(v)]
+    best = max(measures, key=lambda m: abs(m[1])) if measures else ("-", float("nan"))
+    at = bool(abs(best[1]) >= LOOKUP_LINE)
+    sw = lk["posswap"]["corr_own"]
+    swap = "position" if sw <= POSITION_LINE else ("content" if sw >= CONTENT_LINE else "mixed")
+    found = ["the offset is created at the lookup" if at else
+             f"the lookup asymmetry doesn't reach {LOOKUP_LINE:g}: not attributed to the lookup",
+             {"position": "position (RoPE) drives it", "content": "the edges' content drives it",
+              "mixed": "position and content mixed"}[swap]]
+    return {"best": list(best), "at_lookup": at, "swap": swap, "reading": found}
+
+
 def sd_class(ratio: float) -> str:
     if ratio is None or np.isnan(ratio):
         return "unchanged"
@@ -438,7 +572,7 @@ def reading(sm: dict) -> dict:
 
 
 def offset_run(run_dir: str, device, cell=CELL, samples: int = 2000, ckpt: str = "latest", bs: int = 256,
-               interventions: bool = False) -> dict:
+               interventions: bool = False, lookup: bool = False) -> dict:
     model, t, data, ck = load_run(run_dir, ckpt, device)
     if frozen_handoff(t) != "soft" or t.get("walk_target") != "frontier" or t.get("branching") != 2 \
             or t.get("fork_tree"):
@@ -449,15 +583,18 @@ def offset_run(run_dir: str, device, cell=CELL, samples: int = 2000, ckpt: str =
         raise ValueError("the cell's dead ends must be at least 2 long (b_2)")
     model.eval()
     batch = asw.cell_set(data, d, lo, hi, samples)
-    r, feats, extra = r3_and_features(model, batch, isolation(t), device, bs, interventions)
+    r, feats, extra = r3_and_features(model, batch, isolation(t), device, bs, interventions, lookup)
     print(f"{run_dir} ({ckpt}): done", flush=True)
     out = {"run": run_dir, "step": ck.get("step"), "checkpoint": ckpt, "graded_alpha": t.get("graded_alpha", ""),
            "cell": list(cell), "samples": samples, "alphas": list(ALPHAS), "summary": summarize(r, feats),
            "r3": np.round(r, 6).tolist(), "features": {k: np.round(v, 6).tolist() for k, v in feats.items()}}
-    if extra is not None:
+    if interventions:
         out["interventions"] = intervention_summary(r, extra)
         out["r3_interventions"] = {k: np.round(v, 6).tolist() for k, v in extra["r3"].items()}
         out["donor"] = extra["donor"].tolist()
+    if lookup:
+        out["lookup"] = lookup_summary(r, extra["lookup"])
+        out["lookup_samples"] = {k: np.round(extra["lookup"][k], 6).tolist() for k in ("dlogit", "dshare", "r3_posswap")}
     return out
 
 
@@ -527,6 +664,8 @@ def print_runs(runs: list) -> None:
               + f" -> **{v['case']}**")
     if all("interventions" in r for r in runs):
         print_interventions(names, runs)
+    if all("lookup" in r for r in runs):
+        print_lookup(names, runs)
 
 
 def print_interventions(names: list, runs: list) -> None:
@@ -555,6 +694,43 @@ def print_interventions(names: list, runs: list) -> None:
               + " -> **" + "; ".join(v["reading"]) + "**")
 
 
+def print_lookup(names: list, runs: list) -> None:
+    q = asw.QUANTILES
+    i10, i50, i90 = (q.index(v) for v in (0.1, 0.5, 0.9))
+    show = (0.3, 0.5, 0.7)
+    lk0 = runs[0]["lookup"]
+    print(f"\n(6) the offset at the lookup ({lk0['layer']}, iteration 3, alpha = {lk0['alpha']:g}): the path edge's "
+          "logit (logsumexp of its tokens' logits) and attention share minus the dead end's; the correlation with b_s, "
+          "summed over heads and per head; the summed asymmetry's median [q10, q90]\n")
+    print("| run | measure | corr summed | corr per head | summed: median [q10, q90] |")
+    print("|---|---|---|---|---|")
+    for n, r in zip(names, runs):
+        lk = r["lookup"]
+        for k, label in (("dlogit", "logit"), ("dshare", "share")):
+            dq = lk["dist"][k]["q"]
+            print(f"| {n} | {label} | {_f(lk['corr'][k]['sum'])} | "
+                  + " / ".join(_f(v) for v in lk["corr"][k]["heads"])
+                  + f" | {_f(dq[i50], 3)} [{_f(dq[i10], 3)}, {_f(dq[i90], 3)}] |")
+    print("\nthe position swap (the two edges' tokens exchanged, content unchanged): b_s's sd (ratio to unchanged), "
+          "its correlation with the original b_s, the median r_3 at " + " / ".join(f"{a:g}" for a in show)
+          + " (unchanged -> swapped); the largest change of any other edge's kept keys and values\n")
+    print("| run | b_s sd (ratio) | corr with original b_s | median r_3 | other edges' K/V change |")
+    print("|---|---|---|---|---|")
+    for n, r in zip(names, runs):
+        lk = r["lookup"]
+        ps, un = lk["posswap"], lk["unchanged"]
+        med = lambda x: " / ".join(_f(x["median_r"][ALPHAS.index(a)]) for a in show)
+        print(f"| {n} | {_f(ps['b_sd'], 3)} ({_f(ps['sd_ratio'])}) | {_f(ps['corr_own'])} | {med(un)} -> {med(ps)} | "
+              f"{lk['other_edges_kv_change']:.2g} |")
+    print(f"\nthe reading: the largest |correlation| of the asymmetry with b_s >= {LOOKUP_LINE:g}: created at the "
+          f"lookup; the position swap's correlation <= {POSITION_LINE:g}: position (RoPE), >= {CONTENT_LINE:g}: the "
+          "edges' content, in between: mixed\n")
+    for n, r in zip(names, runs):
+        v = lookup_reading(r["lookup"])
+        print(f"- {n}: largest |corr| {v['best'][0]} {_f(v['best'][1])}; position swap "
+              f"{_f(r['lookup']['posswap']['corr_own'])} -> **" + "; ".join(v["reading"]) + "**")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python -m looped_lm.extrap.offset_diag", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -567,6 +743,7 @@ def main(argv=None):
     p.add_argument("--bs", type=int, default=256)
     p.add_argument("--device", default="cuda")
     p.add_argument("--interventions", action="store_true", help="also the swap, scale and restrict interventions")
+    p.add_argument("--lookup", action="store_true", help="also the lookup asymmetry and the position swap")
     p.add_argument("--report", action="store_true", help="print the tables of an existing JSON (--out) only")
     a = p.parse_args(argv)
     if a.report:
@@ -585,7 +762,7 @@ def main(argv=None):
             json.dump(res, f)
         os.replace(tmp, a.out)
     for rd in a.runs:
-        res["runs"].append(offset_run(rd, device, cell, a.samples, a.ckpt, a.bs, a.interventions))
+        res["runs"].append(offset_run(rd, device, cell, a.samples, a.ckpt, a.bs, a.interventions, a.lookup))
         save()
     res["complete"] = True
     save()
