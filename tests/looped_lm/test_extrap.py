@@ -2121,6 +2121,174 @@ def test_alpha_sweep():
     assert asw.dyn_verdict([1.3, 1.5]) == "amplification" and asw.dyn_verdict([1.0, 1.3]) == "mixed"
 
 
+def test_graded_handoff():
+    """Graded handoff training: frontier_weights put alpha on the path and 1 - alpha on the dead end from
+    the given index on, even before, 1 on the path node once the dead end has ended, and sum to 1; the
+    weighted teacher is alpha E[a] + (1 - alpha) E[b]; at alpha = 0.5 the loss equals the even one, and
+    otherwise its walk term is the cross-entropy against the weighted labels (even at F_1); the draw is
+    one alpha per sample and query, a pure function of (seed, step) in [lo, hi]; refused settings; a
+    tiny graded run from an S-TF run keeps ckpt_step<S>.pt, resumes to the same weights, and is swept
+    with condition U on two checkpoints (no B: no verdicts against B, no B line; the graded prediction
+    and its trend printed); the prediction's thresholds at their edges."""
+    import contextlib
+    import io
+    import numpy as np
+    from looped_lm.extrap import alpha_sweep as asw
+    from looped_lm.extrap.data import alpha_for_step
+    from looped_lm.extrap.frozen import frontier_weights, handoff_vector, rms
+    data = ExtrapData(edges=72, num_targets=8, **B2)
+    b = eval_set(data, 4, 16)
+    front, ell = b["frontier"], b["ell"]
+    B, Q, P, F_ = front.shape
+    alpha = torch.rand(B, Q) * 0.9 + 0.05
+    even = frontier_weights(front)
+    assert torch.allclose(even.sum(-1), torch.ones(B, Q, P))
+    assert torch.allclose(even, (front >= 0).float() / (front >= 0).float().sum(-1, keepdim=True))
+    for start in (1, 2):
+        w = frontier_weights(front, alpha, start)
+        assert torch.allclose(w.sum(-1), torch.ones(B, Q, P)) and (w[front < 0] == 0).all()
+        for j in range(P):
+            two = (front[:, :, j, 1] >= 0)
+            if j < start:
+                assert torch.allclose(w[:, :, j], even[:, :, j])
+            else:
+                assert torch.allclose(w[:, :, j, 0][two], alpha[two]) and torch.allclose(w[:, :, j, 1][two], 1 - alpha[two])
+                assert (w[:, :, j, 0][~two] == 1).all()
+            if j >= 1:  # the frontier follows ell: two nodes while j <= ell
+                assert torch.equal(two, (j <= ell) & (ell > 0))
+    assert torch.allclose(frontier_weights(front, torch.full((B, Q), 0.5), 1), even)
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg(vocab_size=data.vocab_size))
+    s_, h_ = torch.randn(B, Q, 32), torch.randn(B, Q, 32)
+    scale = rms(s_)
+    w1 = frontier_weights(front, alpha, 1)
+    for k in (1, 2, 3):
+        f = front[:, :, k - 1]
+        a_, two = alpha[..., None], (f[..., 1:2] >= 0).float()
+        e = m.embed(f[..., 0]) * torch.where(two > 0, a_, torch.ones_like(a_)) \
+            + m.embed(f[..., 1].clamp(min=0)) * (1 - a_) * two
+        v = handoff_vector(m, "soft", s_, h_, scale, front, k=k, weights=w1)
+        assert torch.allclose(v, e * scale / rms(e), atol=1e-5), k
+    args = (m, b, 6, "targets", 0.5, "soft")
+    l0, _, p0 = walk_loss(*args, walk_target="frontier")
+    l5, _, p5 = walk_loss(*args[:1], dict(b, alpha=torch.full((B, Q), 0.5)), *args[2:], walk_target="frontier")
+    assert torch.allclose(l0, l5, atol=1e-6) and torch.allclose(p0["walk"], p5["walk"], atol=1e-6)
+    lg, _, pg = walk_loss(*args[:1], dict(b, alpha=alpha), *args[2:], walk_target="frontier")
+    assert not torch.allclose(lg, l0)
+    from looped_lm.extrap.frozen import frozen_readout
+    logs = []
+    with torch.no_grad():
+        frozen_readout(m, b["tokens"], b["pos"], 6, lambda k, h: logs.append(m.head(h).float()),
+                       attention_mask(b["tokens"], "targets"), "soft", front, teacher_weights=w1)
+    w2 = frontier_weights(front, alpha, 2)
+    terms = []
+    for k, lg_ in enumerate(logs, 1):
+        j = min(k - 1, P - 1)
+        lp, f, w = lg_.log_softmax(-1), front[:, :, j], w2[:, :, j]
+        terms.append(-(lp.gather(-1, f.clamp(min=0)) * w).sum(-1).mean())
+    assert torch.allclose(pg["walk"], torch.stack(terms).mean(), atol=1e-4)
+    try:
+        frozen_readout(m, b["tokens"], b["pos"], 2, None, None, "soft", None, teacher_weights=w1)
+        raise AssertionError("teacher_weights without a teacher accepted")
+    except ValueError:
+        pass
+    x = alpha_for_step(3, 17, (8, 4), 0.05, 0.95)
+    assert x.shape == (8, 4) and (x >= 0.05).all() and (x <= 0.95).all() and len(np.unique(x)) == 32
+    assert np.array_equal(x, alpha_for_step(3, 17, (8, 4), 0.05, 0.95))
+    assert not np.array_equal(x, alpha_for_step(3, 18, (8, 4), 0.05, 0.95))
+    assert not np.array_equal(x, alpha_for_step(4, 17, (8, 4), 0.05, 0.95))
+    stf = dict(walk_supervision=True, n_offset=1, walk_target="frontier", frozen_context=True, handoff="soft",
+               edge_isolation=True, isolate_targets=True, **B2)
+    c = ExtrapTrainConfig(graded_alpha="0.05,0.95", save_steps="6000,12000", **stf)
+    c.check_graded()
+    assert c.alpha_range() == (0.05, 0.95) and c.save_at() == {6000, 12000} and ExtrapTrainConfig().save_at() == set()
+    for kw in (dict(stf, graded_alpha="0,0.5"), dict(stf, graded_alpha="0.6,0.4"), dict(stf, graded_alpha="0.5"),
+               dict(stf, graded_alpha="a,b"), dict(stf, graded_alpha="0.1,0.9", fork_tree=True),
+               dict(stf, graded_alpha="0.1,0.9", walk_target="path"),
+               dict(stf, graded_alpha="0.1,0.9", branching=1, dead_end_terminals=False)):
+        try:
+            ExtrapTrainConfig(**kw).check_graded()
+            raise AssertionError(f"accepted {kw}")
+        except ValueError:
+            pass
+    for bad in ("0,5", "a", "-3"):
+        try:
+            ExtrapTrainConfig(save_steps=bad).save_at()
+            raise AssertionError(f"accepted save_steps {bad}")
+        except ValueError:
+            pass
+    base = dict(edges=72, grid_depth_max=4, **stf)
+    mc = tiny_cfg(vocab_size=data.vocab_size)
+    with tempfile.TemporaryDirectory() as d:
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="stf", stages="1,2", grid=False, **base), mc)
+            init = os.path.join(d, "stf", "ckpt_latest.pt")
+            graded = dict(stages="2", stage_budget=True, stage_steps=6, grid=False, graded_alpha="0.05,0.95",
+                          save_steps="2,4", init_from=init, **base)
+            full = train(run_cfg(d, run_name="g", **graded), mc)
+            assert train(run_cfg(d, run_name="gp", **graded), mc, stop_after=3) == {"interrupted_at": 3}
+            part = train(run_cfg(d, run_name="gp", **graded), mc)
+        assert full["status"] == part["status"] == "completed" and full["end_step"] == part["end_step"] == 6
+        a_ = torch.load(os.path.join(d, "g", "ckpt_latest.pt"), weights_only=False)["model"]
+        b_ = torch.load(os.path.join(d, "gp", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert all(torch.equal(a_[k], b_[k]) for k in a_)
+        ck2 = torch.load(os.path.join(d, "g", "ckpt_step2.pt"), weights_only=False)
+        assert ck2["step"] == 2 and "optimizer" not in ck2 and os.path.exists(os.path.join(d, "g", "ckpt_step4.pt"))
+        assert not any(torch.equal(ck2["model"][k], a_[k]) for k in a_ if k.startswith("core"))
+        out = os.path.join(d, "sweep.json")
+        cells = ["--cell", "main", "4", "2", "3", "--cell", "control", "3", "2", "2"]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            assert asw.main(["--runs", os.path.join(d, "g"), "--out", out, "--device", "cpu", "--samples", "6",
+                             "--bs", "4", "--conditions", "U", "--ckpt", "step2", "latest"] + cells) == 0
+        res = json.load(open(out))
+        assert res["complete"] and [r["checkpoint"] for r in res["runs"]] == ["step2", "latest"]
+        assert [r["step"] for r in res["runs"]] == [2, 6] and all(r["conditions"] == ["U"] for r in res["runs"])
+        assert all(set(x["conditions"]) == {"U"} for r in res["runs"] for x in r["cells"].values())
+        assert res["runs"][0]["graded_alpha"] == "0.05,0.95"
+        for text in (log.getvalue(),):
+            assert "B not swept" in text and "B's absolute line" not in text and "the graded prediction" in text
+            assert "on each run's last checkpoint (control cell): g (latest)" in text
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            asw.main(["--out", out, "--report"])
+        assert "the graded prediction" in rep.getvalue()
+        v = asw.verdicts(res["runs"][1]["cells"]["main"])
+        assert v["summary"] is None and set(v["dynamics"]) == {"0.49/0.51 U", "0.2/0.22 U"}
+        g = asw.graded_checks(res["runs"][1]["cells"]["control"])
+        assert g["k"] == [3] and [a for a, _ in g["a"]] == [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+        m_ = res["runs"][1]["cells"]["control"]["map"]["settings"]
+        assert g["a_ok"] == all(abs(asw._med(m_[asw.skey("path", a)]["r_alpha"]) - a) <= 0.1 + 1e-9 for a, _ in g["a"])
+        try:
+            asw.main(["--runs", os.path.join(d, "g"), "--out", out, "--device", "cpu", "--ckpt", "step3"])
+            raise AssertionError("a missing checkpoint accepted")
+        except SystemExit:
+            pass
+
+    # the thresholds at their edges, on a fake cell (two two-node hops, 3 and 4)
+    def fake(dev=0.1, q10=None, q90=None, unc=0.8):
+        st = {}
+        for side, a in asw.settings():
+            q = [a] * len(asw.QUANTILES)
+            if side == "path" and a in asw.GRADED_SPREAD_AT:
+                q[asw.Q10], q[asw.Q90] = (a - 0.15 if q10 is None else q10), (a + 0.15 if q90 is None else q90)
+            if side == "path" and a == 0.3:
+                q[asw.Q50] = a + dev
+            st[asw.skey(side, a)] = {"r_alpha": {"n": 4, "q": q}}
+        hop = {"two": {"uncommitted": 0.9, "uncommitted_through": {"n": 4, "rate": unc}}}
+        cond = {asw.skey(side, a): {"acc": 1.0, "hops": {"3": hop, "4": hop}} for side, a in asw.settings()}
+        return {"samples": 4, "hop_types": {"3": {"two": 4}, "4": {"two": 4}, "5": {"two": 0}},
+                "map": {"settings": st}, "conditions": {"U": {"settings": cond}}}
+    assert asw.graded_checks(fake())["ok"] and asw.graded_checks(fake())["k"] == [3, 4]
+    assert not asw.graded_checks(fake(dev=0.11))["a_ok"] and not asw.graded_checks(fake(dev=-0.11))["a_ok"]
+    assert not asw.graded_checks(fake(q10=0.14))["b_ok"] and not asw.graded_checks(fake(q90=0.86))["b_ok"]
+    assert not asw.graded_checks(fake(unc=0.79))["c_ok"] and asw.graded_checks(fake(unc=0.8))["c_ok"]
+    runs = [{"run": f"s{i}", "step": 18000, "checkpoint": "latest", "cells": {"control": fake(), "main": fake(unc=0)}}
+            for i in range(3)]
+    assert asw.graded_verdict(runs)["verdict"] == "preservation"  # the main cell is secondary
+    runs[2]["cells"]["control"] = fake(unc=0.5)
+    assert asw.graded_verdict(runs)["verdict"] == "the switch persists"
+    runs.append({"run": "s2", "step": 6000, "checkpoint": "step6000", "cells": {"control": fake()}})
+    assert asw.graded_verdict(runs)["checkpoints"]["s2"] == "latest"  # each run's last checkpoint
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

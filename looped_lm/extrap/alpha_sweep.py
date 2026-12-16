@@ -2,7 +2,8 @@
 fork: a no-training sweep").
 
     python -m looped_lm.extrap.alpha_sweep --runs RUN_DIR [RUN_DIR ...] --out PATH [--samples 2000]
-        [--cell NAME D ELL_MIN ELL_MAX ...] [--ckpt latest] [--bs 256] [--device cuda] [--report]
+        [--cell NAME D ELL_MIN ELL_MAX ...] [--ckpt latest [stepS ...]] [--conditions U R B] [--bs 256]
+        [--device cuda] [--report]
 
 On single-fork S-TF runs (frozen context, soft handoff, frontier teacher; branching 2, no fork
 trees): query 0 of held-out samples (split eval, EVAL_SEED, stream = d: the held-out set's samples,
@@ -53,8 +54,18 @@ when printing, so --report gives them too): U and R against B's accuracy at the 
 at the two-node hops through DYN_K against [D_LO, D_HI]; B's absolute line, per run: its accuracy at
 alpha = 0.5 >= B_LINE in every cell, else the reading is "all three fail", whatever U and R show.
 
-Writes the JSON (rewritten after each run; "complete": false until the last) and prints the tables;
---report prints them again from the JSON.
+--conditions: a subset of U, R, B (default all three); without B the verdicts against B and B's line
+are left out. --ckpt: one or more checkpoints of every run (ckpt_<name>.pt: latest, stepS, ...), each
+swept in full. Graded runs (README "Graded handoff training"): the prediction's checks per run and
+checkpoint, condition U, path side, in every cell: (a) the median of r_K0 within GRADED_MED of alpha at
+every alpha in GRADED_RANGE; (b) its q10 and q90 within GRADED_SPREAD of alpha at GRADED_SPREAD_AT;
+(c) at least GRADED_UNC of the samples uncommitted at every two-node hop from K0 through the last hop
+k <= DYN_K at which every sample's frontier has two nodes (uncommitted_through), at GRADED_UNC_AT.
+Preservation: all three in the control cell (GRADED_PRIMARY) in every run; the main cell's are the
+secondary reading (extrapolation in duration). With several checkpoints, the trend table per run.
+
+Writes the JSON (rewritten after each run and checkpoint; "complete": false until the last) and
+prints the tables; --report prints them again from the JSON.
 """
 import argparse
 import json
@@ -90,6 +101,14 @@ SUMMARY_RANGE = (0.2, 0.8)
 B_LINE = 0.90                           # B succeeds: accuracy at alpha = 0.5 >= 0.90 in every cell
 COMMIT = (0.1, 0.9)                     # r in [0.1, 0.9]: uncommitted; below / above: committed to a branch
 SAT_SHOW = (0.3, 0.5, 0.7)              # the alphas of the saturation table
+# the graded runs' prediction (README, "Graded handoff training"): condition U, path side
+GRADED_PRIMARY = "control"              # preservation: (a), (b), (c) in this cell, in every run
+GRADED_RANGE = (0.1, 0.9)               # (a) the median of r_K0 within GRADED_MED of alpha over this range
+GRADED_MED = 0.1
+GRADED_SPREAD_AT = (0.3, 0.5, 0.7)      # (b) q10 and q90 of r_K0 within GRADED_SPREAD of alpha
+GRADED_SPREAD = 0.15
+GRADED_UNC_AT = (0.3, 0.7)              # (c) >= GRADED_UNC uncommitted at every two-node hop through DYN_K
+GRADED_UNC = 0.8
 
 
 def settings() -> list:
@@ -399,35 +418,40 @@ def pair_summary(arrs: dict, ks: list) -> dict:
     return out
 
 
-def sweep_cell(model, data, iso, d: int, ell_lo: int, ell_hi: int, samples: int, device, bs: int = 256) -> dict:
+def sweep_cell(model, data, iso, d: int, ell_lo: int, ell_hi: int, samples: int, device, bs: int = 256,
+               conditions=CONDITIONS) -> dict:
     batch = cell_set(data, d, ell_lo, ell_hi, samples)
     names, ks = layer_names(model), list(range(K0, d + 2))
-    raw = {(cond, s): [] for cond in CONDITIONS for s in settings()}
+    raw = {(cond, s): [] for cond in conditions for s in settings()}
     for i in range(0, samples, bs):
         tok, pos = batch["tokens"][i:i + bs].to(device), batch["pos"][i:i + bs].to(device)
         b0 = {"tok": tok, "walk": batch["walk"][i:i + bs, 0].to(device), "front": batch["frontier"][i:i + bs, 0].to(device),
               "ell": batch["ell"][i:i + bs, 0].to(device), "target": batch["target"][i:i + bs, 0].to(device)}
         c = context(model, tok, pos, attention_mask(tok, iso))
         spans = hop_spans(tok, b0["walk"], b0["front"], d)
-        for cond in CONDITIONS:
+        for cond in conditions:
             for side, alpha in settings():
                 raw[(cond, (side, alpha))].append(setting_arrays(model, c, b0, d, cond, side, alpha, spans))
     arrs = {key: {x: np.concatenate([p[x] for p in parts]) for x in parts[0]} for key, parts in raw.items()}
-    typ = arrs[("U", ("path", 0.5))]["typ"]
+    typ = arrs[(conditions[0], ("path", 0.5))]["typ"]
     ell = batch["ell"][:, 0].numpy()
     out = {"d": d, "ell": [ell_lo, ell_hi], "samples": samples,
            "ell_counts": {str(v): int((ell == v).sum()) for v in sorted(set(ell.tolist()))},
            "hop_types": {str(k): {name: int((typ[:, ki] == ti).sum()) for ti, name in enumerate(TYPES)}
                          for ki, k in enumerate(ks)},
-           "map": map_summary({s: arrs[("U", s)] for s in settings()}, names), "conditions": {}}
-    for cond in CONDITIONS:
+           "map": map_summary({s: arrs[(conditions[0], s)] for s in settings()}, names), "conditions": {}}
+    for cond in conditions:
         out["conditions"][cond] = {
             "settings": {skey(*s): setting_summary(arrs[(cond, s)], ks, names) for s in settings()},
             "pairs": pair_summary({s: arrs[(cond, s)] for s in settings()}, ks)}
     return out
 
 
-def sweep_run(run_dir: str, device, cells=CELLS, samples: int = 2000, ckpt: str = "latest", bs: int = 256) -> dict:
+def sweep_run(run_dir: str, device, cells=CELLS, samples: int = 2000, ckpt: str = "latest", bs: int = 256,
+              conditions=CONDITIONS) -> dict:
+    if not conditions or any(c not in CONDITIONS for c in conditions) or len(set(conditions)) < len(conditions):
+        raise ValueError(f"conditions: a subset of {CONDITIONS}, got {conditions}")
+    conditions = [c for c in CONDITIONS if c in conditions]
     model, t, data, ck = load_run(run_dir, ckpt, device)
     if frozen_handoff(t) != "soft" or t.get("walk_target") != "frontier" or t.get("branching") != 2 \
             or t.get("fork_tree"):
@@ -435,12 +459,13 @@ def sweep_run(run_dir: str, device, cells=CELLS, samples: int = 2000, ckpt: str 
                          "frontier teacher, branching 2, no fork trees)")
     model.eval()
     out = {"run": run_dir, "step": ck.get("step"), "checkpoint": ckpt, "samples": samples, "tau": TAU,
+           "conditions": conditions, "graded_alpha": t.get("graded_alpha", ""),
            "layers": layer_names(model), "primary": PRIMARY, "alphas": list(ALPHAS), "pairs": [list(p) for p in PAIRS],
            "cells": {}}
     for name, d, lo, hi in cells:
         if d > data.max_depth():
             raise ValueError(f"{run_dir}: d = {d} beyond the edge budget ({data.max_depth()})")
-        out["cells"][name] = sweep_cell(model, data, isolation(t), d, lo, hi, samples, device, bs)
+        out["cells"][name] = sweep_cell(model, data, isolation(t), d, lo, hi, samples, device, bs, conditions)
         print(f"{run_dir} cell {name} (d = {d}): done", flush=True)
     return out
 
@@ -501,12 +526,13 @@ def print_cell(name: str, x: dict) -> None:
           "attention share (mean): " + ", ".join(f"{n} {_f(v.get('mean'))}" for n, v in s.items()
                                                   if n.startswith("att_share") and PRIMARY not in n) + "\n")
     cs = x["conditions"]
+    conds = list(cs)
     print("(2) per setting: accuracy at n = d + 1, path kept at every hop, accuracy of those\n")
-    print("| side | alpha | " + " | ".join(f"{c}: acc / kept all / acc of kept" for c in CONDITIONS) + " |")
-    print("|---|---|" + "---|" * len(CONDITIONS))
+    print("| side | alpha | " + " | ".join(f"{c}: acc / kept all / acc of kept" for c in conds) + " |")
+    print("|---|---|" + "---|" * len(conds))
     for side, a in settings():
         cells = []
-        for c in CONDITIONS:
+        for c in conds:
             v = cs[c]["settings"][skey(side, a)]
             cells.append(f"{_f(v['acc'], 3)} / {_f(v['kept_all'], 3)} / {_f(v['acc_kept_all'], 3)}")
         print(f"| {side} | {a:g} | " + " | ".join(cells) + " |")
@@ -515,7 +541,7 @@ def print_cell(name: str, x: dict) -> None:
           "(r: - at hops of type one)\n")
     print(f"| cond | alpha | {head} |")
     print("|---|---|" + "---|" * len(cols))
-    for c in CONDITIONS:
+    for c in conds:
         for a in SHOW:
             hops = cs[c]["settings"][skey("path", a)]["hops"]
             cells = []
@@ -528,7 +554,7 @@ def print_cell(name: str, x: dict) -> None:
           "edge's share; att x value, path / dead; direct logit contribution to the successor, path / dead\n")
     print("| cond | alpha | hop | attention | share | att x value | logit contribution |")
     print("|---|---|---|---|---|---|---|")
-    for c in CONDITIONS:
+    for c in conds:
         for a in SHOW:
             hops = cs[c]["settings"][skey("path", a)]["hops"]
             for k, t in cols:
@@ -542,7 +568,7 @@ def print_cell(name: str, x: dict) -> None:
     print("| pair | cond | " + " | ".join(f"k = {k} {t}" for k, t in dcols) + " |")
     print("|---|---|" + "---|" * len(dcols))
     for pair in (f"{lo:g}/{hi:g}" for lo, hi in PAIRS):
-        for c in CONDITIONS:
+        for c in conds:
             per = cs[c]["pairs"][pair]
             print(f"| {pair} | {c} | " + " | ".join(_span(per[k].get(t, {})) for k, t in dcols) + " |")
     print_saturation(x)
@@ -558,7 +584,7 @@ def print_saturation(x: dict) -> None:
           f"hop from k = {K0} on (path side; hops with two nodes)\n")
     print("| cond | alpha | " + " | ".join(f"k = {k}: at / through" for k in cols) + " |")
     print("|---|---|" + "---|" * len(cols))
-    for c in CONDITIONS:
+    for c in cs:
         for a in SAT_SHOW:
             hops = cs[c]["settings"][skey("path", a)]["hops"]
             cells = []
@@ -572,7 +598,7 @@ def print_saturation(x: dict) -> None:
     print("| pair | cond | " + " | ".join(f"k = {k}" for k in cols) + " |")
     print("|---|---|" + "---|" * len(cols))
     for pair in (f"{p:g}/{q:g}" for p, q in PAIRS):
-        for c in CONDITIONS:
+        for c in cs:
             per = cs[c]["pairs"][pair]
             print(f"| {pair} | {c} | " + " | ".join(_f(per[k]["two"].get("opposite")) for k in cols) + " |")
 
@@ -594,29 +620,37 @@ def dyn_verdict(medians: list) -> str:
     return c.pop() if len(c) == 1 else "mixed"
 
 
+def two_hops(x: dict) -> list:
+    """The hops k = K0 ... DYN_K at which every sample of the cell has two nodes."""
+    return [k for k in range(K0, DYN_K + 1) if str(k) in x["hop_types"]
+            and x["hop_types"][str(k)]["two"] == x["samples"]]
+
+
 def verdicts(x: dict) -> dict:
     """The reading's verdicts for one cell: per setting, U and R against B (difference, verdict); the
-    summary at alpha = 0.5 and over SUMMARY_RANGE; per pair and condition, the medians of D_k at the
-    two-node hops k = K0 ... DYN_K (where every sample has two nodes) and their verdict."""
+    summary at alpha = 0.5 and over SUMMARY_RANGE (those of the swept conditions; none without B); per
+    pair and condition (U, R), the medians of D_k at the two-node hops k = K0 ... DYN_K (where every
+    sample has two nodes) and their verdict."""
     cs = x["conditions"]
-    per = {}
-    for side, a in settings():
-        key = skey(side, a)
-        b = cs["B"]["settings"][key]["acc"]
-        per[key] = {c: (cs[c]["settings"][key]["acc"] - b, acc_verdict(cs[c]["settings"][key]["acc"] - b))
-                    for c in ("U", "R")}
-    lo, hi = SUMMARY_RANGE
-    rng = [skey(s, a) for s in ("path", "dead") for a in ALPHAS if lo <= a <= hi]
-    summary = {"half": {c: per[skey("path", 0.5)][c] for c in ("U", "R")}, "range": {}}
-    for c in ("U", "R"):
-        v = [per[k][c] for k in rng]
-        summary["range"][c] = {"settings": len(v), "mean_diff": float(np.mean([d for d, _ in v])),
-                               "counts": {w: sum(1 for _, x in v if x == w) for w in ("succeeds", "partial", "fails")}}
-    ks = [k for k in range(K0, DYN_K + 1) if str(k) in x["hop_types"]
-          and x["hop_types"][str(k)]["two"] == x["samples"]]
+    vs = [c for c in ("U", "R") if c in cs]
+    per, summary = {}, None
+    if "B" in cs:
+        for side, a in settings():
+            key = skey(side, a)
+            b = cs["B"]["settings"][key]["acc"]
+            per[key] = {c: (cs[c]["settings"][key]["acc"] - b, acc_verdict(cs[c]["settings"][key]["acc"] - b))
+                        for c in vs}
+        lo, hi = SUMMARY_RANGE
+        rng = [skey(s, a) for s in ("path", "dead") for a in ALPHAS if lo <= a <= hi]
+        summary = {"half": {c: per[skey("path", 0.5)][c] for c in vs}, "range": {}}
+        for c in vs:
+            v = [per[k][c] for k in rng]
+            summary["range"][c] = {"settings": len(v), "mean_diff": float(np.mean([d for d, _ in v])),
+                                   "counts": {w: sum(1 for _, x in v if x == w) for w in ("succeeds", "partial", "fails")}}
+    ks = two_hops(x)
     dyn = {}
     for pair in (f"{lo:g}/{hi:g}" for lo, hi in PAIRS):
-        for c in ("U", "R"):
+        for c in vs:
             med = [_med(cs[c]["pairs"][pair][str(k)]["two"]) for k in ks]
             dyn[f"{pair} {c}"] = {"k": ks, "medians": med, "verdict": dyn_verdict(med) if ks else None}
     return {"per_setting": per, "summary": summary, "dynamics": dyn}
@@ -624,23 +658,10 @@ def verdicts(x: dict) -> dict:
 
 def print_verdicts(x: dict) -> None:
     v = verdicts(x)
-    print(f"\n(6) the reading's verdicts: U and R against B's accuracy at n = d + 1 at the same alpha "
-          f"(within {ACC_SUCCEEDS:g} below or above: succeeds; more than {ACC_FAILS:g} below: fails; between: partial)\n")
-    print("| side | alpha | B | U - B | U | R - B | R |")
-    print("|---|---|---|---|---|---|---|")
-    for side, a in settings():
-        key = skey(side, a)
-        p = v["per_setting"][key]
-        b = x["conditions"]["B"]["settings"][key]["acc"]
-        print(f"| {side} | {a:g} | {b:.3f} | {p['U'][0]:+.3f} | {p['U'][1]} | {p['R'][0]:+.3f} | {p['R'][1]} |")
-    sm = v["summary"]
-    print(f"\nat alpha = 0.5: U {sm['half']['U'][1]} ({sm['half']['U'][0]:+.3f}), R {sm['half']['R'][1]} "
-          f"({sm['half']['R'][0]:+.3f})")
-    lo, hi = SUMMARY_RANGE
-    for c in ("U", "R"):
-        r = sm["range"][c]
-        print(f"over alpha in [{lo:g}, {hi:g}] ({r['settings']} settings, both sides): {c} "
-              + ", ".join(f"{w} {n}" for w, n in r["counts"].items()) + f"; mean difference {r['mean_diff']:+.3f}")
+    if v["summary"] is None:
+        print("\n(6) the reading's verdicts against B: B not swept")
+    else:
+        print_against_b(x, v)
     print(f"\ndynamics: the median of D_k at k = {K0} ... {DYN_K} (two-node hops only) against [{D_LO:g}, {D_HI:g}]\n")
     for key, dd in v["dynamics"].items():
         if not dd["k"]:
@@ -650,19 +671,127 @@ def print_verdicts(x: dict) -> None:
               + f" -> {dd['verdict']}")
 
 
+def print_against_b(x: dict, v: dict) -> None:
+    vs = list(v["summary"]["half"])
+    print(f"\n(6) the reading's verdicts: U and R against B's accuracy at n = d + 1 at the same alpha "
+          f"(within {ACC_SUCCEEDS:g} below or above: succeeds; more than {ACC_FAILS:g} below: fails; between: partial)\n")
+    print("| side | alpha | B | " + " | ".join(f"{c} - B | {c}" for c in vs) + " |")
+    print("|---|---|---|" + "---|---|" * len(vs))
+    for side, a in settings():
+        key = skey(side, a)
+        p = v["per_setting"][key]
+        b = x["conditions"]["B"]["settings"][key]["acc"]
+        print(f"| {side} | {a:g} | {b:.3f} | " + " | ".join(f"{p[c][0]:+.3f} | {p[c][1]}" for c in vs) + " |")
+    sm = v["summary"]
+    print("\nat alpha = 0.5: " + ", ".join(f"{c} {sm['half'][c][1]} ({sm['half'][c][0]:+.3f})" for c in vs))
+    lo, hi = SUMMARY_RANGE
+    for c in vs:
+        r = sm["range"][c]
+        print(f"over alpha in [{lo:g}, {hi:g}] ({r['settings']} settings, both sides): {c} "
+              + ", ".join(f"{w} {n}" for w, n in r["counts"].items()) + f"; mean difference {r['mean_diff']:+.3f}")
+
+
 def b_line(r: dict) -> dict:
     """B's absolute line for one run: its accuracy at n = d + 1 with alpha = 0.5 per cell, and whether
-    it is >= B_LINE in every cell."""
+    it is >= B_LINE in every cell; None if B wasn't swept."""
+    if any("B" not in x["conditions"] for x in r["cells"].values()):
+        return None
     acc = {name: x["conditions"]["B"]["settings"][skey("path", 0.5)]["acc"] for name, x in r["cells"].items()}
     return {"acc": acc, "succeeds": all(a >= B_LINE for a in acc.values())}
 
 
+def graded_checks(x: dict, cond: str = "U") -> dict:
+    """The graded prediction's checks (module docstring) for one cell, condition cond, path side: (a)
+    the median of r_K0 per alpha in GRADED_RANGE and its largest distance from alpha; (b) q10 and q90
+    per alpha in GRADED_SPREAD_AT; (c) per alpha in GRADED_UNC_AT the fraction uncommitted at each
+    two-node hop (two_hops) and at all of them (uncommitted_through at the last); U's accuracy at 0.5."""
+    m = x["map"]["settings"]
+    lo, hi = GRADED_RANGE
+    a = [(al, _med(m[skey("path", al)]["r_alpha"])) for al in ALPHAS if lo - 1e-9 <= al <= hi + 1e-9]
+    dev = max(abs(v - al) if v is not None else float("inf") for al, v in a)
+    b = [(al, _q(m[skey("path", al)]["r_alpha"], Q10), _q(m[skey("path", al)]["r_alpha"], Q90))
+         for al in GRADED_SPREAD_AT]
+    b_ok = all(q1 is not None and q9 is not None and q1 >= al - GRADED_SPREAD - 1e-9 and q9 <= al + GRADED_SPREAD + 1e-9
+               for al, q1, q9 in b)
+    ks = two_hops(x)
+    c = []
+    for al in GRADED_UNC_AT:
+        hops = x["conditions"][cond]["settings"][skey("path", al)]["hops"]
+        th = hops[str(ks[-1])]["two"].get("uncommitted_through") if ks else None
+        c.append((al, [hops[str(k)]["two"].get("uncommitted") for k in ks], th["rate"] if th else None))
+    c_ok = bool(ks) and all(t is not None and t >= GRADED_UNC for _, _, t in c)
+    a_ok = dev <= GRADED_MED + 1e-9
+    return {"k": ks, "a": a, "max_dev": dev, "a_ok": a_ok, "b": b, "b_ok": b_ok, "c": c, "c_ok": c_ok,
+            "ok": a_ok and b_ok and c_ok, "acc_half": x["conditions"][cond]["settings"][skey("path", 0.5)]["acc"]}
+
+
+def graded_verdict(runs: list) -> dict:
+    """The prediction over the runs (each run's last checkpoint): preservation if (a), (b) and (c) hold
+    in the GRADED_PRIMARY cell of every run, else the switch persists; per run, the checks."""
+    last = {}
+    for r in runs:
+        if r["run"] not in last or (r["step"] or 0) > (last[r["run"]]["step"] or 0):
+            last[r["run"]] = r
+    per = {run: graded_checks(r["cells"][GRADED_PRIMARY]) for run, r in last.items() if GRADED_PRIMARY in r["cells"]}
+    ok = bool(per) and len(per) == len(last) and all(g["ok"] for g in per.values())
+    return {"checkpoints": {run: r["checkpoint"] for run, r in last.items()}, "per_run": per,
+            "verdict": "preservation" if ok else "the switch persists"}
+
+
+def _ok(b: bool) -> str:
+    return "yes" if b else "no"
+
+
+def print_graded(runs: list) -> None:
+    """The graded prediction per run, checkpoint and cell (condition U), the trend across checkpoints,
+    and the verdict on each run's last checkpoint."""
+    runs = [r for r in runs if "U" in r.get("conditions", CONDITIONS)]
+    if not runs:
+        return
+    order = list(dict.fromkeys(r["run"] for r in runs))
+    print(f"\n## the graded prediction (condition U, path side): (a) median r_{K0} within {GRADED_MED:g} of alpha "
+          f"at alpha = {GRADED_RANGE[0]:g} ... {GRADED_RANGE[1]:g}; (b) q10 and q90 within {GRADED_SPREAD:g} at alpha = "
+          + ", ".join(f"{a:g}" for a in GRADED_SPREAD_AT) + f"; (c) >= {GRADED_UNC:g} uncommitted at every two-node "
+          f"hop from k = {K0} on (through the last at which every sample has two nodes, <= {DYN_K}) at alpha = "
+          + ", ".join(f"{a:g}" for a in GRADED_UNC_AT) + f". Primary: {GRADED_PRIMARY} (all three = preservation); "
+          "the others: extrapolation in duration\n")
+    cells = list(dict.fromkeys(c for r in runs for c in r["cells"]))
+    print("| run | step | cell | max abs(median r - alpha) | r: " + " / ".join(f"{a:g}" for a in GRADED_SPREAD_AT)
+          + " median [q10, q90] | uncommitted through k: " + " / ".join(f"{a:g}" for a in GRADED_UNC_AT)
+          + " | U acc at 0.5 | (a) (b) (c) |")
+    print("|---|---|---|---|---|---|---|---|")
+    for run in order:
+        for r in sorted((r for r in runs if r["run"] == run), key=lambda r: r["step"] or 0):
+            for cell in cells:
+                if cell not in r["cells"]:
+                    continue
+                g = graded_checks(r["cells"][cell])
+                m = r["cells"][cell]["map"]["settings"]
+                rs = " / ".join(_span(m[skey("path", a)]["r_alpha"]) for a in GRADED_SPREAD_AT)
+                k = g["k"][-1] if g["k"] else "-"
+                unc = " / ".join(_f(t) for _, _, t in g["c"])
+                print(f"| {os.path.basename(run.rstrip('/'))} | {r['step']} | {cell} | {_f(g['max_dev'])} | {rs} | "
+                      f"k = {k}: {unc} | {_f(g['acc_half'], 3)} | {_ok(g['a_ok'])} {_ok(g['b_ok'])} {_ok(g['c_ok'])} |")
+    print("\nper hop (uncommitted at the hop, path side): " + "; ".join(
+        f"{os.path.basename(r['run'].rstrip('/'))} {r['step']} {cell} " + ", ".join(
+            f"alpha {a:g}: " + " ".join(_f(u) for u in at) for a, at, _ in graded_checks(r['cells'][cell])['c'])
+        for run in order for r in sorted((r for r in runs if r["run"] == run), key=lambda r: r["step"] or 0)
+        for cell in cells if cell in r["cells"]))
+    v = graded_verdict(runs)
+    print(f"\nthe prediction on each run's last checkpoint ({GRADED_PRIMARY} cell): " + ", ".join(
+        f"{os.path.basename(run.rstrip('/'))} ({v['checkpoints'][run]}) {_ok(g['ok'])}" for run, g in v["per_run"].items())
+          + f" -> {v['verdict']}")
+
+
 def print_run(r: dict) -> None:
-    print(f"\n## {r['run']} (step {r['step']}, checkpoint {r['checkpoint']}; tau {r['tau']:g}; layers "
+    print(f"\n## {r['run']} (step {r['step']}, checkpoint {r['checkpoint']}; conditions "
+          f"{', '.join(r.get('conditions', CONDITIONS))}; tau {r['tau']:g}; layers "
           f"{', '.join(r['layers'])}, primary {r['primary']})")
     for name, x in r["cells"].items():
         print_cell(name, x)
     b = b_line(r)
+    if b is None:
+        return
     print(f"\nB's absolute line (accuracy at n = d + 1 with alpha = 0.5, >= {B_LINE:g} in every cell): "
           + ", ".join(f"{n} {a:.3f}" for n, a in b["acc"].items()) + " -> B " + ("succeeds" if b["succeeds"] else "fails"))
     if not b["succeeds"]:
@@ -677,22 +806,27 @@ def main(argv=None):
     p.add_argument("--samples", type=int, default=2000)
     p.add_argument("--cell", nargs=4, action="append", metavar=("NAME", "D", "ELL_MIN", "ELL_MAX"),
                    help="a cell (repeatable); default: " + "; ".join(" ".join(map(str, c)) for c in CELLS))
-    p.add_argument("--ckpt", default="latest")
+    p.add_argument("--ckpt", nargs="+", default=["latest"], help="checkpoints (ckpt_<name>.pt), each swept")
+    p.add_argument("--conditions", nargs="+", default=list(CONDITIONS), choices=CONDITIONS)
     p.add_argument("--bs", type=int, default=256)
     p.add_argument("--device", default="cuda")
     p.add_argument("--report", action="store_true", help="print the tables of an existing JSON (--out) only")
     a = p.parse_args(argv)
     if a.report:
-        for r in json.load(open(a.out))["runs"]:
+        runs = json.load(open(a.out))["runs"]
+        for r in runs:
             print_run(r)
+        if any(r.get("graded_alpha") for r in runs):
+            print_graded(runs)
         return 0
     cells = [(c[0], int(c[1]), int(c[2]), int(c[3])) for c in a.cell] if a.cell else list(CELLS)
     for rd in a.runs:
-        if not os.path.exists(os.path.join(rd, f"ckpt_{a.ckpt}.pt")):
-            p.error(f"{rd}: no ckpt_{a.ckpt}.pt")
+        for ck in a.ckpt:
+            if not os.path.exists(os.path.join(rd, f"ckpt_{ck}.pt")):
+                p.error(f"{rd}: no ckpt_{ck}.pt")
     device = torch.device(a.device if a.device != "cuda" or torch.cuda.is_available() else "cpu")
     res = {"complete": False, "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
-           "cells": [list(c) for c in cells], "runs": []}
+           "cells": [list(c) for c in cells], "checkpoints": a.ckpt, "conditions": a.conditions, "runs": []}
 
     def save():
         tmp = a.out + ".tmp"
@@ -700,9 +834,12 @@ def main(argv=None):
             json.dump(res, f)
         os.replace(tmp, a.out)
     for rd in a.runs:
-        res["runs"].append(sweep_run(rd, device, cells, a.samples, a.ckpt, a.bs))
-        save()
-        print_run(res["runs"][-1])
+        for ck in a.ckpt:
+            res["runs"].append(sweep_run(rd, device, cells, a.samples, ck, a.bs, a.conditions))
+            save()
+            print_run(res["runs"][-1])
+    if any(r.get("graded_alpha") for r in res["runs"]):
+        print_graded(res["runs"])
     res["complete"] = True
     save()
     return 0

@@ -41,6 +41,7 @@ from ..diagnostics.edge_isolation import edge_mask, prompt_mask
 
 EVAL_SEED = 12345        # held-out sets: split "eval", this seed, stream = the depth, indices 0 ... N - 1
 N_NAMESPACE = 7001       # first word of the seed of each step's iteration count
+ALPHA_NAMESPACE = 7002   # first word of the seed of each step's graded-handoff weights
 ANSWER_FORMATS = {"direct": "direct", "path_sep": "dfs_sep", "dfs_dead": "dfs_dead"}  # ours -> the generator's
 VOCAB_SIZE_DEAD = DEAD_END + 1  # VOCAB and ⊥ (dead_end_terminals)
 
@@ -284,3 +285,9 @@ def n_for_step(seed: int, step: int, lo: int, hi: int) -> int:
     """The iteration count of training step `step` (0-based), uniform over lo ... hi: a pure function
     of (seed, step), so a resumed run draws the same counts."""
     return int(np.random.default_rng([N_NAMESPACE, int(seed), int(step)]).integers(lo, hi + 1))
+
+
+def alpha_for_step(seed: int, step: int, shape: tuple, lo: float, hi: float) -> np.ndarray:
+    """The graded handoff's path weights of training step `step` (0-based), one per sample and query
+    (shape [B, Q]), each uniform over [lo, hi]: a pure function of (seed, step), as n_for_step."""
+    return np.random.default_rng([ALPHA_NAMESPACE, int(seed), int(step)]).uniform(lo, hi, size=shape)

@@ -91,7 +91,7 @@ extrap/soft_diag.py     soft-handoff runs read with the argmax handoff, and thei
 extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or the injection: python -m looped_lm.extrap.handoff_diag
 extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
 extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
-extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it: python -m looped_lm.extrap.alpha_sweep
+extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3038,6 +3038,139 @@ U and R.**
 - **Reading: amplification to commitment.** The map pushes every sample's share away from balance,
   and within two hops nearly every sample has committed to one branch.
 
+## Graded handoff training (planned, not run)
+
+Training constrained the step only at α = 0, 0.5 and 1, and in between the model switches. This
+trains it in between: the teacher hands over graded mixes, and the targets carry the same grades.
+
+**Design** (from the resumed single-fork S checkpoints, `b2_stfsnap_s0`–`_s2`, final):
+- **The teacher, at each two-node hop,** hands over the true frontier with weights α on the path
+  node and 1 − α on the dead end's node, rescaled as now.
+  - α is drawn per query, uniformly from [0.05, 0.95]: four independent draws per sample, one α for
+    all of a query's two-node hops.
+  - It enters only through the handoff, never the context.
+- **The per-iteration targets** have the same weights.
+- **When the dead end ends,** the handoff and the target are the path node alone, as now.
+- **Otherwise the same training:**
+  - teacher-forced, walk supervision (weight 0.5) with the answer loss;
+  - stage 4: depths 1–4, counts 5–9;
+  - a fixed budget of 18,000 steps (`--stages 4 --stage_budget true --stage_steps 18000`), the
+    weights also kept at 6,000 and 12,000 (`--save_steps 6000,12000`);
+  - checks logged with the own soft handoff (no snapping).
+- **Then the sweep, U only** (the run's own distribution fed back, no snapping), on all three
+  checkpoints (6,000, 12,000, 18,000): the same cells (d = 4 with ℓ = 3; d = 8 with ℓ 6–7) and the
+  same α.
+
+**Prediction, stated before running.** Condition U, α on the path side.
+
+*Primary: the control cell* (d = 4, ℓ = 3, in distribution; two-node hops k = 3, 4):
+- **(a)** the median r_3 within 0.1 of α at α = 0.1, 0.2, …, 0.9;
+- **(b)** the q10–q90 range of r_3 within ±0.15 of α at α = 0.3, 0.5 and 0.7;
+- **(c)** at least 0.8 of the samples uncommitted at every two-node hop, at α = 0.3 and at
+  α = 0.7: r in [0.1, 0.9] at k = 3 and at k = 4, the same samples at both (the report's
+  "uncommitted through" at the last two-node hop).
+
+**All three in every seed, at 18,000 steps: preservation.** Otherwise the switch persists.
+
+*Secondary: the main cell* (d = 8, ℓ 6–7): (a), (b), and (c) through k = 7. It is reported as
+extrapolation in duration: training's dead ends are at most 3 long, so k = 5 … 7 are two-node
+hops that training never had.
+
+**If the switch persists at 18,000 steps,** read the trend over 6,000 / 12,000 / 18,000:
+- **moving toward α: still learning;**
+- **flat: the vector can't carry graded weights under this training.**
+
+The report's trend table gives, per run and checkpoint:
+- the largest |median r_3 − α| over 0.1 … 0.9;
+- r_3 at 0.3, 0.5 and 0.7 (median, q10, q90);
+- the fraction uncommitted through the last two-node hop at 0.3 and 0.7;
+- U's accuracy at α = 0.5.
+
+For reference, today's runs in both cells:
+- the median r_3 is 0.00 at α = 0.1–0.3, 0.07–0.11 at 0.4, 0.90–0.93 at 0.6 and 1.00 at 0.7–0.9;
+- at α = 0.5 the median is 0.48–0.51, q10 0.10–0.12, q90 0.88–0.91;
+- (b) fails at 0.3 and 0.7 by the q10 or q90 alone;
+- uncommitted 0.06–0.11 at k = 3 at α = 0.3 and 0.7 (main cell, from the histograms; the rerun,
+  step 0 below, gives both cells' statistics).
+
+**Plan check:**
+1. **The fork's own readout can't see α.** Iteration 2 reads F_1 = {a_1, b_1} handed x alone, and
+   α isn't in the context. An α-weighted target there has the same expected loss as the even one
+   (cross-entropy is linear in the target, and α is uniform around 0.5), only noisier.
+   - Plan: the even target at k = 2, α-weighted from k = 3, the first iteration handed an
+     α-weighted mix.
+2. **α per query.** The four queries iterate independently (none sees another's iterations), and
+   each query's α reaches only its own handoff and targets. So four draws per sample cost nothing.
+3. **The draw is a pure function of (seed, step):** one array [batch, queries] per step, so a
+   resumed run draws the same α.
+4. **α = 0.5 is today's teacher exactly,** handoff and targets. A test checks the loss.
+5. **The sweep's 0.02, 0.05, 0.95 and 0.98** are outside or at the edge of the training range.
+   They are reported but not in the prediction, which reads 0.1 … 0.9.
+6. **Budget.** `--stages 4` with 18,000 steps at a fixed budget.
+   - `--init_from` starts a fresh optimizer and schedule: 1,000 warmup steps, then a constant rate.
+   - Steps count from 0 in the new run, so `ckpt_step6000.pt` is 6,000 graded steps.
+   - The 18,000-step weights are `ckpt_latest.pt`; the kept ones are weights only.
+7. **Depth.** The primary cell is in distribution (d = 4, its dead end ℓ = 3, the longest
+   trained). The main cell's k = 5 … 7 are not, so its (c) is extrapolation in duration, read
+   apart.
+8. **The baseline is today's runs under U.** The rerun (step 0) gives their saturation statistics,
+   computed the same way.
+9. **The training checks use the own soft handoff** (no `--eval_snap`). They aren't comparable with
+   `b2_stfsnap`'s snapped checks; the sweep is the reading.
+
+**Implementation** (built, with tests):
+- **`train_extrap --graded_alpha 0.05,0.95`** (off by default).
+  - It needs walk_target frontier (with it the soft handoff, frozen context, teacher forcing, walk
+    supervision), branching 2 and no fork trees.
+  - α is drawn per (sample, query) by `data.alpha_for_step` (seed, step).
+- **`frozen.frontier_weights`:** weights over the frontier's slots.
+  - α on the path slot and 1 − α on the dead end's where both are present, 1 where one node is;
+  - from F_1 on for the handoff (`frozen_readout(..., teacher_weights=)`), from F_2 on for the
+    targets (`walk_loss`);
+  - even before.
+- **`train_extrap --save_steps 6000,12000`:** the weights also at those steps, as
+  `ckpt_step<S>.pt`.
+- **`alpha_sweep`:**
+  - `--conditions` (default U R B); without B the verdicts against B and B's line are left out;
+  - `--ckpt` takes several checkpoints, each swept in full;
+  - on graded runs, the prediction's checks per run, checkpoint and cell, the trend table, and the
+    verdict on each run's last checkpoint.
+
+**Cost:**
+- **Training:** stage 4 ran at 63–70 ms per step on the H100 (the `b2_stfsnap` logs).
+  - 18,000 steps take about 20 minutes, 25–30 with the checks and the grid.
+  - Perhaps twice that on an L40S.
+  - A 2-hour limit.
+- **The sweep:** U only is about a third of a three-condition sweep; nine of them (three runs, three
+  checkpoints) take about three times the rerun's 3 minutes. A 1-hour limit.
+- **About 2–3 GPU-h in all.**
+
+**Commands:**
+
+```bash
+# 0. today's runs again, for the saturation statistics (the same JSON, rewritten; 3 minutes)
+sbatch -p "${PART:-l40s}" -J extrap_alpha_sweep --time=01:00:00 slurm/extrap.sbatch alpha_sweep \
+    --runs checkpoints/extrap/b2_stfsnap_s0 checkpoints/extrap/b2_stfsnap_s1 checkpoints/extrap/b2_stfsnap_s2 \
+    --out checkpoints/extrap/branch_diag_alpha.json
+# 1. graded handoff training
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_b2_graded_s$s --time=02:00:00 slurm/extrap.sbatch train_extrap \
+        --preset pilot --branching 2 --dead_end_shorter true --dead_end_terminals true --edges 136 \
+        --n_offset 1 --self_loops true --edge_isolation true --isolate_targets true \
+        --walk_supervision true --walk_target frontier --frozen_context true --handoff soft \
+        --stages 4 --stage_budget true --stage_steps 18000 --save_steps 6000,12000 \
+        --graded_alpha 0.05,0.95 \
+        --run_name b2_graded_s$s --seed $s --init_from checkpoints/extrap/b2_stfsnap_s$s/ckpt_latest.pt
+done
+# 2. after the three runs: the sweep, U only, on the three checkpoints
+sbatch -p "${PART:-l40s}" -J extrap_alpha_sweep_graded --time=01:00:00 slurm/extrap.sbatch alpha_sweep \
+    --conditions U --ckpt step6000 step12000 latest \
+    --runs checkpoints/extrap/b2_graded_s0 checkpoints/extrap/b2_graded_s1 checkpoints/extrap/b2_graded_s2 \
+    --out checkpoints/extrap/branch_diag_alpha_graded.json
+# the tables again, from the JSON
+python -m looped_lm.extrap.alpha_sweep --out checkpoints/extrap/branch_diag_alpha_graded.json --report
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -3429,3 +3562,17 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     - on a tiny S-TF run: k = 3 the same in every condition, B's D_k 0 after k = 3, the counts
       add up, the JSON written and the report printed with the verdicts; a hard-handoff run
       refused.
+  - graded handoff training (`--graded_alpha`, `--save_steps`):
+    - the frontier's weights: α on the path and 1 − α on the dead end from the given index on,
+      even before, 1 on the path node once the dead end has ended (they follow ℓ), summing to 1;
+      at α = 0.5 the even ones;
+    - the weighted teacher is α E[a] + (1 − α) E[b], rescaled; at α = 0.5 the loss equals the
+      even one, and otherwise its walk term is the cross-entropy against the weighted labels (even
+      at F_1);
+    - the draw: one α per sample and query in [lo, hi], a pure function of (seed, step);
+    - refused settings (the range, the walk target, branching, fork trees, `--save_steps`);
+    - a tiny graded run from an S-TF run keeps `ckpt_step<S>.pt` (weights only), resumes to the
+      same weights, and is swept with U only on two checkpoints: no verdicts against B and no B
+      line, the graded prediction and its trend printed, a missing checkpoint refused;
+    - the prediction's thresholds at their edges (0.1, 0.15, 0.8), the main cell left out of the
+      verdict, and the verdict read on each run's last checkpoint.

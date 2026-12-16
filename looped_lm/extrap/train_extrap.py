@@ -43,14 +43,19 @@ check, the grid and the diagnostics use the same mask. --walk_supervision true: 
 also read every query's position after every iteration k, with the current node of its path as
 target (k = 1: x; k = 2: a_1; ...; k >= d + 1: the target); the loss is (1 - walk_weight) the final
 answer's + walk_weight the mean of the n per-iteration losses (walk_loss). The check and the grid
-record this current-node accuracy in any case.
+record this current-node accuracy in any case. --graded_alpha lo,hi (walk_target frontier, branching
+2): graded handoff training (README "Graded handoff training"); each query of each sample draws
+alpha ~ U[lo, hi] (a pure function of seed and step: data.alpha_for_step), and at every hop whose
+frontier has two nodes the teacher hands over alpha on the path node and 1 - alpha on the dead end's,
+the per-iteration targets weighted the same from F_2 on (frozen.frontier_weights). --save_steps
+S1,S2,...: the weights also kept at these steps, as ckpt_step<S>.pt (alpha_sweep --ckpt stepS).
 
 Each check row of metrics.jsonl (and the job's log) holds the first-query accuracy of every depth
 at every readout count n = 1 ... the stage's largest training count, below its training counts too
 (check/acc), so that a stalled stage shows whether the lookup hasn't formed (n = 1 at chance) or
 holding breaks it (n = 1 up, larger n down). The run directory holds config.json, metrics.jsonl
 (training logs and the check rows), ckpt_latest.pt (resumed when the run is started again), ckpt_stage<k>.pt
-(the weights when stage k passed), and at the end result.json (status completed | failed, the
+(the weights when stage k passed), ckpt_step<S>.pt (--save_steps), and at the end result.json (status completed | failed, the
 stage log) and grid.json (the (d, n) grid, grid.py), unless --grid false. A run with result.json
 is done and not restarted.
 """
@@ -71,8 +76,8 @@ from ..model import LoopedLM, ModelConfig
 from ..model.layers import Block
 from ..train import _add_fields, param_groups
 from .cot import cot_accuracy, cot_loss, trace_accuracy, trace_budget
-from .frozen import HANDOFFS, frozen_readout
-from .data import ExtrapData, StageStream, attention_mask, eval_set, n_for_step, n_range
+from .frozen import HANDOFFS, frontier_weights, frozen_readout
+from .data import ExtrapData, StageStream, alpha_for_step, attention_mask, eval_set, n_for_step, n_range
 from .grid import accuracy_by_n, write_grid, write_trace_grid
 
 PRESETS = {
@@ -106,6 +111,11 @@ class ExtrapTrainConfig:
     walk_target: str = "path"            # path: the current node on the path | frontier: the uniform
     #                                      distribution over the true frontier F_{k-1} (soft labels; the soft
     #                                      handoff then teacher-forced on the frontier's even mix)
+    graded_alpha: str = ""               # "lo,hi" (walk_target frontier, branching 2): graded handoff training;
+    #                                      per sample and query alpha ~ U[lo, hi] (alpha_for_step); at every
+    #                                      two-node hop the teacher hands over alpha on the path node, 1 - alpha
+    #                                      on the dead end's, and the targets carry the same weights from F_2 on
+    #                                      (frontier_weights; README "Graded handoff training")
     answer_format: str = "direct"        # direct | path_sep | dfs_dead: chain of thought (cot.py): one pass at
     #                                      n = 1, the loss on every answer token, the check by greedy decoding
     frozen_context: bool = False         # from iteration 2 on only the query positions iterate (frozen.py)
@@ -132,6 +142,7 @@ class ExtrapTrainConfig:
     threshold: float = 0.9
     log_interval: int = 100
     ckpt_interval: int = 2000
+    save_steps: str = ""                 # "S1,S2,...": the weights also kept at these steps (ckpt_step<S>.pt)
     grid: bool = True                    # the (d, n) grid at the end (grid.json)
     grid_depth_max: int = 0              # 0: 3 D_train (at most E / (T b))
     grid_n_max: int = 0                  # 0: 4x the largest training count
@@ -174,6 +185,39 @@ class ExtrapTrainConfig:
             raise ValueError(f"stage_budget needs stage_steps a positive multiple of check_interval "
                              f"({self.stage_steps}, {self.check_interval})")
         return ds
+
+    def alpha_range(self):
+        """None, or (lo, hi) of graded_alpha: 0 < lo <= hi < 1."""
+        if not self.graded_alpha:
+            return None
+        try:
+            lo, hi = (float(x) for x in self.graded_alpha.split(","))
+        except ValueError:
+            lo = hi = -1.0
+        if not 0 < lo <= hi < 1:
+            raise ValueError(f"graded_alpha must be 'lo,hi' with 0 < lo <= hi < 1, got {self.graded_alpha!r}")
+        return lo, hi
+
+    def save_at(self) -> set:
+        """The steps of save_steps (positive integers)."""
+        try:
+            steps = {int(x) for x in self.save_steps.split(",") if x.strip()}
+        except ValueError:
+            steps = {0}
+        if any(x < 1 for x in steps):
+            raise ValueError(f"save_steps must be positive steps, comma-separated, got {self.save_steps!r}")
+        return steps
+
+    def check_graded(self) -> None:
+        """graded_alpha needs walk_target frontier (with it the soft handoff, frozen context, teacher
+        forcing and walk supervision), branching 2 and no fork trees (one dead end per query: slot 1)."""
+        if self.alpha_range() is None:
+            return
+        problems = [s for bad, s in ((self.walk_target != "frontier", "walk_target frontier"),
+                                     (self.branching != 2, "branching 2"), (self.fork_tree, "fork_tree false"))
+                    if bad]
+        if problems:
+            raise ValueError("graded_alpha needs " + ", ".join(problems))
 
     def grad_last(self):
         """None (full backpropagation) or k (the last k iterations)."""
@@ -284,26 +328,32 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
     walk_target "frontier" (branching 2): the per-iteration target is the uniform distribution over
     the true frontier F_{k-1} (batch["frontier"]; cross-entropy against soft labels over the
     vocabulary, its floor the labels' entropy), and the soft handoff is handed the frontier's even mix
-    (frozen.handoff_vector)."""
+    (frozen.handoff_vector). With batch["alpha"] [B, Q] (graded_alpha): the handoff weighs the frontier
+    alpha (path) / 1 - alpha (dead end) from F_1 on, the targets from F_2 on (frozen.frontier_weights:
+    the readout of F_1 is handed {x}, where alpha is not observable, and keeps the even target)."""
     tok, pos, walk = batch["tokens"], batch["pos"], batch["walk"]
     rows = torch.arange(len(tok), device=tok.device)[:, None]
     P = walk.shape[-1]
     terms, last = [], {}
     front = batch["frontier"] if walk_target == "frontier" else None
+    alpha = batch.get("alpha") if front is not None else None
+    w_target = None if front is None else frontier_weights(front, alpha, 2)
+    w_hand = None if alpha is None else frontier_weights(front, alpha, 1)
 
     def readout(k, h):
         logits = model.head(h if frozen else h[rows, pos]).float()  # [B, Q, V]
         if front is None:
             terms.append(F.cross_entropy(logits.flatten(0, 1), walk[:, :, min(k - 1, P - 1)].flatten()))
         else:
-            f = front[:, :, min(k - 1, front.shape[2] - 1)]  # [B, Q, F]
-            q = torch.zeros_like(logits).scatter_add_(-1, f.clamp(min=0), (f >= 0).float())
-            terms.append(F.cross_entropy(logits.flatten(0, 1), (q / q.sum(-1, keepdim=True)).flatten(0, 1)))
+            j = min(k - 1, front.shape[2] - 1)
+            q = torch.zeros_like(logits).scatter_add_(-1, front[:, :, j].clamp(min=0), w_target[:, :, j])
+            terms.append(F.cross_entropy(logits.flatten(0, 1), q.flatten(0, 1)))
         if k == n:
             last["logits"] = logits
     if frozen:
         teacher = (walk if frozen == "hard" and teacher_forcing else front if frozen == "soft" else None)
-        frozen_readout(model, tok, pos, n, readout, attention_mask(tok, isolate), frozen, teacher)
+        frozen_readout(model, tok, pos, n, readout, attention_mask(tok, isolate), frozen, teacher,
+                       teacher_weights=w_hand if frozen == "soft" else None)
     else:
         model.readout_states(tok, n, readout, attention_mask(tok, isolate))
     logits = last["logits"]
@@ -449,6 +499,8 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     cfg.check_walk()
     cfg.check_cot()
     cfg.check_frozen()
+    cfg.check_graded()
+    alphas, save_at = cfg.alpha_range(), cfg.save_at()
     n_hi = cfg.counts(depths[-1])[1]
     if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
         print(f"note: the edge budget holds depths up to {data.max_depth()}, less than 3 D_train", flush=True)
@@ -524,6 +576,9 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
         t0 = time.time()
         batch = {key: v.to(device, non_blocking=True) for key, v in next(it).items()}
         n = n_for_step(cfg.seed, step, lo, hi)
+        if alphas:
+            batch["alpha"] = torch.from_numpy(alpha_for_step(cfg.seed, step, tuple(batch["walk"].shape[:2]),
+                                                             *alphas)).float().to(device)
         for g in opt.param_groups:
             g["lr"] = lr_at(step, cfg)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
@@ -597,6 +652,8 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                     print(f"    d{d} walk k = 1..{c['n_hi']}: " + " ".join(f"{x:.2f}" for x in a), flush=True)
             if outcome in ("passed", "completed"):
                 save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
+        if step in save_at:
+            save(os.path.join(cfg.run_dir, f"ckpt_step{step}.pt"), weights_only=True)
         if step % cfg.ckpt_interval == 0:
             save()
         if stop_after is not None and step >= stop_after and state["status"] == "running":
@@ -642,6 +699,7 @@ def parse_args(argv=None):
     cfg = ExtrapTrainConfig(**{f.name: a[f.name] for f in dataclasses.fields(ExtrapTrainConfig)})
     model_cfg = ModelConfig(**{f.name: a[f.name] for f in dataclasses.fields(ModelConfig)})
     cfg.stage_depths(), cfg.grad_last(), cfg.check_walk(), cfg.check_cot(), cfg.check_frozen()  # checks
+    cfg.check_graded(), cfg.save_at()
     return cfg, model_cfg
 
 
