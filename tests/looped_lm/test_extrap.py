@@ -1972,6 +1972,123 @@ def test_halt_diag():
                 pass
 
 
+def test_alpha_sweep():
+    """alpha_sweep.py: the cell's samples have the asked depth and dead-end length and come from the
+    held-out stream in order; the edge spans hold (source, >, successor); the walk on the shared
+    context with the U handoff equals frozen_readout's own soft handoff, with B the frontier teacher's,
+    and so does B with the blend at alpha = 0.5; R equals B where the frontier has one node; every
+    position's p W_O v plus the query's own term sums to the attention output, and |c| <= att x value;
+    the blend with alpha on the dead end equals 1 - alpha on the path; on a tiny S-TF run, k = 3 is the
+    same in every condition, B's D_k is 0 after k = 3, the counts add up, the CLI writes the JSON and
+    the report prints; refused runs."""
+    import contextlib
+    import io
+    import numpy as np
+    from looped_lm.dataset_generation.vocab import ARROW, DEAD_END
+    from looped_lm.extrap import alpha_sweep as asw
+    from looped_lm.extrap.frozen import _qkv, frozen_readout, query_block
+    data = ExtrapData(edges=72, num_targets=8, **B2)
+    s = asw.cell_set(data, 4, 2, 3, 10, chunk=8)
+    assert len(s["tokens"]) == 10 and (s["depth"] == 4).all()
+    assert ((s["ell"][:, 0] >= 2) & (s["ell"][:, 0] <= 3)).all()
+    ev = eval_set(data, 4, 64)
+    first = int(((ev["ell"][:, 0] >= 2) & (ev["ell"][:, 0] <= 3)).int().argmax())
+    assert torch.equal(s["tokens"][0], ev["tokens"][first])
+    tok, walk0, front0, ell0 = s["tokens"], s["walk"][:, 0], s["frontier"][:, 0], s["ell"][:, 0]
+    sp = asw.hop_spans(tok, walk0, front0, 4)
+    rows = torch.arange(10)
+    for k, x in sp.items():
+        a, b = x[:, 0], x[:, 1]
+        assert torch.equal(tok[rows, a[:, 0]], walk0[:, k - 2]) and (tok[rows, a[:, 1]] == ARROW).all()
+        assert torch.equal(tok[rows, a[:, 2]], walk0[:, k - 1])
+        has = front0[:, k - 2, 1] >= 0
+        assert ((b[:, 0] >= 0) == has).all() and torch.equal(tok[rows[has], b[has, 0]], front0[has, k - 2, 1])
+        succ = torch.where(k - 1 <= ell0, front0[:, k - 1, 1], torch.full_like(ell0, DEAD_END))
+        assert torch.equal(tok[rows[has], b[has, 2]], succ[has]), k
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg(vocab_size=data.vocab_size)).eval()
+    mask = attention_mask(tok, "targets")
+    c = asw.context(m, tok, s["pos"], mask)
+
+    def ref(teacher):
+        hs = []
+        with torch.no_grad():
+            frozen_readout(m, tok, s["pos"], 5, lambda k, h: hs.append(h[:, 0]), mask, "soft",
+                           s["frontier"] if teacher else None)
+        return hs
+    for cond, teacher, alpha in (("U", False, None), ("B", True, None), ("B", True, 0.5)):
+        hs = asw.walk(m, c, 5, asw.handoff_fn(m, cond, front0, "path", alpha))[0]
+        assert all(torch.allclose(x, y, atol=1e-5) for x, y in zip(hs, ref(teacher))), (cond, alpha)
+    h = torch.randn(10, 1, 32)
+    vr, vb = (asw.handoff_fn(m, cond, front0)(2, h) for cond in ("R", "B"))
+    assert torch.allclose(vr, vb, atol=1e-6)
+    # every position's contribution, and the query's own, sum to the attention output
+    block, kv = m.core[1], c["kv_core"][1]
+    xq = torch.randn(10, 1, 32)
+    probs = []
+    with torch.no_grad():
+        query_block(block, xq, c["cos"], c["sin"], kv, c["ctx"], probs)
+        S = tok.shape[1]
+        allpos = torch.cat([torch.arange(S), torch.full((-S % 3,), -1)]).view(1, -1, 3).expand(10, -1, -1)
+        att, wv, cv = asw.edge_terms(block, probs[0], kv[1], allpos)
+        v_own = _qkv(block, xq, c["cos"], c["sin"])[2]
+        p = probs[0]
+        out = block.attn.o_proj((p @ torch.cat([kv[1], v_own], 2)).transpose(1, 2).reshape(10, 1, -1))[:, 0]
+        H = p.shape[1]
+        own = block.attn.o_proj((p[..., -1:] * v_own).transpose(1, 2).reshape(10, 1, -1))[:, 0]
+        assert torch.allclose(cv.sum(1) + own, out, atol=1e-5)
+        assert torch.allclose(att.sum(1) + p[:, :, 0, -1].mean(1), torch.ones(10), atol=1e-5) and H == 2
+        assert (cv.norm(dim=-1) <= wv + 1e-5).all()
+    # alpha on the dead end is 1 - alpha on the path
+    b0 = {"tok": tok, "walk": walk0, "front": front0, "ell": ell0, "target": s["target"][:, 0]}
+    for cond in asw.CONDITIONS:
+        x = asw.setting_arrays(m, c, b0, 4, cond, "dead", 0.8)
+        y = asw.setting_arrays(m, c, b0, 4, cond, "path", 0.2)
+        assert np.allclose(x["r"], y["r"], atol=1e-5, equal_nan=True) and (x["acc"] == y["acc"]).all()
+        assert x["look"].shape == (10, 3, 3, 2, 3) and (x["typ"] == np.where(np.arange(2, 5)[None] <= ell0.numpy()[:, None], 0,
+                                                       np.where(np.arange(2, 5)[None] == ell0.numpy()[:, None] + 1, 1, 2))).all()
+    base = dict(edges=72, stages="1,2", grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
+                walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier", **B2)
+    with tempfile.TemporaryDirectory() as d:
+        with contextlib.redirect_stdout(io.StringIO()):
+            train(run_cfg(d, run_name="stf", **base), tiny_cfg(vocab_size=data.vocab_size))
+            train(run_cfg(d, run_name="htf", **dict(base, handoff="hard", walk_target="path")),
+                  tiny_cfg(vocab_size=data.vocab_size))
+        stf, out = os.path.join(d, "stf"), os.path.join(d, "sweep.json")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            assert asw.main(["--runs", stf, "--out", out, "--device", "cpu", "--samples", "6", "--bs", "4",
+                             "--cell", "main", "4", "2", "3", "--cell", "control", "3", "2", "2"]) == 0
+        assert "(1) the one-step map" in log.getvalue() and "(5) perturbations" in log.getvalue()
+        res = json.load(open(out))
+        assert res["complete"] and len(res["runs"]) == 1
+        r = res["runs"][0]
+        assert set(r["cells"]) == {"main", "control"} and r["layers"] == ["core 0", "core 1", "coda 0"]
+        for name, x in r["cells"].items():
+            assert sum(x["ell_counts"].values()) == 6
+            assert all(sum(v.values()) == 6 for v in x["hop_types"].values())
+            cs = x["conditions"]
+            for key in (asw.skey(*st) for st in asw.settings()):
+                k3 = [cs[cond]["settings"][key]["hops"]["3"] for cond in asw.CONDITIONS]
+                for t in asw.TYPES:
+                    if t in k3[0]:
+                        assert all(abs(g[t]["r"]["mean"] - k3[0][t]["r"]["mean"]) < 1e-6 for g in k3 if "r" in g[t])
+                v = cs["U"]["settings"][key]
+                assert 0 <= v["acc"] <= 1 and 0 <= v["kept_all"] <= 1
+            for pair, per in cs["B"]["pairs"].items():
+                for k, g in per.items():
+                    if int(k) > 3:
+                        assert all(abs(dd["mean"]) < 1e-6 for dd in g.values() if dd["n"]), (name, pair, k)
+            assert x["map"]["slope_at_half"]["r"]["n"] == x["hop_types"]["3"]["two"]
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            asw.main(["--out", out, "--report"])
+        assert "(4) the lookup in core 1" in rep.getvalue()
+        try:
+            asw.sweep_run(os.path.join(d, "htf"), "cpu", samples=2)
+            raise AssertionError("a hard-handoff run was accepted")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

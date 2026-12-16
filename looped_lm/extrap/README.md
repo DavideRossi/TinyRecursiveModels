@@ -84,6 +84,7 @@ extrap/soft_diag.py     soft-handoff runs read with the argmax handoff, and thei
 extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or the injection: python -m looped_lm.extrap.handoff_diag
 extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
 extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
+extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it: python -m looped_lm.extrap.alpha_sweep
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -2762,6 +2763,101 @@ sbatch -p "${PART:-l40s}" -J extrap_halt_split_x2 --time=01:00:00 slurm/extrap.s
 The 24,000-step run stays on the cluster as `result_step24000.json`, `grid_step24000.json`,
 `ckpt_step24000.pt`.
 
+## The blend at the fork: a no-training sweep (planned, not run)
+
+What a single blended vector does with relative weights, on the single-fork S-TF runs
+(`b2_stfsnap_s0`–`_s2`, resumed with the snapped handoff; their final checkpoints), with no
+training: hand over a chosen blend at the hop after the fork, then follow it under three
+feedbacks.
+
+**Cells** (query 0 of held-out samples: the held-out stream read further, keeping the dead-end
+lengths asked):
+- **main:** d = 8, dead end ℓ ≥ 6 (6 or 7), so both branches continue through k = 3 … 7;
+- **in-distribution control:** d = 4, ℓ = 3 (both continue through k = 3 … 4).
+- 2,000 samples per cell and run.
+
+**The blend.** Iteration k reads out F_{k−1} and is handed a vector built from F_{k−2}. At k = 3
+(the hop after the fork at x) the handoff is α E[a_1] + (1 − α) E[b_1], rescaled as in training
+(to the RMS of s_1):
+- α ∈ {0.02, 0.05, 0.1, 0.2, …, 0.9, 0.95, 0.98};
+- also with α on the dead node, α E[b_1] + (1 − α) E[a_1], to check symmetry;
+- also 0.22, 0.49 and 0.51 on the path node, for the paired runs below.
+
+**Feedback at the following hops** (k = 4 … d + 1), three conditions:
+- **U, unrestricted soft:** the model's full readout distribution over the node tokens (its own
+  handoff);
+- **R, restricted soft:** only the two true frontier nodes, with the model's predicted relative
+  weights, renormalized (one node once the dead end has ended);
+- **B, balanced:** the true frontier with equal weights (the exact teacher mix).
+
+R and B use ground truth: diagnostic interventions only.
+
+**Per hop and condition** (k = 3 … d + 1; the hop's type: two nodes, the dead end's ⊥ hop, or the
+path node alone):
+- **(a) the lookup,** in each core and coda layer, core layer 1 as the primary one (the layer that
+  did the lookup in the earlier diagnostic). On each of the two edges leaving F_{k−2}
+  (`a_{k−2} > a_{k−1}`, `b_{k−2} > b_{k−1}` or `> ⊥`, three tokens each):
+  - the attention weight (heads averaged);
+  - its contribution: attention weight × value norm (‖W_O v‖, summed over heads);
+  - its direct logit contribution to the edge's successor through the tied head (the edge's
+    p W_O v through the final norm's gain and scale; what later layers do to it is left out);
+- **(b) the readout share** r_k = p(succ of a) / (p(succ of a) + p(succ of b));
+- **(c) the mass outside the true frontier** (softmax over the node tokens, what U hands over);
+- **(d) the path kept** (p ≥ 0.1, the snap threshold), and the final accuracy at n = d + 1, also
+  among the samples whose path was kept at every hop.
+
+Per-sample distributions are reported (quantiles 0.05 … 0.95, histograms in 20 bins), not only
+means.
+
+**Dynamics:**
+- **The one-step map:** r_3, and the lookup shares at k = 3, against α (the α node's share; k = 3
+  is the same in every condition). References f(α) = α and g(α) = α² / (α² + (1 − α)²). The slope
+  at 0.5 is reported as local only.
+- **Perturbation propagation:** paired runs on the same samples from α = 0.49 / 0.51 and
+  0.20 / 0.22 (on the path node). Per sample and hop, D_k = (r_k(high) − r_k(low)) / 0.02, per
+  condition. D_3 at 0.49 / 0.51 is the map's slope at 0.5. Under B the handoff after k = 3 no
+  longer depends on α, so its D_k is 0 from k = 4 (a check).
+
+**Before the results:**
+- **Training constrains the map only at 0, 0.5 and 1** (a node alone, the even mix of two, the
+  other node alone). Its behaviour in between is how the model generalizes.
+- **Attention is trained too, and weights are not contributions:** the attention weight on an edge
+  says where the query looks, not what the edge adds; hence the value norm and the direct logit
+  contribution beside it.
+
+**The reading, stated before the results:**
+- **U fails, R succeeds:** leakage matters.
+- **U and R fail, B succeeds:** sensitivity to relative weights matters.
+- **All three succeed:** robust under these conditions.
+- **All three fail:** a more basic lookup or traversal problem.
+- **Dynamics:**
+  - **preservation:** r close to α across the range, and D_k near 1;
+  - **amplification:** D_k growing with k;
+  - **equalization:** D_k shrinking with k;
+  - anything else is reported as mixed.
+
+**Implementation:** `alpha_sweep.py`.
+- Iteration 1 (the full forward) is computed once per batch and shared by every setting. Query 0
+  iterates alone, which equals `frozen_readout` (the tests check it). It runs in float32, so that
+  the paired differences aren't bf16 noise.
+- 29 settings (16 on the path node, 13 on the dead node) × 3 conditions per cell.
+- The JSON (`branch_diag_alpha.json`, fetched with the other `branch_diag*.json`) holds every
+  setting's distributions per hop and type. The lookup is in full for core layer 1, as
+  n / mean / median for the other layers. The log prints the map, the outcomes per setting, r and
+  the mass outside per hop, the lookup per hop, and D_k (per-hop tables at α = 0.2, 0.5, 0.8).
+
+**Cost:** on CPU, 64 samples of the main cell take 30 seconds at this model's size; 2,000 samples
+per cell, two cells and three runs on a GPU should take minutes. A 1-hour limit.
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_alpha_sweep --time=01:00:00 slurm/extrap.sbatch alpha_sweep \
+    --runs checkpoints/extrap/b2_stfsnap_s0 checkpoints/extrap/b2_stfsnap_s1 checkpoints/extrap/b2_stfsnap_s2 \
+    --out checkpoints/extrap/branch_diag_alpha.json
+python -m looped_lm.extrap.alpha_sweep --out checkpoints/extrap/branch_diag_alpha.json --report
+```
+
+The JSON is rewritten after each run (`"complete": false` until the last).
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -3136,3 +3232,14 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     - on a tiny b = 1 H run and a tiny S run with eval_snap, every count equals a per-sample
       reference over the whole decode; the support's agreement equals `branch_diag.py`'s; the
       report prints; each kind refuses the other's run.
+  - `alpha_sweep.py`:
+    - the cell's samples have the asked depth and dead-end length and are the held-out stream's,
+      in order; each edge span holds (source, `>`, successor), ⊥ after the dead end's last node;
+    - on the shared context, the U handoff equals `frozen_readout`'s own soft handoff at every
+      iteration, B the frontier teacher's, and B with the blend at α = 0.5 too; R equals B where
+      the frontier has one node;
+    - every position's p W_O v plus the query's own term sums to the attention output, and each
+      edge's |c| is at most its attention × value norm;
+    - α on the dead end equals 1 − α on the path;
+    - on a tiny S-TF run: k = 3 the same in every condition, B's D_k 0 after k = 3, the counts
+      add up, the JSON written and the report printed; a hard-handoff run refused.
