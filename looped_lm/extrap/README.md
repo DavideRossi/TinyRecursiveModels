@@ -76,6 +76,11 @@ four nodes; S-TF snapped and chain of thought):
   switch. Fed back its own readout (U), it keeps the path in about half the samples starting from
   the exact teacher mix (accuracy 0.52–0.59 at α = 0.5); with the even mix handed over (B),
   0.99–1.00. R fails too. By the stated reading, sensitivity to relative weights.
+- **Graded handoff training** (18,000 steps from those checkpoints, the teacher's blend graded):
+  by the rule, the switch persists ((a) passes, (b) and (c) fail in every seed). But the
+  amplification is gone: the slope at 0.5 goes from about 2 to about 0.4, the median r_3 tracks α
+  from 0.2 to 0.8, and U's accuracy at α = 0.5 rises from 0.57–0.59 to 0.82–0.84. What fails is the
+  spread per sample.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -3038,7 +3043,7 @@ U and R.**
 - **Reading: amplification to commitment.** The map pushes every sample's share away from balance,
   and within two hops nearly every sample has committed to one branch.
 
-## Graded handoff training (planned, not run)
+## Graded handoff training (the switch persists, by the rule; the amplification is gone)
 
 Training constrained the step only at α = 0, 0.5 and 1, and in between the model switches. This
 trains it in between: the teacher hands over graded mixes, and the targets carry the same grades.
@@ -3170,6 +3175,70 @@ sbatch -p "${PART:-l40s}" -J extrap_alpha_sweep_graded --time=01:00:00 slurm/ext
 # the tables again, from the JSON
 python -m looped_lm.extrap.alpha_sweep --out checkpoints/extrap/branch_diag_alpha_graded.json --report
 ```
+
+**Result** (the training: 31–39 minutes per run, at a median 98–124 ms per step, not the 63–70
+projected; the sweep: 4 minutes on an L40S; 2,000 samples per cell; seeds
+0 / 1 / 2; condition U, α on the path side).
+
+**The verdict, as the rule produced it: the switch persists.** In the control cell at 18,000
+steps, (a) passes and (b) and (c) fail, in every seed.
+
+| control cell | today (`b2_stfsnap`) | 6,000 | 12,000 | 18,000 |
+|---|---|---|---|---|
+| (a) the largest abs(median r_3 − α), α = 0.1 … 0.9 (≤ 0.1) | 0.30–0.32 | 0.14 / 0.14 / 0.18 | 0.099 / 0.099 / 0.12 | 0.098 / 0.098 / 0.099 |
+| (b) α = 0.3: q10 / q90 (≥ 0.15 / ≤ 0.45) | 0.00 / 0.05–0.16 | 0.00–0.01 / 0.69–0.75 | 0.01–0.02 / 0.70–0.75 | 0.02 / 0.68–0.72 |
+| (b) α = 0.5: q10 / q90 (≥ 0.35 / ≤ 0.65) | 0.10–0.12 / 0.88–0.90 | 0.10–0.12 / 0.89–0.90 | 0.12–0.15 / 0.85–0.89 | 0.15–0.16 / 0.82–0.86 |
+| (c) uncommitted at k = 3 and 4, α = 0.3 (≥ 0.8) | 0.01–0.03 | 0.39 / 0.35 / 0.28 | 0.50 / 0.48 / 0.39 | 0.53 / 0.54 / 0.46 |
+| (c) the same, α = 0.7 | 0.01–0.02 | 0.39 / 0.35 / 0.29 | 0.50 / 0.48 / 0.37 | 0.52 / 0.55 / 0.49 |
+| U's accuracy at α = 0.5 | 0.571–0.586 | 0.734–0.786 | 0.780–0.831 | 0.818–0.842 |
+
+- **(a) passes at its edge.** The largest distance is at the ends of the range: the median r_3 is
+  still 0.00 at α = 0.1 and 1.00 at α = 0.9 (distance 0.098–0.099).
+
+**What the numbers show: the amplification is gone, and what fails is the spread per sample.**
+- **The slope at 0.5:** from about 2 to about 0.4. The per-sample median goes from 1.70–2.14 to
+  0.28–0.46 (control), the mean from 3.7–4.2 to 0.70–0.84.
+- **The median r_3 tracks α from 0.2 to 0.8.**
+  - At 18,000 steps (control): 0.12–0.15 at 0.2, 0.27–0.33 at 0.3, 0.38–0.42 at 0.4, 0.48–0.49 at
+    0.5, 0.57–0.60 at 0.6, 0.67–0.72 at 0.7, 0.85–0.88 at 0.8.
+  - α on the dead node gives the same within 0.035.
+- **U's accuracy at α = 0.5 rises from 0.57–0.59 to 0.82–0.84** (control).
+- **The commitment is slower.** Uncommitted at α = 0.5: 0.87–0.90 at k = 3 and 0.60–0.64 at
+  k = 4 (control).
+- **The spread per sample barely narrows.**
+  - At α = 0.5, r_3 per sample was close to uniform over [0, 1] before training (q10 0.10–0.12,
+    q90 0.88–0.90), and it still is, slightly narrower (0.15–0.16, 0.82–0.86).
+  - At α = 0.3, today's runs had 87–93% of the samples at r_3 < 0.1. At 18,000 steps it is 22–24%,
+    and the rest are spread over the interval (q90 0.68–0.72).
+  - The population's median is graded; a single sample's r_3 is α plus a wide offset of its own.
+    That is what (b) and (c) fail on.
+
+**The trend over 6,000 / 12,000 / 18,000, without a verdict** (no line was set between moving
+and flat):
+- **(a) and (c): moving, and slowing.**
+  - (a) 0.14–0.18 → 0.10–0.12 → 0.10.
+  - (c) gains 0.11–0.13 in the first 6,000 steps and 0.03–0.07 in the last 6,000, ending 0.25–0.34
+    short of 0.8.
+- **(b)'s tails: flat.** At α = 0.3, q10 is 0.00–0.02 at every checkpoint (0.15 asked). At
+  α = 0.5 the q10–q90 range narrows from 0.77–0.80 to 0.66–0.71.
+
+**The main cell (secondary, extrapolation in duration, through k = 7), at 18,000 steps:**
+
+| main cell | seed 0 | seed 1 | seed 2 | today |
+|---|---|---|---|---|
+| uncommitted through k = 7, α = 0.3 / 0.7 | 0.17 / 0.17 | 0.02 / 0.02 | 0.09 / 0.09 | 0.00 |
+| the largest abs(median r_3 − α) | 0.098 | 0.19 | 0.099 | 0.31–0.33 |
+| U's accuracy at α = 0.5 | 0.611 | 0.440 | 0.559 | 0.522–0.530 |
+
+- **Seed 1 diverges in the main cell after 6,000 steps,** while it improves in the control like the
+  others.
+  - Its medians are pushed back out: 0.01 at α = 0.2 and 0.99 at 0.8, at 12,000 and 18,000.
+  - Uncommitted through k = 7 falls from 0.06 to 0.02.
+  - U's accuracy at 0.5 falls from 0.544 to 0.519 to 0.440, below today's.
+  - Uncommitted at α = 0.5 is already 0.61 at k = 3, against 0.80–0.90 in the other seeds and in
+    its own control.
+- **Seeds 0 and 2 improve** (uncommitted through k = 7: 0.07 → 0.14 → 0.17 and 0.02 → 0.03 →
+  0.09).
 
 ## Open directions
 
