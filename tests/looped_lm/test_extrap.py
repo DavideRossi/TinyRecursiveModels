@@ -2081,12 +2081,20 @@ def test_alpha_sweep():
             assert x["map"]["slope_at_half"]["r"]["n"] == x["hop_types"]["3"]["two"]
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             asw.main(["--out", out, "--report"])
-        assert "(4) the lookup in core 1" in rep.getvalue()
+        assert "(4) the lookup in core 1" in rep.getvalue() and "(6) the reading's verdicts" in rep.getvalue()
+        v = asw.verdicts(r["cells"]["main"])
+        assert v["summary"]["range"]["U"]["settings"] == 14 and len(v["per_setting"]) == len(asw.settings())
+        assert all(dd["k"] == [3] for dd in v["dynamics"].values())  # d = 4, l 2-3: two nodes at every sample's k = 3
         try:
             asw.sweep_run(os.path.join(d, "htf"), "cpu", samples=2)
             raise AssertionError("a hard-handoff run was accepted")
         except ValueError:
             pass
+    assert [asw.acc_verdict(x) for x in (0.02, -0.05, -0.0501, -0.10, -0.1001)] == \
+        ["succeeds", "succeeds", "partial", "partial", "fails"]
+    assert [asw.d_class(x) for x in (0.8, 1.25, 0.79, 1.26)] == ["preservation", "preservation", "equalization",
+                                                                 "amplification"]
+    assert asw.dyn_verdict([1.3, 1.5]) == "amplification" and asw.dyn_verdict([1.0, 1.3]) == "mixed"
 
 
 if __name__ == "__main__":

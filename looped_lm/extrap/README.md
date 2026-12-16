@@ -2906,11 +2906,21 @@ means.
 - **U and R fail, B succeeds:** sensitivity to relative weights matters.
 - **All three succeed:** robust under these conditions.
 - **All three fail:** a more basic lookup or traversal problem.
-- **Dynamics:**
-  - **preservation:** r close to α across the range, and D_k near 1;
-  - **amplification:** D_k growing with k;
-  - **equalization:** D_k shrinking with k;
-  - anything else is reported as mixed.
+- **Succeeds and fails, for U and R** (thresholds added before the run): the final accuracy at
+  n = d + 1 against B's at the same α (same side, same samples):
+  - within 0.05 of B's, or above it: **succeeds**;
+  - more than 0.10 below: **fails**;
+  - in between: **partial**.
+
+  Reported per α (and side) and per seed. Summarized at α = 0.5, and over α ∈ [0.2, 0.8] (the
+  grid's 0.2, 0.3, …, 0.8, on both sides): the count of each verdict and the mean difference.
+- **Dynamics** (thresholds added before the run): the main cell, D_k at k = 3 … 7 (the hops with
+  two nodes in every sample), the median of the per-sample D_k at each hop, per pair and
+  condition (U and R; B's is 0 from k = 4 by construction):
+  - within [0.8, 1.25] at every hop: **preservation**;
+  - above 1.25 at every hop: **amplification**;
+  - below 0.8 at every hop: **equalization**;
+  - anything else: **mixed**.
 
 **Implementation:** `alpha_sweep.py`.
 - Iteration 1 (the full forward) is computed once per batch and shared by every setting. Query 0
@@ -2920,7 +2930,9 @@ means.
 - The JSON (`branch_diag_alpha.json`, fetched with the other `branch_diag*.json`) holds every
   setting's distributions per hop and type. The lookup is in full for core layer 1, as
   n / mean / median for the other layers. The log prints the map, the outcomes per setting, r and
-  the mass outside per hop, the lookup per hop, and D_k (per-hop tables at α = 0.2, 0.5, 0.8).
+  the mass outside per hop, the lookup per hop, and D_k (per-hop tables at α = 0.2, 0.5, 0.8),
+  then the reading's verdicts with the thresholds above, computed from the JSON (`--report` prints
+  them again).
 
 **Cost:** on CPU, 64 samples of the main cell take 30 seconds at this model's size; 2,000 samples
 per cell, two cells and three runs on a GPU should take minutes. A 1-hour limit.
@@ -3317,5 +3329,7 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     - every position's p W_O v plus the query's own term sums to the attention output, and each
       edge's |c| is at most its attention × value norm;
     - α on the dead end equals 1 − α on the path;
+    - the verdicts at their thresholds' edges (accuracy against B: −0.05, −0.10; D_k: 0.8, 1.25);
     - on a tiny S-TF run: k = 3 the same in every condition, B's D_k 0 after k = 3, the counts
-      add up, the JSON written and the report printed; a hard-handoff run refused.
+      add up, the JSON written and the report printed with the verdicts; a hard-handoff run
+      refused.

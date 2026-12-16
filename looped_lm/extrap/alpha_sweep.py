@@ -44,7 +44,10 @@ for the PRIMARY layer, as n / mean / median for the others. The one-step map: at
 every condition), the alpha node's share of r and of the lookup (attention, attention x value norm)
 against alpha, with f(a) = a and g(a) = a^2 / (a^2 + (1 - a)^2) for reference. Perturbations: per
 sample D_k = (r_k(high) - r_k(low)) / (high - low) for the PAIRS (path side), per condition and
-hop; D_3 at 0.49/0.51 is the map's slope at 0.5 (local only).
+hop; D_3 at 0.49/0.51 is the map's slope at 0.5 (local only). The reading's verdicts (README; computed
+when printing, so --report gives them too): U and R against B's accuracy at the same alpha
+(ACC_SUCCEEDS, ACC_FAILS), per setting, at alpha = 0.5 and over SUMMARY_RANGE; the medians of D_k
+at the two-node hops through DYN_K against [D_LO, D_HI].
 
 Writes the JSON (rewritten after each run; "complete": false until the last) and prints the tables;
 --report prints them again from the JSON.
@@ -75,6 +78,11 @@ TYPES = ("two", "bot", "one")
 PRIMARY = "core 1"           # the layer that does the lookup (README, "Diagnostic on the S-TF checkpoints")
 SHOW = (0.2, 0.5, 0.8)       # the alphas of the per-hop tables (the JSON has every one)
 EDGE = ("a", "b")
+# the reading's thresholds (README): U and R against B's accuracy at the same alpha; D_k's medians
+ACC_SUCCEEDS, ACC_FAILS = 0.05, 0.10   # within 0.05 below B (or above): succeeds; > 0.10 below: fails
+D_LO, D_HI = 0.8, 1.25                  # [0.8, 1.25] preservation, above amplification, below equalization
+DYN_K = 7                               # D_k read at k = 3 ... 7
+SUMMARY_RANGE = (0.2, 0.8)
 
 
 def settings() -> list:
@@ -513,6 +521,80 @@ def print_cell(name: str, x: dict) -> None:
         for c in CONDITIONS:
             per = cs[c]["pairs"][pair]
             print(f"| {pair} | {c} | " + " | ".join(_span(per[k].get(t, {})) for k, t in dcols) + " |")
+    print_verdicts(x)
+
+
+def acc_verdict(diff: float) -> str:
+    """U's or R's accuracy at n = d + 1 minus B's at the same alpha: succeeds | partial | fails."""
+    if diff >= -ACC_SUCCEEDS:
+        return "succeeds"
+    return "fails" if diff < -ACC_FAILS else "partial"
+
+
+def d_class(x: float) -> str:
+    return "preservation" if D_LO <= x <= D_HI else ("amplification" if x > D_HI else "equalization")
+
+
+def dyn_verdict(medians: list) -> str:
+    """The same class at every hop, or mixed."""
+    c = {d_class(x) for x in medians}
+    return c.pop() if len(c) == 1 else "mixed"
+
+
+def verdicts(x: dict) -> dict:
+    """The reading's verdicts for one cell: per setting, U and R against B (difference, verdict); the
+    summary at alpha = 0.5 and over SUMMARY_RANGE; per pair and condition, the medians of D_k at the
+    two-node hops k = K0 ... DYN_K (where every sample has two nodes) and their verdict."""
+    cs = x["conditions"]
+    per = {}
+    for side, a in settings():
+        key = skey(side, a)
+        b = cs["B"]["settings"][key]["acc"]
+        per[key] = {c: (cs[c]["settings"][key]["acc"] - b, acc_verdict(cs[c]["settings"][key]["acc"] - b))
+                    for c in ("U", "R")}
+    lo, hi = SUMMARY_RANGE
+    rng = [skey(s, a) for s in ("path", "dead") for a in ALPHAS if lo <= a <= hi]
+    summary = {"half": {c: per[skey("path", 0.5)][c] for c in ("U", "R")}, "range": {}}
+    for c in ("U", "R"):
+        v = [per[k][c] for k in rng]
+        summary["range"][c] = {"settings": len(v), "mean_diff": float(np.mean([d for d, _ in v])),
+                               "counts": {w: sum(1 for _, x in v if x == w) for w in ("succeeds", "partial", "fails")}}
+    ks = [k for k in range(K0, DYN_K + 1) if str(k) in x["hop_types"]
+          and x["hop_types"][str(k)]["two"] == x["samples"]]
+    dyn = {}
+    for pair in (f"{lo:g}/{hi:g}" for lo, hi in PAIRS):
+        for c in ("U", "R"):
+            med = [_med(cs[c]["pairs"][pair][str(k)]["two"]) for k in ks]
+            dyn[f"{pair} {c}"] = {"k": ks, "medians": med, "verdict": dyn_verdict(med) if ks else None}
+    return {"per_setting": per, "summary": summary, "dynamics": dyn}
+
+
+def print_verdicts(x: dict) -> None:
+    v = verdicts(x)
+    print(f"\n(6) the reading's verdicts: U and R against B's accuracy at n = d + 1 at the same alpha "
+          f"(within {ACC_SUCCEEDS:g} below or above: succeeds; more than {ACC_FAILS:g} below: fails; between: partial)\n")
+    print("| side | alpha | B | U - B | U | R - B | R |")
+    print("|---|---|---|---|---|---|---|")
+    for side, a in settings():
+        key = skey(side, a)
+        p = v["per_setting"][key]
+        b = x["conditions"]["B"]["settings"][key]["acc"]
+        print(f"| {side} | {a:g} | {b:.3f} | {p['U'][0]:+.3f} | {p['U'][1]} | {p['R'][0]:+.3f} | {p['R'][1]} |")
+    sm = v["summary"]
+    print(f"\nat alpha = 0.5: U {sm['half']['U'][1]} ({sm['half']['U'][0]:+.3f}), R {sm['half']['R'][1]} "
+          f"({sm['half']['R'][0]:+.3f})")
+    lo, hi = SUMMARY_RANGE
+    for c in ("U", "R"):
+        r = sm["range"][c]
+        print(f"over alpha in [{lo:g}, {hi:g}] ({r['settings']} settings, both sides): {c} "
+              + ", ".join(f"{w} {n}" for w, n in r["counts"].items()) + f"; mean difference {r['mean_diff']:+.3f}")
+    print(f"\ndynamics: the median of D_k at k = {K0} ... {DYN_K} (two-node hops only) against [{D_LO:g}, {D_HI:g}]\n")
+    for key, dd in v["dynamics"].items():
+        if not dd["k"]:
+            print(f"- {key}: no hop with two nodes in every sample")
+            continue
+        print(f"- {key}: " + ", ".join(f"k = {k} {m:.2f}" for k, m in zip(dd["k"], dd["medians"]))
+              + f" -> {dd['verdict']}")
 
 
 def print_run(r: dict) -> None:
