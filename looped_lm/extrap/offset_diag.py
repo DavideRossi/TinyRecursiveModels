@@ -23,10 +23,20 @@ alpha E[a_1] + (1 - alpha) E[b_1], r_3 = sigmoid(logit a_2 - logit b_2). Stored 
      embedding, the rows the handoff and the head use);
    - position: the list index of the edges a_1 > a_2 and b_1 > b_2 (the two edges read at k = 3),
      their signed and absolute distance, and whether the path's edge is listed first;
-   - all of them.
+   - all of them; and, for all of them together, a small nonlinear fit (gradient-boosted
+     regression trees: TREE_ROUNDS trees of depth TREE_DEPTH, learning rate TREE_LR, at least
+     TREE_MIN_LEAF samples per leaf; the same folds), so that "neither group" isn't an artifact of
+     linearity.
+
+The reading (README, "The per-sample offset"), per run, computed when printing (so --report gives
+it too): monotone if at least MONO_LINE of the samples are monotone with the MONO_TOL_LOOSE
+tolerance; a stable offset if the mean pair correlation is >= STABLE_LINE; a group explains b_s if
+its cross-validated R^2 is >= EXPLAINED, partly from PARTLY, not below. The five cases: not
+monotone; monotone, not stable; monotone, stable, and the embeddings, the positions (both if both),
+or neither (which also needs the trees' R^2 below EXPLAINED; else "explained nonlinearly").
 
 Writes the JSON (per run: the alphas, r_3 [N, 16], the features, the summaries) and prints the
-tables; --report prints them again from the JSON. The reading (README) is not computed here.
+tables; --report prints them again from the JSON.
 """
 import argparse
 import json
@@ -45,6 +55,10 @@ CELL = ("control", 4, 3, 3)
 MONO_TOL, MONO_TOL_LOOSE = 1e-6, 0.01
 STABLE_RANGE = (0.2, 0.8)
 CV_FOLDS = 5
+TREE_ROUNDS, TREE_DEPTH, TREE_LR, TREE_MIN_LEAF = 100, 3, 0.1, 20
+MONO_LINE = 0.9                  # monotone: at least this fraction of samples, with MONO_TOL_LOOSE
+STABLE_LINE = 0.7                # a stable offset: the mean pair correlation at least this
+EXPLAINED, PARTLY = 0.5, 0.2     # cross-validated R^2: explained >= 0.5, partly 0.2-0.5, not below
 GROUPS = {
     "embedding": ("cos_a1_b1", "norm_a1", "norm_b1", "norm_a2", "norm_b2"),
     "position": ("edge_a", "edge_b", "distance", "abs_distance", "path_first"),
@@ -141,6 +155,73 @@ def r2_cv(X: np.ndarray, y: np.ndarray, folds: int = CV_FOLDS) -> float:
     return float(1 - err / dev) if dev > 0 else float("nan")
 
 
+def fit_tree(X: np.ndarray, y: np.ndarray, depth: int, min_leaf: int):
+    """A least-squares regression tree: ("leaf", value) or ("split", feature, threshold, left, right)
+    (left: x[feature] <= threshold); every leaf holds at least min_leaf samples."""
+    def build(idx, d):
+        ys = y[idx]
+        n, tot = len(idx), ys.sum()
+        if d == 0 or n < 2 * min_leaf:
+            return ("leaf", float(ys.mean()))
+        best, split = 1e-12, None
+        k = np.arange(1, n)
+        for j in range(X.shape[1]):
+            order = np.argsort(X[idx, j], kind="stable")
+            xs, cs = X[idx, j][order], np.cumsum(ys[order])[:-1]
+            ok = (xs[1:] > xs[:-1]) & (k >= min_leaf) & (n - k >= min_leaf)
+            if not ok.any():
+                continue
+            gain = np.where(ok, cs ** 2 / k + (tot - cs) ** 2 / (n - k) - tot ** 2 / n, -np.inf)
+            i = int(np.argmax(gain))
+            if gain[i] > best:
+                best, split = gain[i], (j, (xs[i] + xs[i + 1]) / 2)
+        if split is None:
+            return ("leaf", float(ys.mean()))
+        j, t = split
+        m = X[idx, j] <= t
+        return ("split", j, float(t), build(idx[m], d - 1), build(idx[~m], d - 1))
+    return build(np.arange(len(y)), depth)
+
+
+def predict_tree(tree, X: np.ndarray) -> np.ndarray:
+    if tree[0] == "leaf":
+        return np.full(len(X), tree[1])
+    _, j, t, left, right = tree
+    out = np.empty(len(X))
+    m = X[:, j] <= t
+    out[m], out[~m] = predict_tree(left, X[m]), predict_tree(right, X[~m])
+    return out
+
+
+def fit_boosted(X: np.ndarray, y: np.ndarray, rounds: int = TREE_ROUNDS, depth: int = TREE_DEPTH,
+                lr: float = TREE_LR, min_leaf: int = TREE_MIN_LEAF):
+    """Gradient boosting of regression trees on the squared error: (the mean, [trees])."""
+    base, trees = float(y.mean()), []
+    pred = np.full(len(y), base)
+    for _ in range(rounds):
+        t = fit_tree(X, y - pred, depth, min_leaf)
+        trees.append(t)
+        pred = pred + lr * predict_tree(t, X)
+    return base, trees
+
+
+def predict_boosted(model, X: np.ndarray, lr: float = TREE_LR) -> np.ndarray:
+    base, trees = model
+    return base + lr * sum((predict_tree(t, X) for t in trees), np.zeros(len(X)))
+
+
+def r2_cv_trees(X: np.ndarray, y: np.ndarray, folds: int = CV_FOLDS, **kw) -> float:
+    """r2_cv's folds and score, with the boosted trees in place of the linear fit."""
+    idx = np.arange(len(y)) % folds
+    err = dev = 0.0
+    for k in range(folds):
+        tr, te = idx != k, idx == k
+        pred = predict_boosted(fit_boosted(X[tr], y[tr], **kw), X[te], kw.get("lr", TREE_LR))
+        err += ((y[te] - pred) ** 2).sum()
+        dev += ((y[te] - y[tr].mean()) ** 2).sum()
+    return float(1 - err / dev) if dev > 0 else float("nan")
+
+
 def summarize(r: np.ndarray, feats: dict) -> dict:
     al = np.asarray(ALPHAS)
     rho = spearman(r)
@@ -172,7 +253,42 @@ def summarize(r: np.ndarray, feats: dict) -> dict:
     for g, ks in list(GROUPS.items()) + [("all", tuple(names))]:
         cols = [names.index(k) for k in ks]
         expl["groups"][g] = {"r2": r2(X[:, cols], b), "r2_cv": r2_cv(X[:, cols], b)}
+    expl["trees_all"] = {"r2_cv": r2_cv_trees(X, b), "rounds": TREE_ROUNDS, "depth": TREE_DEPTH, "lr": TREE_LR,
+                         "min_leaf": TREE_MIN_LEAF}
     return {"monotonicity": mono, "offset": stab, "explained": expl}
+
+
+def explained_class(x: float) -> str:
+    if x is None or np.isnan(x):
+        return "not explained"
+    return "explained" if x >= EXPLAINED else ("partly explained" if x >= PARTLY else "not explained")
+
+
+def reading(sm: dict) -> dict:
+    """The reading of one run's summary (module docstring)."""
+    mono = sm["monotonicity"]["monotone_loose"] >= MONO_LINE
+    stable = sm["offset"]["mean_pair_corr"] >= STABLE_LINE
+    g = sm["explained"]["groups"]
+    cls = {k: explained_class(g[k]["r2_cv"]) for k in GROUPS}
+    trees = sm["explained"].get("trees_all", {}).get("r2_cv")
+    cls["trees_all"] = explained_class(trees)
+    if not mono:
+        case = "not monotone: alpha isn't carried per sample"
+    elif not stable:
+        case = "monotone, not stable: the order is carried, noisily (precision)"
+    else:
+        by = [k for k in GROUPS if cls[k] == "explained"]
+        names = {"embedding": "embeddings: identity and confidence interfere (a separate confidence channel is "
+                              "the targeted fix)",
+                 "position": "positions: a context artifact"}
+        if by:
+            case = "monotone, stable, " + "; and ".join(names[k] for k in by)
+        elif cls["trees_all"] == "explained":
+            case = ("monotone, stable, neither group linearly, but explained nonlinearly by the features together "
+                    "(not attributed to a group)")
+        else:
+            case = "monotone, stable, neither: a stable bias from elsewhere, source unknown"
+    return {"monotone": mono, "stable": stable, "classes": cls, "case": case}
 
 
 def offset_run(run_dir: str, device, cell=CELL, samples: int = 2000, ckpt: str = "latest", bs: int = 256) -> dict:
@@ -245,6 +361,18 @@ def print_runs(runs: list) -> None:
         print(f"| **{g}** | " + " | ".join(
             f"**{_f(x['r2'], 3)} / {_f(x['r2_cv'], 3)}**" for x in (r["summary"]["explained"]["groups"][g] for r in runs))
               + " |")
+    print(f"| **all, boosted trees** (cross-validated) | " + " | ".join(
+        f"**{_f(r['summary']['explained'].get('trees_all', {}).get('r2_cv'), 3)}**" for r in runs) + " |")
+    print(f"\n(4) the reading: monotone if >= {MONO_LINE:g} of the samples are monotone (tolerance "
+          f"{MONO_TOL_LOOSE:g}); a stable offset if the mean pair correlation is >= {STABLE_LINE:g}; cross-validated "
+          f"R^2 >= {EXPLAINED:g} explained, {PARTLY:g}-{EXPLAINED:g} partly, below not\n")
+    for n, r in zip(names, runs):
+        v = reading(r["summary"])
+        sm = r["summary"]
+        print(f"- {n}: monotone {_f(sm['monotonicity']['monotone_loose'])} -> {'yes' if v['monotone'] else 'no'}; "
+              f"pair correlation {_f(sm['offset']['mean_pair_corr'])} -> {'stable' if v['stable'] else 'not stable'}; "
+              + ", ".join(f"{k} {v['classes'][k]}" for k in list(GROUPS) + ["trees_all"])
+              + f" -> **{v['case']}**")
 
 
 def main(argv=None):

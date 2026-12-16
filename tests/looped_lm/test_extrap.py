@@ -2292,8 +2292,10 @@ def test_graded_handoff():
 def test_offset_diag():
     """offset_diag.py: r_3 per sample equals alpha_sweep's (condition U, path side) at every alpha; the
     features are the embeddings' cosine and norms and the edges' list indices; Spearman, monotonicity,
-    the correlations, R^2 (in sample and cross-validated) on known inputs; on a tiny S-TF run the CLI
-    writes the JSON and the report prints; refused runs and cells."""
+    the correlations, R^2 (in sample and cross-validated) on known inputs; the boosted trees fit a
+    nonlinear target the linear fit misses, about 0 on noise, leaves of at least min_leaf; the reading
+    at its thresholds' edges and its five cases; on a tiny S-TF run the CLI writes the JSON and the
+    report prints with the reading; refused runs and cells."""
     import contextlib
     import io
     import numpy as np
@@ -2323,6 +2325,41 @@ def test_offset_diag():
     assert np.isclose(sm["explained"]["features"]["norm_a1"]["r2"], 1)
     assert np.isclose(sm["explained"]["groups"]["embedding"]["r2_cv"], 1)
     assert sm["explained"]["groups"]["position"]["r2_cv"] < 0.1 and sm["monotonicity"]["monotone"] == 1
+    # the boosted trees: a nonlinear target the linear fit misses; noise gives about 0
+    Xn = rng.normal(size=(600, 4))
+    yn = np.where(Xn[:, 0] > 0, 1.0, -1.0) * (Xn[:, 1] > 0)
+    assert od.r2_cv_trees(Xn, yn) > 0.9 and od.r2_cv(Xn, yn) < 0.5 and od.r2_cv_trees(Xn, rng.normal(size=600)) < 0.05
+    tree = od.fit_tree(Xn, yn, 2, 20)
+    assert tree[0] == "split" and od.predict_tree(tree, Xn).shape == (600,)
+    leaves = []
+
+    def walk_leaves(t, idx):
+        if t[0] == "leaf":
+            leaves.append(len(idx))
+            return
+        m = Xn[idx, t[1]] <= t[2]
+        walk_leaves(t[3], idx[m])
+        walk_leaves(t[4], idx[~m])
+    walk_leaves(tree, np.arange(600))
+    assert min(leaves) >= 20 and sum(leaves) == 600
+    assert sm["explained"]["trees_all"]["r2_cv"] > 0.9  # b is exactly linear in norm_a1
+    # the reading at its thresholds' edges
+    assert [od.explained_class(x) for x in (0.5, 0.4999, 0.2, 0.1999, float("nan"))] == \
+        ["explained", "partly explained", "partly explained", "not explained", "not explained"]
+
+    def fake(mono=0.9, pair=0.7, emb=0.1, pos=0.1, trees=0.1):
+        return {"monotonicity": {"monotone_loose": mono}, "offset": {"mean_pair_corr": pair},
+                "explained": {"groups": {"embedding": {"r2_cv": emb}, "position": {"r2_cv": pos}},
+                              "trees_all": {"r2_cv": trees}}}
+    cases = [od.reading(fake(**kw))["case"] for kw in (
+        dict(mono=0.899), dict(pair=0.699), dict(emb=0.5), dict(pos=0.5), dict(emb=0.6, pos=0.6), dict(),
+        dict(emb=0.4, trees=0.5), dict(mono=0.899, emb=0.9))]
+    assert cases[0].startswith("not monotone") and cases[7].startswith("not monotone")
+    assert cases[1].startswith("monotone, not stable")
+    assert "embeddings" in cases[2] and "positions" not in cases[2] and "positions" in cases[3]
+    assert "embeddings" in cases[4] and "positions" in cases[4]
+    assert cases[5].endswith("source unknown") and "nonlinearly" in cases[6]
+    assert od.reading(fake(emb=0.3))["classes"]["embedding"] == "partly explained"
     data = ExtrapData(edges=72, num_targets=8, **B2)
     base = dict(edges=72, stages="1,2", grid_depth_max=4, n_offset=1, edge_isolation=True, isolate_targets=True,
                 walk_supervision=True, frozen_context=True, handoff="soft", walk_target="frontier", **B2)
@@ -2359,7 +2396,7 @@ def test_offset_diag():
         res = json.load(open(out))
         assert res["complete"] and len(res["runs"]) == 2 and len(res["runs"][0]["r3"]) == 12
         assert res["runs"][0]["summary"] == res["runs"][1]["summary"]
-        assert "(1) monotonicity" in log.getvalue() and "**all**" in log.getvalue()
+        assert "(1) monotonicity" in log.getvalue() and "**all**" in log.getvalue() and "(4) the reading" in log.getvalue()
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             od.main(["--out", out, "--report"])
         assert "(3) what explains b_s" in rep.getvalue()

@@ -97,7 +97,7 @@ extrap/handoff_diag.py  hard-handoff runs: does the decode follow the handoff or
 extrap/branch_diag.py   branching-2 S-TF runs (snapped and oracle handoffs, attention, mass by category), stage A's chain of thought to d = 12: python -m looped_lm.extrap.branch_diag
 extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the path node in the snapped support: python -m looped_lm.extrap.halt_diag
 extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
-extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it: python -m looped_lm.extrap.offset_diag
+extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading: python -m looped_lm.extrap.offset_diag
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3241,6 +3241,68 @@ and flat):
 - **Seeds 0 and 2 improve** (uncommitted through k = 7: 0.07 → 0.14 → 0.17 and 0.02 → 0.03 →
   0.09).
 
+## The per-sample offset (no training; planned, not run)
+
+The graded runs' median r_3 tracks α, but a single sample's r_3 is α plus a wide offset of its own.
+This asks what that offset is: whether α is carried per sample at all, whether the offset is the
+same at every α, and what it follows.
+
+**Setup.** `offset_diag.py` on the 18,000-step graded checkpoints (`b2_graded_s0`–`_s2`, final),
+the control cell (d = 4, ℓ = 3: the sweep's 2,000 samples).
+- **r_3 per sample** at the sweep's 16 path-side α values (0.02 … 0.98, with 0.22, 0.49, 0.51).
+  It is computed as the sweep computes it: condition U, iteration 3 handed
+  α E[a_1] + (1 − α) E[b_1], r_3 = sigmoid(logit a_2 − logit b_2).
+- The sweep's JSON holds distributions only, so the module computes r_3 itself, iterating only to
+  k = 3; a test checks that it equals the sweep's.
+
+**Measures:**
+1. **Monotonicity:** per sample, the Spearman correlation of r_3 with α over the 16 values; the
+   fraction of samples monotone (r_3 never decreasing with α by more than 0.01).
+2. **Offset stability:** b_s = r_3(0.5) − 0.5, and the residuals r_3(α) − α.
+   - Across samples, the correlation between the residuals at two α values in [0.2, 0.8], mean
+     over the pairs; and the correlation of each α's residual with b_s.
+   - The share of the residuals' variance over [0.2, 0.8] that is between samples.
+3. **What explains b_s:** R² of a linear fit, in sample and 5-fold cross-validated, per feature and
+   per group:
+   - **embeddings:** cos(E[a_1], E[b_1]); the norms of E[a_1], E[b_1], E[a_2], E[b_2];
+   - **positions:** the list index of the edges a_1 > a_2 and b_1 > b_2 (the two read at k = 3),
+     their signed and absolute distance, and whether the path's edge is listed first;
+   - **all features together,** linear and with a **small nonlinear fit** (gradient-boosted
+     regression trees: 100 trees of depth 3, learning rate 0.1, at least 20 samples per leaf; the
+     same 5 folds), so that "neither" isn't an artifact of linearity.
+
+**Thresholds, stated before running** (per seed):
+- **monotone:** at least 0.9 of the samples monotone with the 0.01 tolerance;
+- **stable offset:** the mean pair correlation ≥ 0.7;
+- **a group's cross-validated R²:** ≥ 0.5 explained, 0.2–0.5 partly explained, below 0.2 not
+  explained.
+
+**The reading, five cases:**
+1. **Not monotone:** α isn't carried per sample.
+2. **Monotone, not stable:** the order is carried, noisily (precision).
+3. **Monotone, stable, explained by the embeddings:** identity and confidence interfere. A separate
+   confidence channel is the targeted fix.
+4. **Monotone, stable, explained by the positions:** a context artifact.
+5. **Monotone, stable, neither:** a stable bias from elsewhere, source unknown.
+
+Two edges of the cases:
+- If both groups explain b_s, both cases are reported.
+- "Neither" also needs the trees' cross-validated R² below 0.5. If the trees explain b_s while
+  neither linear group does, the report says "explained nonlinearly by the features together",
+  without a group.
+
+**Cost:** 16 α values × 3 iterations on 2,000 samples per run, and the fits (seconds): a few minutes
+in all.
+
+**Commands:**
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_offset_diag --time=01:00:00 slurm/extrap.sbatch offset_diag \
+    --runs checkpoints/extrap/b2_graded_s0 checkpoints/extrap/b2_graded_s1 checkpoints/extrap/b2_graded_s2 \
+    --out checkpoints/extrap/branch_diag_offset_graded.json
+python -m looped_lm.extrap.offset_diag --out checkpoints/extrap/branch_diag_offset_graded.json --report
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -3653,5 +3715,9 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     - on known inputs: Spearman (ties averaged, NaN when constant), monotonicity, R² in sample and
       cross-validated (1 for an exact linear target, about 0 for noise), and a stable offset (pair
       correlations 1, all of the variance between samples);
-    - on a tiny S-TF run, the CLI writes the JSON and the report prints; a hard-handoff run and a
-      cell with dead ends shorter than 2 refused.
+    - the boosted trees fit a nonlinear target the linear fit misses, give about 0 on noise, and
+      keep at least 20 samples per leaf;
+    - the reading at its thresholds' edges (0.9, 0.7, 0.5, 0.2) and its five cases, with both
+      groups and with the trees against "neither";
+    - on a tiny S-TF run, the CLI writes the JSON and the report prints with the reading; a
+      hard-handoff run and a cell with dead ends shorter than 2 refused.
