@@ -89,6 +89,10 @@ four nodes; S-TF snapped and chain of thought):
   The injection swap and the fixed scale were weak tests (those inputs barely vary across
   samples); restricting the step's context to BOS and the two relevant edges changes r_3 a lot
   and keeps about half of b_s.
+- **The offset at the lookup** (no training; the offset thread closes here): by the rule, seed 0
+  not attributed to the lookup, seeds 1 and 2 created at it, all near the 0.5 line; the edges'
+  content drives it, not position, in every seed. Core 1's heads work in pairs, each head
+  committing to one edge; the pair's residual imbalance explains a quarter to a third of b_s.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -3443,7 +3447,7 @@ Unchanged: b_s sd 0.243 / 0.253 / 0.259, median r_3 0.30 / 0.48 / 0.69, 0.33 / 0
     alone. The full context changes which offset a sample gets by about half.
 
 
-## The offset at the lookup (no training; planned, not run)
+## The offset at the lookup (no training; partly at the lookup, near the line; content, not position)
 
 The last check on the offset; the thread closes after it. The restriction above left an offset of
 about the same size with only the two relevant edges in view, so these look at that lookup.
@@ -3495,6 +3499,49 @@ sbatch -p "${PART:-l40s}" -J extrap_offset_lookup --time=01:00:00 slurm/extrap.s
     --out checkpoints/extrap/branch_diag_offset_lookup_graded.json
 python -m looped_lm.extrap.offset_diag --out checkpoints/extrap/branch_diag_offset_lookup_graded.json --report
 ```
+
+**Result** (about a minute; 2,000 samples; seeds 0 / 1 / 2 at 18,000 steps). Point 0 holds on the
+real checkpoints: under the position swap no other edge's kept keys or values changed (largest
+change 0 in every seed).
+
+**The verdicts, as the rule produced them:**
+- **Lookup:** seed 0 not attributed to the lookup (largest |correlation| 0.48), seeds 1 and 2
+  created at the lookup (0.58, 0.54). In every seed the largest is the summed share asymmetry,
+  and all three are near the 0.5 line: the label splits the seeds on margins of 0.02–0.08.
+- **Position swap:** the edges' content drives it, in every seed (correlation with the original
+  b_s 1.00 / 1.00 / 0.99).
+
+| seed | corr with b_s: share summed | share per head | logit summed | swap: corr with b_s | swap: sd ratio |
+|---|---|---|---|---|---|
+| 0 | 0.48 | 0.01 / 0.00 / 0.07 / 0.06 | 0.11 | 1.00 | 1.00 |
+| 1 | 0.58 | 0.09 / 0.05 / 0.02 / 0.05 | 0.14 | 1.00 | 1.00 |
+| 2 | 0.54 | −0.06 / 0.14 / −0.06 / 0.17 | 0.17 | 0.99 | 1.00 |
+
+**What the numbers show.**
+- **Positions play no part.** Exchanging the two edges' slots leaves b_s as it was (correlation
+  0.99–1.00, sd ratio 1.00) and the median r_3 within 0.01 at α = 0.3, 0.5 and 0.7.
+- **The heads work in pairs** (computed from the JSON's per-sample asymmetries):
+  - each head commits to one edge: its share asymmetry exceeds 0.5 in absolute value in 0.88–0.91
+    of the samples (sd about 0.9 per head);
+  - the four heads form two pairs whose asymmetries correlate at −0.97 to −0.98 (heads 0 and 3, 1
+    and 2 in seeds 0 and 2; 0 and 2, 1 and 3 in seed 1): when one head takes the path's edge, its
+    partner takes the dead end's;
+  - which head takes which edge goes by node identity, not position: each head's asymmetry
+    correlates with which edge is listed first, and with their distance, at most 0.04 in absolute
+    value;
+  - so a single head's asymmetry tells little about b_s (|correlation| at most 0.17), and neither
+    do the logits (summed 0.11–0.17; per-head logit gaps of about ±6–8 at q10 / q90 swamp the
+    residual). What correlates is the small imbalance left after the pairs cancel: the summed
+    share asymmetry, sd 0.28 / 0.31 / 0.32.
+- **That residual explains about a quarter to a third of b_s:** cross-validated R² 0.23 / 0.34 /
+  0.30 on the summed share asymmetry; the four heads jointly, or with the logits, add nothing
+  (0.24 / 0.34 / 0.30).
+- **The rest arises later:** in what core 1 reads from the two edges' values, or in the coda.
+
+**Hypothesis (untested):** the heads act as slots for the candidates, one candidate per head of a
+pair; their number may bound how many candidates a blend carries.
+
+**The offset thread is closed here.**
 
 ## Open directions
 
