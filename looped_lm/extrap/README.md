@@ -81,6 +81,10 @@ four nodes; S-TF snapped and chain of thought):
   amplification is gone: the slope at 0.5 goes from about 2 to about 0.4, the median r_3 tracks α
   from 0.2 to 0.8, and U's accuracy at α = 0.5 rises from 0.57–0.59 to 0.82–0.84. What fails is the
   spread per sample.
+- **The per-sample offset** (no training, the graded runs' control cell): by the rule, "not
+  monotone". But the order of α is carried (median Spearman 1.00, no sample decreasing overall);
+  each sample has an offset (sd about 0.25), stable near α = 0.5 and fading toward the ends, and
+  unexplained by any measured feature, linear or trees.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -3241,7 +3245,7 @@ and flat):
 - **Seeds 0 and 2 improve** (uncommitted through k = 7: 0.07 → 0.14 → 0.17 and 0.02 → 0.03 →
   0.09).
 
-## The per-sample offset (no training; planned, not run)
+## The per-sample offset (no training; not monotone, by the rule; the order is carried)
 
 The graded runs' median r_3 tracks α, but a single sample's r_3 is α plus a wide offset of its own.
 This asks what that offset is: whether α is carried per sample at all, whether the offset is the
@@ -3302,6 +3306,38 @@ sbatch -p "${PART:-l40s}" -J extrap_offset_diag --time=01:00:00 slurm/extrap.sba
     --out checkpoints/extrap/branch_diag_offset_graded.json
 python -m looped_lm.extrap.offset_diag --out checkpoints/extrap/branch_diag_offset_graded.json --report
 ```
+
+**Result** (under a minute on an L40S; 2,000 samples; seeds 0 / 1 / 2 at 18,000 steps).
+
+**The verdict, as the rule produced it: not monotone (α isn't carried per sample), in every seed.**
+The fraction monotone with the 0.01 tolerance is 0.72 / 0.63 / 0.76, below the 0.9 line. The
+offset is also not stable (the mean pair correlation is 0.60 / 0.60 / 0.61, below 0.7), and no group
+explains it.
+
+**What the numbers show.**
+- **The order of α is carried.**
+  - Per sample, the Spearman correlation of r_3 with α has median 1.00 in every seed: q10 0.81 /
+    0.76 / 0.87, mean 0.93–0.96.
+  - No sample's r_3 decreases with α overall: the Spearman correlation is ≤ 0 in none, and ≥ 0.5
+    in 0.99–1.00 of the samples.
+  - The non-monotone samples dip by little: the largest drop has median 0.030–0.035 (q90
+    0.095–0.142), mostly in the middle of the range (0.22 → 0.3, 0.3 → 0.4, 0.6 → 0.7, 0.7 → 0.8).
+  - Extra information (the label unchanged): monotone with a 0.05 tolerance 0.92 / 0.88 / 0.91,
+    with 0.10 0.97 / 0.96 / 0.96.
+  - The 0.01 tolerance was too strict for a softmax readout: r_3 moves by a few hundredths between
+    neighbouring α without reversing the order.
+- **Each sample has an offset, about 0.25 in sd, stable near 0.5 and fading toward the ends.**
+  - b_s: median −0.02 to −0.01, q10 −0.34 to −0.35, q90 0.32 to 0.36, sd 0.24 / 0.25 / 0.26.
+  - Its correlation with the residual r_3(α) − α is 0.87–0.90 at α = 0.4 and 0.6, 0.43–0.48 at
+    0.2 and 0.8, and at most 0.04 at 0.02 and 0.98.
+  - The share of the residuals' variance over [0.2, 0.8] that is between samples is 0.63–0.65.
+  - Not a saturation artifact (computed by hand from the JSON): on ranks the mean pair
+    correlation is 0.57, on logit residuals 0.49–0.51, both below 0.7 too.
+- **Unexplained by any measured feature, linear or trees.**
+  - Cross-validated R² is between −0.008 and 0.007 for the embeddings, the positions and all
+    features together (in sample at most 0.015).
+  - The boosted trees: −0.058 / −0.024 / −0.042.
+  - No single feature correlates with b_s beyond 0.07 in absolute value.
 
 ## Open directions
 
