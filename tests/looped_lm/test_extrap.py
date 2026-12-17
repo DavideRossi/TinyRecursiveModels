@@ -2665,6 +2665,8 @@ def test_head_slots():
 
             def readout(kk, h):
                 st[kk] = snap_support(model, h[:, :1], 0.1)[:, 0]
+                if kk == 3:
+                    st["p"] = torch.softmax(model.head(h[:, 0])[:, ids].float(), -1)
             with torch.no_grad():
                 frozen_readout(model, tok, batch["pos"], 3, readout, attention_mask(tok, isolation(t)), "soft", None,
                                snap=0.1, probe=probe)
@@ -2675,6 +2677,12 @@ def test_head_slots():
                 assert bool(s["cond"][row]) == (sup2 == f1)
                 assert bool(s["kept"][row]) == bool(st[3][row, col[int(a2[row])]])
                 for f in range(front.shape[-1]):
+                    cnd = int(front[row, 2, f])
+                    if cnd < 0:
+                        assert s["parent"][row, f] == -1 and s["prob"][row, f] == 0
+                    else:
+                        assert int(front[row, 1, s["parent"][row, f]]) == int(tok[row, sp[row, f, 0]])
+                        assert abs(s["prob"][row, f] - float(st["p"][row, col[cnd]])) < 1e-6
                     want = 0.0 if front[row, 2, f] < 0 else float(att[row, :, sp[row, f]].sum(-1)[0])
                     for h in range(H):
                         w_h = 0.0 if front[row, 2, f] < 0 else float(att[row, h, sp[row, f]].sum())
@@ -2714,6 +2722,33 @@ def test_head_slots():
         syn["shares"][:4, 2, :] = 0.0
         x = hs.summarize(syn, np.ones(N, dtype=bool), 2)
         assert x["link"]["uncovered_n"] == 4 and x["link"]["uncovered_kept"] == 0.75 and x["link"]["covered_kept"] == 0.25
+        # --parents: commitment per parent, the readout by role, the ratio and the reading at their lines
+        shp = torch.tensor([[[0.375, 0.375, 0.25], [0.5, 0.25, 0.25], [0.0, 0.0, 1.0]]])   # 3 heads, 3 candidates
+        par = torch.tensor([[0, 0, 1]])                                                      # a_1 forks
+        assert hs.parent_commitments(shp, par, 0.75).tolist() == [[0, 0, 1]]
+        assert hs.parent_commitments(shp, par, 0.76).tolist() == [[-1, -1, 1]]
+        assert hs.commitments(shp, 0.75).tolist() == [[-1, -1, 2]]       # per candidate, heads 0 and 1 don't
+        n3 = 4
+        flow_p = {"shares": np.zeros((n3, 2, 4)), "role": np.tile([0, 1, 2, -1], (n3, 1)),
+                  "parent": np.tile([0, 0, 1, -1], (n3, 1)), "prob": np.tile([0.25, 0.25, 0.5, 0.0], (n3, 1))}
+        rc = hs.readout_cell(flow_p, np.ones(n3, dtype=bool), "path/3")
+        assert abs(rc["ratio"] - 0.5) < 1e-12 and abs(rc["ratio_median"] - 0.5) < 1e-12
+        assert rc["roles"]["other"]["mean"] == 0.5 and rc["roles"]["a2"]["flow"] == 0.25
+        assert abs(rc["roles"]["a2"]["uniform"] - 1 / 3) < 1e-12 and abs(rc["f2_mass"]["mean"] - 1) < 1e-12
+        uni = dict(flow_p, prob=np.tile([1 / 3, 1 / 3, 1 / 3, 0.0], (n3, 1)))
+        assert abs(hs.readout_cell(uni, np.ones(n3, dtype=bool), "path/3")["ratio"] - 1) < 1e-12
+        dead = dict(flow_p, role=np.tile([0, 2, 2, -1], (n3, 1)), parent=np.tile([0, 1, 1, -1], (n3, 1)),
+                    prob=np.tile([0.5, 0.25, 0.25, 0.0], (n3, 1)))
+        rc = hs.readout_cell(dead, np.ones(n3, dtype=bool), "dead/3")
+        assert abs(rc["ratio"] - 0.5) < 1e-12 and set(rc["roles"]) == {"a2", "other"}
+        assert [hs.ratio_class(x) for x in (0.4, 0.3999, 0.6, 0.6001, 0.9, 1.1, 1.1001, None)] == [
+            "follows probability flow", "under-weights the branching parent's children, even relative to probability "
+            "flow", "follows probability flow", "in between", "uniform", "uniform", "in between", "-"]
+        prd = lambda c2, c3, c4: hs.parents_reading({  # noqa: E731
+            "readout": {"path/3": {"ratio": 0.5}, "dead/3": {"ratio": 1.0}},
+            "by_width": {w: {"0.75": {"coverage": c}} for w, c in (("2", c2), ("3", c3), ("4", c4))}})
+        assert prd(1.8, 1.9, 2.0)["per_parent"] and not prd(1.8, 1.79, 2.0)["per_parent"]
+        assert prd(2, 2, 2)["ratio"] == {"path/3": "follows probability flow", "dead/3": "uniform"}
         # the verdict at its lines
         h4 = [_fake_halt({2: 0.75, 3: 0.5, 4: 0.25})] * 3      # 4-head gaps 0.25 and 0.5
         ok8 = _fake_halt({2: 0.75, 3: 0.625, 4: 0.5})           # gaps exactly half: halved
@@ -2746,7 +2781,17 @@ def test_head_slots():
         assert set(res["runs"][0]["by_width"]) == {"2", "3", "4"} and "per head (at 0.75)" in log.getvalue()
         with contextlib.redirect_stdout(io.StringIO()) as rep:
             hs.main(["--out", out, "--report"])
-        assert "coverage" in rep.getvalue()
+        assert "coverage" in rep.getvalue() and "commitment per parent" not in rep.getvalue()
+        outp = os.path.join(d, "parents.json")
+        with contextlib.redirect_stdout(io.StringIO()) as logp:
+            assert hs.main(["--parents", "--runs", os.path.join(d, "t4"), "--samples", "12", "--bs", "6",
+                            "--device", "cpu", "--out", outp]) == 0
+        rp = json.load(open(outp))["runs"][0]["parents"]
+        assert set(rp["readout"]) == {"path/3", "dead/3", "both/4"} and set(rp["by_width"]) == {"2", "3", "4"}
+        assert "commitment per parent" in logp.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()) as repp:
+            hs.main(["--out", outp, "--report"])
+        assert "the ratio forking parent's child" in repp.getvalue()
         h4p, h8p = os.path.join(d, "h4.json"), os.path.join(d, "h8.json")
         json.dump({"runs": h4}, open(h4p, "w"))
         json.dump({"runs": [ok8, ok8, no8]}, open(h8p, "w"))

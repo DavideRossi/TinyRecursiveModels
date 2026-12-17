@@ -3819,6 +3819,52 @@ half), why the coverage collapses at width 4, and why more heads don't help: the
 at every width. If so, the slots, if any, are per component of the blend, and a wider 8 × 64 model
 would not help either. A commitment measure at the parent level tests it (below).
 
+### Check: the readout by role, and commitment per parent (no training; planned, not run)
+
+On `b2_h4_mf_s0`–`_s2` and `b2_h8_mf_s0`–`_s2` at 24,000 steps, the same cell and samples as the
+mechanism (d = 4, k = 3; the support at k = 2 equal to F_1, so the blend handed over is the even
+mix of a_1 and c_1). `head_slots.py --parents`.
+
+**1. The readout by role.** Each F_2 node's readout probability at k = 3 (softmax over the node
+tokens): mean and q10 / q50 / q90, per role, in the cells path / 3 (a_1 forks: a_2 and its sibling,
+and c_1's child), dead / 3 (c_1 forks: a_2, and c_1's two children) and both / 4. Next to two
+predictions:
+- **uniform over the frontier,** the training target: 1/3 each at width 3, 1/4 at width 4;
+- **probability flow,** the correct belief under the generator's fair coin at every fork: each
+  parent keeps its half and splits it among its children. Path side 1/4, 1/4 (a_2, its sibling),
+  1/2 (c_1's child); dead side 1/2 (a_2), 1/4, 1/4; width 4 1/4 each (the same as uniform).
+
+**The ratio:** the mean probability of a forking parent's child over the mean probability of the
+non-forking parent's child, per cell (width 3); uniform predicts 1.0, probability flow 0.5. The
+per-sample median is reported alongside.
+
+**2. Commitment per parent.** A head commits to a parent (a_1 or c_1) if ≥ 0.75 of its attention on
+the candidates' edges falls on that parent's edges (also 0.6 and 0.9). The parent coverage is the
+number of distinct parents among the committed heads (at most 2), by width over the cells where
+both parents have candidates: width 2 with neither side forking, width 3 both sides, width 4.
+Path / 2 (c_1's dead end has ended, so one parent only) is reported apart.
+
+**The reading, set before running** (per run):
+- **the ratio within 0.1 of 0.5:** the readout follows probability flow;
+- **within 0.1 of 1.0:** uniform;
+- **below 0.4:** it under-weights the branching parent's children, even relative to probability
+  flow;
+- otherwise in between. Read per cell (path / 3, dead / 3).
+- **Parent coverage near 2 at every width supports the hypothesis** (commitment per parent).
+  "Near 2" is set at ≥ 1.8, at 0.75, at widths 2, 3 and 4.
+
+**Cost:** one forward to k = 3 on 4,000 samples per run, as the mechanism: a few minutes per head
+count.
+
+```bash
+for h in 4 8; do
+    R="checkpoints/extrap/b2_h${h}_mf_s0 checkpoints/extrap/b2_h${h}_mf_s1 checkpoints/extrap/b2_h${h}_mf_s2"
+    sbatch -p "${PART:-l40s}" -J extrap_head_parents_h$h --time=01:00:00 slurm/extrap.sbatch head_slots --parents \
+        --runs $R --out checkpoints/extrap/branch_diag_head_parents_h$h.json
+done
+python -m looped_lm.extrap.head_slots --out checkpoints/extrap/branch_diag_head_parents_h4.json --report
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -4265,4 +4311,8 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       the roles, the pairs, the share differences' correlation, kept when a_2 is covered or not);
     - the verdict at its lines (0.10 uninformative, halving at exactly 0.5, 2 of 3 runs, w − 0.5,
       the guard at 0.03) and its cases, partial and none included; the CLI, the report and the
-      verdict print; a single-fork run and a lookup layer past the core refused.
+      verdict print; a single-fork run and a lookup layer past the core refused;
+    - `--parents`: each candidate's parent and readout probability against a direct reference;
+      commitment per parent against per candidate on known shares; the readout by role, the ratio
+      (0.5 under probability flow, 1.0 uniform, on both sides) and the reading at its lines (0.4,
+      0.6, 0.9, 1.1; coverage 1.8); the CLI and the report.

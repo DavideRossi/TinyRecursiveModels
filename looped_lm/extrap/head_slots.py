@@ -4,6 +4,7 @@
     python -m looped_lm.extrap.head_slots --runs RUN_DIR [RUN_DIR ...] --out PATH [--samples 4000]
         [--ckpt latest] [--bs 256] [--device cuda] [--report]
     python -m looped_lm.extrap.head_slots --verdict --halt4 PATH --halt8 PATH --slots8 PATH [--slots4 PATH]
+    python -m looped_lm.extrap.head_slots --parents --runs RUN_DIR [...] --out PATH [as above]
 
 On fork-tree S runs with eval_snap (soft handoff, frontier teacher, the snapped handoff at their own
 tau), the held-out set at d = 4 (eval_set, the samples halt_diag reads), the first query, the hop
@@ -44,6 +45,26 @@ the 8-head runs:
   halving: the heads cover the candidates, the loss is downstream; neither: heads aren't the
   binding limit (32-dim heads may be too narrow; the follow-up is 8 x 64 at width 512).
 
+--parents (README "Heads as slots", the check on the readout and per parent): on the same samples
+(the support at k = 2 equal to F_1, so the blend handed over is the even mix of a_1 and c_1):
+- the readout at k = 3 (softmax over the node tokens) of each node of F_2, by role, in the cells
+  path / 3 (a_1 forks: a_2 and its sibling, and c_1's child), dead / 3 (c_1 forks: a_2, and c_1's
+  two children) and both / 4: mean and quantiles, next to the uniform prediction (1 / width, the
+  training target) and probability flow (FLOW: each parent keeps half and splits it among its
+  children, the correct belief under the generator's fair coin at every fork); the ratio of the
+  mean probability of a forking parent's child to the non-forking parent's child (uniform 1.0,
+  probability flow 0.5), and its per-sample median;
+- commitment per parent: a head commits to a parent of F_1 if >= COMMIT of its attention on the
+  candidates' edges falls on that parent's edges (also COMMIT_ALSO); the parent coverage (distinct
+  parents among the committed heads, at most 2), by width over the cells where both parents have
+  candidates (width 2: neither side forking; 3: path and dead side; 4: both), and path / 2 (one
+  parent with candidates: c_1's dead end has ended) apart.
+Its reading (parents_reading), per run: the ratio within RATIO_BAND of 0.5: the readout follows
+probability flow; within RATIO_BAND of 1.0: uniform; below UNDER: it under-weights the branching
+parent's children even relative to probability flow; otherwise in between; per cell (path / 3,
+dead / 3). The parent coverage at least PARENT_NEAR at widths 2, 3 and 4 supports commitment per
+parent (README, the hypothesis).
+
 Writes the JSON (rewritten after each run; "complete": false until the last) and prints the
 tables; --report prints them again from the JSON.
 """
@@ -73,6 +94,11 @@ HALVED = 0.5                     # an 8-head gap at most this times the 4-head p
 SEEDS_LINE = 2                   # ... in at least this many 8-head runs
 TRACKS = 0.5                     # coverage >= w - TRACKS at every width
 GUARD = 0.03                     # 8-head width-2 survival more than this below the 4-head one: flagged
+RATIO_BAND, UNDER = 0.1, 0.4      # --parents: within 0.1 of 0.5 / 1.0; below 0.4 under-weights
+PARENT_NEAR = 1.8                # --parents: parent coverage "near 2"
+FLOW = {"path/3": {"a2": 0.25, "sibling": 0.25, "other": 0.5}, "dead/3": {"a2": 0.5, "other": 0.25},
+        "both/4": {"a2": 0.25, "sibling": 0.25, "other": 0.25}}
+PARENT_CELLS = {2: ("neither/2",), 3: ("path/3", "dead/3"), 4: ("both/4",)}
 EPS = 1e-9                       # the lines hold at their values despite rounding (0.75 - 0.65 < 0.10 in floats)
 
 
@@ -125,7 +151,9 @@ def coverage(com: torch.Tensor, F_: int) -> torch.Tensor:
 def slot_samples(model, batch: dict, tau: float, isolate, bs: int = 256) -> dict:
     """Per sample of a d = 4 fork-tree set (module docstring): width [N], side [N] (SIDES index),
     cond [N] (snapped support at k = 2 equals F_1), kept [N] (a_2 in the snapped support at k = 3),
-    shares [N, H, F] (raw, the lookup layer at k = 3), role [N, F] (ROLES index; -1 empty slot)."""
+    shares [N, H, F] (raw, the lookup layer at k = 3), role [N, F] (ROLES index; -1 empty slot), parent
+    [N, F] (the slot of the candidate's parent in F_1; -1 empty slot), prob [N, F] (the candidate's
+    readout probability at k = 3, softmax over the node tokens; 0 for empty slots)."""
     if len(model.core) <= LOOKUP_LAYER:
         raise ValueError(f"the lookup layer is core {LOOKUP_LAYER}; the model has {len(model.core)} core layers")
     was = model.training
@@ -134,7 +162,7 @@ def slot_samples(model, batch: dict, tau: float, isolate, bs: int = 256) -> dict
     ids = node_ids(model.config.vocab_size, device)
     col = torch.full((model.config.vocab_size,), -1, dtype=torch.long, device=device)
     col[ids] = torch.arange(len(ids), device=device)
-    out = {k: [] for k in ("width", "side", "cond", "kept", "shares", "role")}
+    out = {k: [] for k in ("width", "side", "cond", "kept", "shares", "role", "parent", "prob")}
     for i in range(0, len(batch["tokens"]), bs):
         tok, pos, walk = (batch[x][i:i + bs].to(device) for x in ("tokens", "pos", "walk"))
         if not (batch["forks"][i:i + bs, 0, 0]).all():
@@ -154,6 +182,8 @@ def slot_samples(model, batch: dict, tau: float, isolate, bs: int = 256) -> dict
         def readout(kk, h):
             if kk in (K - 1, K):
                 st[kk] = snap_support(model, h[:, :1], tau)[:, 0]   # [b, nodes]
+            if kk == K:
+                st["p"] = torch.softmax(model.head(h[:, 0])[:, ids].float(), -1)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             frozen_readout(model, tok, pos, K, readout, attention_mask(tok, isolate), "soft", None, snap=tau,
                            probe=probe)
@@ -163,8 +193,12 @@ def slot_samples(model, batch: dict, tau: float, isolate, bs: int = 256) -> dict
         cond = (st[K - 1] == want).all(-1)
         kept = st[K].gather(1, col[a2][:, None])[:, 0]
         probs = probe["attn"][LOOKUP_LAYER][:, :, 0]               # [b, H, S + Q], query 0
+        src = tok.gather(1, spans[..., 0].clamp(min=0))                # [b, F]: each candidate's parent
+        parent = ((src[:, :, None] == f1[:, None, :]) & (f1[:, None, :] >= 0)).int().argmax(-1)
+        parent = torch.where(f2 >= 0, parent, torch.full_like(parent, -1))
+        prob = torch.where(f2 >= 0, st["p"].gather(1, col[f2.clamp(min=0)].clamp(min=0)), torch.zeros_like(f2).float())
         for k, v in (("width", (f2 >= 0).sum(-1)), ("side", side), ("cond", cond), ("kept", kept),
-                     ("shares", candidate_shares(probs, spans)), ("role", role)):
+                     ("shares", candidate_shares(probs, spans)), ("role", role), ("parent", parent), ("prob", prob)):
             out[k].append(v.cpu())
     model.train(was)
     return {k: torch.cat(v).numpy() for k, v in out.items()}
@@ -217,7 +251,99 @@ def summarize(s: dict, mask: np.ndarray, w: int) -> dict:
     return out
 
 
-def slots_run(run_dir: str, device, samples: int = 4000, ckpt: str = "latest", bs: int = 256) -> dict:
+def parent_commitments(shares: torch.Tensor, parent: torch.Tensor, thr: float) -> torch.Tensor:
+    """[B, H]: the parent (slot of F_1, 0 or 1) each head commits to: >= thr of its attention on the
+    candidates' edges (shares [B, H, F]) on that parent's edges (parent [B, F], -1 empty); -1 none."""
+    ps = torch.stack([(shares * (parent == j)[:, None, :].float()).sum(-1) for j in (0, 1)], -1)  # [B, H, 2]
+    return commitments(ps, thr)
+
+
+def _q(x: np.ndarray) -> dict:
+    if not len(x):
+        return {"n": 0}
+    return {"n": int(len(x)), "mean": float(x.mean()), "q": [float(v) for v in np.quantile(x, (0.1, 0.5, 0.9))]}
+
+
+def readout_cell(s: dict, mask: np.ndarray, cell: str) -> dict:
+    """The readout probabilities by role in one cell (path/3, dead/3, both/4), the predictions, and the
+    ratio forking parent's child / non-forking parent's child (None at both/4: both fork)."""
+    w = int(cell.split("/")[1])
+    prob, role, par = s["prob"][mask], s["role"][mask], s["parent"][mask]
+    out = {"n": int(mask.sum()), "f2_mass": _q(prob.sum(1)), "roles": {}}
+    for j, r in enumerate(ROLES):
+        if r in FLOW[cell]:
+            out["roles"][r] = dict(_q(prob[role == j]), uniform=1 / w, flow=FLOW[cell][r])
+    if not out["n"]:
+        return out
+    kids = np.stack([(par == j).sum(1) for j in (0, 1)], 1)                # [n, 2] children per parent
+    forks = np.take_along_axis(kids, par.clip(min=0), 1) == 2               # [n, F] slot's parent forks
+    valid = par >= 0
+    if cell != "both/4":
+        fk = np.where(valid & forks, prob, np.nan)
+        nf = np.where(valid & ~forks, prob, np.nan)
+        num, den = np.nanmean(fk, 1), np.nanmean(nf, 1)
+        out["ratio"] = float(np.mean(num) / np.mean(den)) if np.mean(den) > 0 else None
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out["ratio_median"] = float(np.median(num / den))
+    return out
+
+
+def parents_cell(s: dict, mask: np.ndarray) -> dict:
+    n = int(mask.sum())
+    out = {"n": n}
+    if not n:
+        return out
+    sh, par = torch.from_numpy(s["shares"][mask]), torch.from_numpy(s["parent"][mask])
+    for thr in THRESHOLDS:
+        com = parent_commitments(sh, par, thr)
+        cov = coverage(com, 2).numpy()
+        out[f"{thr:g}"] = {"coverage": float(cov.mean()), "both": float((cov == 2).mean()),
+                           "committed": float((com >= 0).sum(1).float().mean())}
+    com = parent_commitments(sh, par, COMMIT).numpy()
+    out["per_head"] = [float((com[:, h] >= 0).mean()) for h in range(com.shape[1])]
+    return out
+
+
+def parents_summary(s: dict) -> dict:
+    """--parents for one run (module docstring)."""
+    cond = s["cond"].astype(bool)
+    cells = {}
+    for sd, name in enumerate(SIDES):
+        for w in (2, 3, 4):
+            cells[f"{name}/{w}"] = cond & (s["side"] == sd) & (s["width"] == w)
+    out = {"readout": {c: readout_cell(s, cells[c], c) for c in FLOW},
+           "parents": {c: parents_cell(s, cells[c]) for c in ("neither/2", "path/2", "path/3", "dead/3", "both/4")},
+           "by_width": {}}
+    for w, cs in PARENT_CELLS.items():
+        m = np.zeros_like(cond)
+        for c in cs:
+            m |= cells[c]
+        out["by_width"][str(w)] = parents_cell(s, m)
+    return out
+
+
+def ratio_class(r) -> str:
+    if r is None or np.isnan(r):
+        return "-"
+    if abs(r - 0.5) <= RATIO_BAND + EPS:
+        return "follows probability flow"
+    if abs(r - 1.0) <= RATIO_BAND + EPS:
+        return "uniform"
+    if r < UNDER - EPS:
+        return "under-weights the branching parent's children, even relative to probability flow"
+    return "in between"
+
+
+def parents_reading(pr: dict) -> dict:
+    """The reading of one run's --parents summary (module docstring)."""
+    ratio = {c: ratio_class(pr["readout"][c].get("ratio")) for c in ("path/3", "dead/3")}
+    cov = {w: pr["by_width"][w].get(f"{COMMIT:g}", {}).get("coverage") for w in ("2", "3", "4")}
+    near = all(v is not None and v >= PARENT_NEAR - EPS for v in cov.values())
+    return {"ratio": ratio, "coverage": cov, "per_parent": near}
+
+
+def slots_run(run_dir: str, device, samples: int = 4000, ckpt: str = "latest", bs: int = 256,
+              parents: bool = False) -> dict:
     model, train, data, ck = load_run(run_dir, ckpt, device)
     if frozen_handoff(train) != "soft" or train.get("walk_target") != "frontier" or not train.get("eval_snap") \
             or not train.get("fork_tree"):
@@ -233,6 +359,8 @@ def slots_run(run_dir: str, device, samples: int = 4000, ckpt: str = "latest", b
             m = cond & (s["width"] == w) & (s["side"] == sd)
             if m.any():
                 out["by_side"][f"{name}/{w}"] = summarize(s, m, w)
+    if parents:
+        out["parents"] = parents_summary(s)
     return out
 
 
@@ -292,6 +420,41 @@ def print_run(r: dict) -> None:
                 else:
                     cells.append(_f(dc[g][h], 2))
             print(f"| {g} | " + " | ".join(cells) + " |")
+
+
+def print_parents(r: dict) -> None:
+    pr = r["parents"]
+    name = os.path.basename(r["run"].rstrip("/"))
+    print(f"\n## {name}: the readout at k = 3 by role, and commitment per parent ({r['heads']} heads)\n")
+    print("| cell | n | role | mean | q10 / q50 / q90 | uniform | probability flow |")
+    print("|---|---|---|---|---|---|---|")
+    for c, x in pr["readout"].items():
+        for role, v in x["roles"].items():
+            if v.get("n"):
+                print(f"| {c} | {x['n']} | {role} | {_f(v['mean'])} | " + " / ".join(_f(q) for q in v["q"])
+                      + f" | {v['uniform']:.3f} | {v['flow']:.3f} |")
+        if x.get("n"):
+            fm = x["f2_mass"]
+            print(f"| {c} | {x['n']} | all of F_2 | {_f(fm['mean'])} | " + " / ".join(_f(q) for q in fm["q"]) + " | 1 | 1 |")
+    print("\nthe ratio forking parent's child / non-forking parent's child (of the means; per-sample median): "
+          "uniform 1.0, probability flow 0.5\n")
+    for c in ("path/3", "dead/3"):
+        x = pr["readout"][c]
+        print(f"- {c}: {_f(x.get('ratio'))} (median {_f(x.get('ratio_median'))}) -> **{ratio_class(x.get('ratio'))}**")
+    print("\ncommitment per parent: parent coverage (distinct parents, at most 2), both parents covered, committed "
+          "heads, at " + " / ".join(f"{t:g}" for t in THRESHOLDS) + "\n")
+    print("| case | n | parent coverage | both covered | committed heads |")
+    print("|---|---|---|---|---|")
+    rows = [(f"width {w}", x) for w, x in pr["by_width"].items()] + list(pr["parents"].items())
+    for label, x in rows:
+        if x.get("n"):
+            print(f"| {label} | {x['n']} | " + " / ".join(_f(x[f'{t:g}']['coverage'], 2) for t in THRESHOLDS) + " | "
+                  + " / ".join(_f(x[f'{t:g}']['both'], 2) for t in THRESHOLDS) + " | "
+                  + " / ".join(_f(x[f'{t:g}']['committed'], 2) for t in THRESHOLDS) + " |")
+    v = parents_reading(pr)
+    print(f"\n- parent coverage at {COMMIT:g} (supports commitment per parent if >= {PARENT_NEAR:g} at widths 2, 3, 4): "
+          + ", ".join(f"width {w} {_f(c, 2)}" for w, c in v["coverage"].items())
+          + f" -> **{'supports it' if v['per_parent'] else 'does not support it'}**")
 
 
 def pooled_cells(halt_runs: list) -> tuple:
@@ -393,6 +556,7 @@ def main(argv=None):
     p.add_argument("--device", default="cuda")
     p.add_argument("--report", action="store_true", help="print the tables of an existing JSON (--out) only")
     p.add_argument("--verdict", action="store_true", help="the prediction, from the halt_diag and head_slots JSONs")
+    p.add_argument("--parents", action="store_true", help="also the readout by role and commitment per parent")
     p.add_argument("--halt4", help="halt_diag JSON of the 4-head runs")
     p.add_argument("--halt8", help="halt_diag JSON of the 8-head runs")
     p.add_argument("--slots4", help="this diagnostic's JSON of the 4-head runs (printed alongside)")
@@ -412,6 +576,8 @@ def main(argv=None):
     if a.report:
         for r in json.load(open(a.out))["runs"]:
             print_run(r)
+            if "parents" in r:
+                print_parents(r)
         return 0
     for rd in a.runs:
         if not os.path.exists(os.path.join(rd, f"ckpt_{a.ckpt}.pt")):
@@ -425,9 +591,11 @@ def main(argv=None):
             json.dump(res, f)
         os.replace(tmp, a.out)
     for rd in a.runs:
-        res["runs"].append(slots_run(rd, device, a.samples, a.ckpt, a.bs))
+        res["runs"].append(slots_run(rd, device, a.samples, a.ckpt, a.bs, a.parents))
         save()
         print_run(res["runs"][-1])
+        if a.parents:
+            print_parents(res["runs"][-1])
     res["complete"] = True
     save()
     return 0
