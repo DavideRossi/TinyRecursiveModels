@@ -96,7 +96,15 @@ four nodes; S-TF snapped and chain of thought):
 - **Heads as slots** (8 heads × 32 against 4 × 64, the same width and parameters): by the rule,
   heads aren't the binding limit. The width-3 gap is unchanged (0.197 against 0.197 pooled), the
   width-4 gap down by 0.033, far from halved; the committed heads cover fewer candidates as the
-  frontier widens. Hypothesis (untested): heads commit to a parent in F_1, not to a candidate.
+  frontier widens.
+  - **The check that followed** (no training): heads commit to a parent in F_1 (parent coverage
+    ≥ 1.8 in 5 of 6 runs; 8 heads seed 2's heads herd).
+  - **The readout under-weights a forking parent's children, even relative to probability flow,
+    in all 6 runs:** the ratio is 0.19–0.28 against flow's 0.5. On the path side this puts a_2's
+    median below τ, hence its 0.40–0.48 survival.
+  - **Hypothesis (untested):** viability and confidence compete in one softmax.
+  - **The thread is closed:** a single blended state did not learn to keep the alternatives while
+    committing to a line.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -3819,7 +3827,7 @@ half), why the coverage collapses at width 4, and why more heads don't help: the
 at every width. If so, the slots, if any, are per component of the blend, and a wider 8 × 64 model
 would not help either. A commitment measure at the parent level tests it (below).
 
-### Check: the readout by role, and commitment per parent (no training; planned, not run)
+### Check: the readout by role, and commitment per parent (no training; below probability flow, by the rule; per parent in 5 of 6)
 
 On `b2_h4_mf_s0`–`_s2` and `b2_h8_mf_s0`–`_s2` at 24,000 steps, the same cell and samples as the
 mechanism (d = 4, k = 3; the support at k = 2 equal to F_1, so the blend handed over is the even
@@ -3864,6 +3872,77 @@ for h in 4 8; do
 done
 python -m looped_lm.extrap.head_slots --out checkpoints/extrap/branch_diag_head_parents_h4.json --report
 ```
+
+#### Result
+
+All 6 runs at 24,000 steps; 4,000 samples each (path / 3 about 445–449, dead / 3 about 658–661,
+both / 4 about 1,355–1,365). Seeds 0 / 1 / 2 throughout.
+
+**The verdicts, as the rule produced them:**
+- **The ratio: under-weights the branching parent's children, even relative to probability flow,**
+  in all 6 runs, on both sides.
+- **Parent coverage supports commitment per parent in 5 of 6 runs.** 8 heads seed 2 does not
+  support it.
+
+| run | ratio, path / 3 (median) | ratio, dead / 3 (median) | parent coverage at 0.75, widths 2 / 3 / 4 |
+|---|---|---|---|
+| 4 heads s0 | 0.269 (0.216) | 0.275 (0.236) | 1.99 / 1.99 / 1.99 |
+| 4 heads s1 | 0.239 (0.199) | 0.256 (0.207) | 1.99 / 1.99 / 1.99 |
+| 4 heads s2 | 0.267 (0.224) | 0.274 (0.233) | 1.99 / 1.98 / 1.99 |
+| 8 heads s0 | 0.234 (0.181) | 0.241 (0.186) | 2.00 / 1.99 / 2.00 |
+| 8 heads s1 | 0.192 (0.143) | 0.195 (0.150) | 1.86 / 1.85 / 1.85 |
+| 8 heads s2 | 0.217 (0.170) | 0.218 (0.178) | 1.38 / 1.40 / 1.40 |
+
+**The readout by role** (mean readout probability at k = 3, over the 6 runs):
+
+| role | probability flow | measured | uniform |
+|---|---|---|---|
+| the non-forking parent's child, width 3 | 0.50 | 0.55–0.65 | 0.333 |
+| each of the forking parent's children, width 3 | 0.25 | 0.12–0.16 | 0.333 |
+| each node, width 4 | 0.25 | 0.18–0.20 | 0.25 |
+
+- **The readout is far from uniform, the training target:** it sharpens toward the
+  non-forking parent's single child, above probability flow (4 heads 0.55–0.59, 8 heads
+  0.59–0.65), and gives each child of the forking parent about half of probability flow's 0.25.
+- **The two sides are symmetric:** the ratios on the path side and the dead side agree within
+  0.02 in every run. So the readout depends on the role, not on which node is a_2.
+- **F_2 gets less of the total at width 4:** 0.74–0.78 of the readout, against 0.85–0.90 at
+  width 3. The rest goes to nodes outside F_2. At width 4 the four nodes get about the
+  same mean (0.18–0.20), so there is no role to favour.
+- **8 heads under-weight a little more than 4 heads:** ratios 0.19–0.24 against 0.24–0.28. This
+  matches the 8-head path side at width 3 being 0.02–0.07 lower in the split.
+
+**How this accounts for the path side's survival:** a_2 is kept at k = 3 exactly when its readout
+probability is ≥ τ = 0.1, since the snapped support is the set of nodes at or above τ. On the
+path side at width 3, a_2 is a forking parent's child. Its median probability is 0.064–0.090, below
+τ, so it is dropped in more than half the samples: 0.40–0.48 kept. On the dead side a_2 is the
+non-forking parent's child, with medians 0.58–0.69: 0.98–0.99 kept. At width 4 the medians are
+0.11–0.14, just above τ: 0.57–0.60 kept. So the width cost at the hop after a fork is the
+readout's under-weighting of a forking parent's children, which pushes them below the snap's
+threshold.
+
+**Commitment per parent:**
+- **4 heads, and 8 heads seed 0:** coverage per parent is 1.98–2.00 at every width, with both
+  parents covered in 0.98–1.00 of the samples. Per candidate it was 1.61 / 0.99 / 0.01 (4 heads).
+  So the heads commit to a_1 or c_1, and split their attention between a forking parent's two
+  edges.
+- **8 heads seed 1:** 1.85–1.86, just above the 1.8 line. Only about 3 heads commit at 0.75
+  (2.9–3.8 on average), matching the 5 idle heads found earlier.
+- **8 heads seed 2:** 1.38–1.40, flat across the widths, with both parents covered in only
+  0.38–0.40 of the samples. Nearly every head commits (7.8 of 8), but most commit to the same
+  parent. This is the herding seen at width 2 earlier: the shortfall comes from the heads agreeing,
+  not from the width.
+- **Path / 2** (one parent only): coverage 1.00, every head committed, in every run.
+
+**Hypothesis (untested): viability and confidence compete in one softmax.** A forking parent
+delivers about half-strength evidence to each of its children: the head committed to it splits its
+attention between two edges. The readout's softmax turns that half-strength evidence into
+probabilities well below half the non-forking child's (ratios 0.19–0.28, not 0.5). One softmax has
+to say both which nodes are still viable and which one the walk is on. Committing to a line
+pushes the forking parent's children toward zero, and the snap then drops them.
+
+**The thread is closed here.** A single blended state did not learn to keep the alternatives while
+committing to a line. No further diagnostics on it.
 
 ## Open directions
 
