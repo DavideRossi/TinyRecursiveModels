@@ -93,8 +93,10 @@ four nodes; S-TF snapped and chain of thought):
   not attributed to the lookup, seeds 1 and 2 created at it, all near the 0.5 line; the edges'
   content drives it, not position, in every seed. Core 1's heads work in pairs, each head
   committing to one edge; the pair's residual imbalance explains a quarter to a third of b_s.
-- **Heads as slots** (planned, not run): does the width cost at the hop after a fork fall with
-  8 heads × 32 instead of 4 × 64, at the same width and parameter count?
+- **Heads as slots** (8 heads × 32 against 4 × 64, the same width and parameters): by the rule,
+  heads aren't the binding limit. The width-3 gap is unchanged (0.197 against 0.197 pooled), the
+  width-4 gap down by 0.033, far from halved; the committed heads cover fewer candidates as the
+  frontier widens. Hypothesis (untested): heads commit to a parent in F_1, not to a candidate.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -3546,7 +3548,7 @@ pair; their number may bound how many candidates a blend carries.
 
 **The offset thread is closed here.**
 
-## Heads as slots (planned, not run)
+## Heads as slots (heads aren't the binding limit, by the rule)
 
 **Question:** does the cost of wider frontiers at the hop after a fork fall with more attention
 heads?
@@ -3743,6 +3745,79 @@ python -m looped_lm.extrap.head_slots --verdict \
     --slots4 checkpoints/extrap/branch_diag_head_slots_h4_latest.json \
     --slots8 checkpoints/extrap/branch_diag_head_slots_h8_latest.json
 ```
+
+### Result
+
+All runs completed. Seeds 0 / 1 / 2 throughout.
+- **Phase 1, 8 heads:** completed; above 0.95 from steps 3,700 / 4,150 / 4,000, ended at 5,800 /
+  6,250 / 6,100 (the 4-head runs: 3,400–3,650, 5,500–5,750).
+- **Single fork:** all 6 runs passed stages 1–4, none at a stage limit (nothing to flag); in
+  16,000 / 16,500 / 15,500 steps (4 heads) and 16,000 / 13,000 / 20,500 (8 heads).
+- **Fork trees:** all 6 ended at 24,000 steps (stage 3 6,000, stage 4 18,000 with the extension).
+
+**The verdict, as the rule produced it: heads aren't the binding limit** (caveat: 32-dim heads may
+be too narrow; the follow-up would be 8 × 64 at width 512). Both widths are informative; neither
+condition holds. The same verdict at 12,000 steps.
+
+The primary cell (d = 4, k = 3), survival by the width of F_2:
+
+| width | 4 heads, pooled | 8 heads, pooled | 8 heads per run |
+|---|---|---|---|
+| 1 | 0.998 | 0.999 | 0.998 / 1.000 / 1.000 |
+| 2 | 0.966 | 0.960 | 0.960 / 0.965 / 0.956 |
+| 3 | 0.769 | 0.762 | 0.763 / 0.754 / 0.770 |
+| 4 | 0.564 | 0.591 | 0.558 / 0.616 / 0.598 |
+
+- **Width 3:** the 4-head gap 0.197; the 8-head gaps 0.197 / 0.211 / 0.186: not halved (unchanged).
+- **Width 4:** the 4-head gap 0.403; the 8-head gaps 0.403 / 0.349 / 0.358 (pooled 0.370), against a
+  halving line of 0.20: not halved.
+- **Coverage, 8 heads at 0.75:** 1.51 / 1.04 / 0.35 at widths 2 / 3 / 4: does not track (it falls
+  with the width).
+- **The guard:** not triggered (width 2: 0.960 against 0.966).
+- **12,000 → 24,000 steps** (pooled gaps): width 3 0.237 → 0.197 (4 heads), 0.233 → 0.198 (8);
+  width 4 0.402 → 0.403 and 0.379 → 0.370.
+- **The new 4-head runs reproduce the earlier ones** at the same budget: 0.966 / 0.769 / 0.564 at
+  widths 2 / 3 / 4, against 0.961 / 0.765 / 0.575.
+
+**By side** (a_2 kept, per run):
+
+| case | 4 heads | 8 heads |
+|---|---|---|
+| path side, width 3 | 0.460 / 0.470 / 0.483 | 0.411 / 0.401 / 0.450 |
+| dead side, width 3 | 0.976–0.982 | 0.983–0.989 |
+| both fork, width 4 | 0.579–0.586 | 0.570–0.600 |
+
+The path side at width 3, where all the width cost is, is 0.02–0.07 lower with 8 heads.
+
+**The mechanism** (`head_slots.py`; 0.990–0.994 of the samples have the support at k = 2 equal to
+F_1):
+- **The coverage falls with the width for both head counts:** 4 heads 1.61 / 0.99 / 0.01 at
+  widths 2 / 3 / 4 (at 0.75).
+  - At width 3 the committed heads go only to the child of the F_1 node that doesn't fork: a_2 on
+    the dead side, c_1's child on the path side; never to the forking node's two children. So on
+    the path side a_2 is covered in almost no sample.
+  - At width 4 (both F_1 nodes fork) almost no head commits (4 heads 0.00; 8 heads 0.00–0.28 per
+    head).
+- **When a committed head covers a_2 it is kept** in 0.96–0.99 of the samples (width 2, and the
+  dead side at width 3).
+- **4 heads, at width 2:** every head commits in 0.75–0.78 of the samples, each head's strongest
+  partner anti-correlated at −0.92 to −0.94: the pairs of the offset check, in every seed.
+
+**Per-seed head usage, 8 heads** (width 2): the extra heads are not used as more slots.
+- **Seed 0:** all 8 heads commit (0.75–0.78 of the samples), in looser pairs: each head's
+  strongest partner correlation −0.62 to −0.84.
+- **Seed 1:** only 3 of the 8 heads attend to the candidates' edges (mass 0.51–0.65); the other 5
+  put about 0.01 there.
+- **Seed 2:** the heads mostly commit to the same candidate (two heads agree in 0.67 of the
+  samples, against 0.24–0.25 with 4 heads); with neither side forking every candidate is covered in
+  only 0.38 of the samples (4 heads: 0.99). No anti-correlated pairs.
+
+**Hypothesis (untested): a head commits to a parent in F_1, not to a candidate.** It attends to one
+component of the blend, and splits its attention between that parent's two edges when the parent
+forks. That would explain why no head commits to a forking node's children (each gets about
+half), why the coverage collapses at width 4, and why more heads don't help: there are two parents
+at every width. If so, the slots, if any, are per component of the blend, and a wider 8 × 64 model
+would not help either. A commitment measure at the parent level tests it (below).
 
 ## Open directions
 
