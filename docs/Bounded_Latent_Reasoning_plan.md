@@ -21,8 +21,8 @@
 
 | component | role | trained in |
 |---|---|---|
-| Absorbing `⊥` (`⊥ > ⊥`) | a failed walk settles: a repeated target means success, a repeated `⊥` failure, anything else or the budget running out `unresolved`. The hard decoder must include `⊥`; it currently decodes only node names | stage A |
-| Proposal in the prompt (`Q: x ? try b1`) | names the tentative branch | stages A–B |
+| Absorbing `⊥` (`⊥ > ⊥`) | a failed walk settles: a repeated listed target means success (correct only if it is the true target), a repeated `⊥` failure, anything else or the budget running out `unresolved`. The hard decoder must include `⊥`; it currently decodes only node names | stage A |
+| Proposal in the prompt (`Q: x try b1 ?`) | names the tentative branch; it comes before the `?` because attention is causal | stages A–B |
 | Outer state: a dedicated position after the query | holds the question and the tentative choice; frozen during the walk | stage B |
 | Step record | each hop's vector before decoding, plus the outcome; discarded after the merge | – |
 | Feedback head | attention from the outer state and the outcome over the step record | stages B–C |
@@ -34,16 +34,21 @@
 **Stage A: the walker** (backbone trainable)
 - **Data:** single-fork graphs. Walks start at the child of x named by the proposal, either branch, and run to the target (self-loop) or to `⊥` (absorbing).
 - **Depth is counted from the proposed child,** so the curriculum includes genuine two-hop walks from the start. The existing generator has no fork at depth 1.
+- **The other branch's length is drawn independently (1–4),** so branch length doesn't reveal the outcome.
 - **Training:** teacher-forced handoff with supervision at every hop, `⊥` and its self-loop included. Depths 1 and 2 are mixed from the start, with a curriculum to depth 4.
 - **After the last stage passes, training continues for a fixed 5,000 steps.** The gate is read on the final checkpoint, on a held-out set the stage checks never used. The first attempt stopped at the first check at or above 0.98, the gate's own line, and passed in 2 of 3 seeds.
-- **Gate:** per-hop accuracy ≥ 0.98, and halting outcome (success or failure) ≥ 0.98, at the trained depths, in 3 of 3 seeds.
+- **Gate:** per-hop accuracy ≥ 0.98, and halting outcome (success or failure) ≥ 0.98, at the trained depths, in 3 of 3 seeds. CC's stage A plan pins the definitions: the minimum over every depth and hop, and each side separately.
+- **Fallback, set before results:** if only the `⊥ > ⊥` hop misses the gate, decoding `⊥` is treated as terminal by rule rather than retraining.
 - **Then freeze the walker.** This plays the role of the frozen backbone.
 
 **Stage B: exclusion (test 1)**
 - **Trained:** the outer readout, the feedback head, the gate and the decision readout. The walker stays frozen.
 - **Data:** the proposal names the dead end in half the samples and the path in the other half.
+- **One query per sample** in stages B–C, with the other components kept as distractors. Query 0 never saw later queries, so it is unaffected.
 - **The decision is asked after success and failure alike:** keep the proposed branch after success, switch to the other after failure. Keeping and switching are scored separately. If only failures led to a decision, always switching would pass.
-- **Losses:** the decision and the final answer.
+- **The decision outputs a node:** c after success, the other child of x after failure. Its readout is built like C2's: a query formed from o′, one attention over the context's edges. o′ holds x and c by design, and the feedback must supply keep or switch.
+- **After a switch, a new query `Q: x try c′ ?` is appended,** hidden from the outer and decision positions, so the frozen walker stays in distribution.
+- **Loss:** the decision only. The final answer is scored, not trained: the walker is frozen and receives a discrete node, so no gradient reaches the trainable parts from it.
 - **Control without the protected state:** the decision reads the prompt and the outcome directly. The proposal is written in the prompt, so we expect this control to match. Test 1 is therefore a plumbing test: it checks that the outcome reaches the decision, not that the protected state is needed.
 
 **Stage C: retention (test 2)**
@@ -56,9 +61,9 @@
   - the key is drawn uniformly per sample, independently of the graph;
   - it is attached to the step record **only if the walker actually crosses the marked edge**, and never written into the context. We report the visit rate;
   - the walk (its nodes, length and outcome) is identical for every key;
-  - after the merge, the step record is discarded. The decision readout picks an exit from o′, and the frozen walker continues from it to its target. Chance is 1/4;
+  - after the merge, the step record is discarded. The decision readout picks an exit e from o′, and the frozen walker walks from it through a new query `Q: a1 try e ?`, as in stage B. Chance is 1/4;
   - the loss is cross-entropy on the exit. The second walk is deterministic once the exit is chosen.
-- **C1, direct.** The key is the correct exit itself: its node embedding is added to the record. The decision readout reads o′ and outputs the exit. One attention layer suffices: the query only has to find o′, and the value it reads is the exit itself.
+- **C1, direct.** The key is the correct exit itself: its node embedding, rescaled to the step vector's RMS as the handoff is, is added to the record. The decision readout reads o′ and outputs the exit. One attention layer suffices: the query only has to find o′, and the value it reads is the exit itself.
   - **Trained:** the feedback head, the gate and the decision readout. The walker and backbone stay frozen.
   - **Known cost:** the exit is an ordinary node token, so the record holds it together with the walker's current node, and the model must learn which of the two is the key.
 - **C2, the box.** The key is one of four fresh symbols, K1–K4. After the merge, the mapping is appended as four entries (e.g. `lock: K3 > e1  K1 > e2  K4 > e3  K2 > e4`): a fresh random permutation of the keys onto the exits.
@@ -108,7 +113,7 @@
 - **The walker isn't disturbed by the key.** The key is attached to the record, not fed into the walker, so the frozen walker is unaffected.
 - **The revised state must reach later positions.** A unit test checks that later positions read o′ and not o.
 - **Matched feedback swap, as an implementation check:** with the same graph, mapping and outer state, swapping the feedback must reproduce the donor's decision exactly. It isn't evidence: after the swap, the recipient's input to the decision is the donor's.
-- **Stage B's decision combines two sources:** the outcome from o′, and x's children from the edges. One layer may suffice if o already holds x's children from the backbone's first hop; otherwise it needs two. The plan check should settle which.
+- **Stage B's decision combines two sources:** x, c and the outcome from o′, and x's children from the edges. One attention with its query from o′ suffices if o′ holds x and c, signed by the outcome. If stage B's decision fails, the fallbacks are a probe for x and c on o′, and a second layer.
 - **Shortcuts:**
   - the key is never in the context;
   - in C2, the mapping is fresh per sample and revealed only after the merge;
