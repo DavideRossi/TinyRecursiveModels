@@ -2815,6 +2815,215 @@ def test_head_slots():
             hs.LOOKUP_LAYER = 1
 
 
+PROP = dict(branching=2, dead_end_terminals=True, self_loops=True, proposal=True, absorbing_dead_end=True)
+
+
+def test_proposal_generator():
+    """Proposals (docs/Bounded_Latent_Reasoning_plan.md, stage A): the token "try" after the strides
+    (STRIDE_VOCAB unchanged); with 160 edges the edge budget holds h up to 12, every sample 518
+    tokens; one "⊥ > ⊥" edge; each query "Q: x try c ?" with c one of x's two children; the walk from
+    c reaches the terminal (t or ⊥) in exactly h hops and stays there; the answer is the terminal and
+    the outcome says which; both sides and every other-branch walk depth 1 ... 4 occur; a pure
+    function of its key; refused configs; the new fields left out of configs without them."""
+    from looped_lm.dataset_generation.vocab import ARROW, DEAD_END, PROPOSE, PROPOSE_VOCAB, QUERY, STRIDE_VOCAB
+    assert PROPOSE == STRIDE_VOCAB.size == 2069 and PROPOSE_VOCAB.size == 2070
+    assert PROPOSE_VOCAB.tokens[:STRIDE_VOCAB.size] == STRIDE_VOCAB.tokens and PROPOSE_VOCAB.decode([PROPOSE]) == ["try"]
+    data = ExtrapData(edges=160, **PROP)
+    assert data.max_depth() == 12 and data.vocab_size == 2070
+    sides, others = set(), set()
+    for h in (1, 2, 4, 12):
+        task = data.task(h)
+        for i in range(8):
+            s = make_sample(task, 0, i, "debug")
+            assert len(s) == 518 and s.num_edges == 160, (h, len(s))
+            assert list(make_sample(task, 0, i, "debug").tokens) == list(s.tokens)
+            e = s.tokens[1:1 + 3 * 160].reshape(160, 3)
+            assert (e[:, 1] == ARROW).all()
+            out = {}
+            for u, v in e[:, [0, 2]].tolist():
+                out.setdefault(u, []).append(v)
+            assert out[DEAD_END] == [DEAD_END]
+            listed = set(s.tokens[1 + 3 * 160 + 1:1 + 3 * 160 + 9].tolist())
+            for q in s.queries:
+                x, c, pp = q["source"], q["proposed"], q["prompt_pos"]
+                assert list(s.tokens[pp:pp + 5]) == [QUERY, x, PROPOSE, c, ASK] and q["depth"] == h
+                assert len(out[x]) == 2 and c in out[x] and sorted(out[x]) == sorted(b[0] for b in q["branches"])
+                w = [c]
+                for _ in range(h):
+                    assert len(out[w[-1]]) == 1
+                    w.append(out[w[-1]][0])
+                assert w == q["walk"] and w[-1] == q["terminal"] and out[w[-1]] == [w[-1]] and len(set(w)) == h + 1
+                assert int(s.tokens[q["answer_start"]]) == q["terminal"]
+                success = q["outcome"] == "success"
+                assert success == (w[-1] == q["target"] and w[-1] in listed) and success != (w[-1] == DEAD_END)
+                assert (q["proposed_branch"] == q["target_branch"]) == success
+                k = 1 - q["proposed_branch"]
+                other = q["branches"][k]
+                wd = len(other) - 1 if k == q["target_branch"] else len(other)
+                assert 1 <= wd <= 4
+                sides.add(q["outcome"])
+                others.add(wd)
+    assert sides == {"success", "failure"} and others == {1, 2, 3, 4}, (sides, others)
+    pbase = dict(BASE, depth=3, branching=2, total_edges=160, target_self_loops=True, dead_end_terminals=True,
+                 dead_end_absorbing=True, proposal=True)
+    TaskConfig.from_dict(pbase)
+    for bad in (dict(pbase, dead_end_absorbing=False), dict(pbase, dead_end_shorter=True),
+                dict(pbase, branching=3), dict(pbase, target_self_loops=False),
+                dict(pbase, proposal=False, dead_end_terminals=False), dict(pbase, total_edges=80)):
+        try:
+            TaskConfig.from_dict(bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    d0 = TaskConfig.from_dict(dict(BASE, depth=2)).to_dict()
+    assert "proposal" not in d0 and "dead_end_absorbing" not in d0
+
+
+def test_proposal_batches_and_decoder():
+    """The proposal batch: walk is c ... the terminal, then the terminal again; target the terminal;
+    outcome; no frontier. frozen.walk_ids: the node tokens, and ⊥ after them with dead_end (refused
+    without ⊥ in the vocabulary); the hard handoff hands over ⊥'s embedding when ⊥ is the argmax
+    with dead_end, and the best node without it (as before)."""
+    from looped_lm.dataset_generation.vocab import DEAD_END
+    from looped_lm.extrap.data import EVAL_SEED
+    from looped_lm.extrap.frozen import frozen_readout, handoff_vector, node_ids, rms, walk_ids
+    data = ExtrapData(edges=160, **PROP)
+    b = eval_set(data, 3, 6)
+    assert "frontier" not in b and b["outcome"].dtype == torch.bool and b["walk"].shape[-1] == 4
+    for i in range(6):
+        s = make_sample(data.task(3), EVAL_SEED, i, "eval", stream=3)
+        for j, q in enumerate(s.queries):
+            assert b["walk"][i, j].tolist() == q["walk"] and int(b["target"][i, j]) == q["terminal"]
+            assert bool(b["outcome"][i, j]) == (q["outcome"] == "success")
+    ids = node_ids(2070, "cpu")
+    assert torch.equal(walk_ids(2070, "cpu"), ids)
+    w = walk_ids(2070, "cpu", True)
+    assert torch.equal(w[:-1], ids) and int(w[-1]) == DEAD_END
+    try:
+        walk_ids(DEAD_END, "cpu", True)
+        raise AssertionError("dead_end accepted without ⊥ in the vocabulary")
+    except ValueError:
+        pass
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg(vocab_size=2070))
+    with torch.no_grad():
+        m.embed.weight[DEAD_END] = 10 * torch.nn.functional.normalize(torch.randn(32), dim=0)
+    h = m.embed.weight[DEAD_END].detach().clone().expand(2, 1, 32)
+    s_ = torch.randn(2, 1, 32)
+    scale = rms(s_)
+    v = handoff_vector(m, "hard", s_, h, scale, dead_end=True)
+    e = m.embed.weight[DEAD_END].detach()
+    assert torch.allclose(v[0, 0], e * (scale[0, 0] / rms(e[None]))[0], atol=1e-5)
+    best = ids[m.head(h)[..., ids].argmax(-1)]
+    assert torch.allclose(handoff_vector(m, "hard", s_, h, scale), m.embed(best) * (scale / rms(m.embed(best))),
+                          atol=1e-5)
+    try:
+        frozen_readout(m, b["tokens"][:1], b["pos"][:1], 2, handoff="soft", dead_end=True)
+        raise AssertionError("dead_end accepted with the soft handoff")
+    except ValueError:
+        pass
+
+
+def test_halt_outcome():
+    """walker.halt_outcome on scripted walks: a listed target repeated (success, also a wrong one),
+    ⊥ repeated (failure), another node repeated (other), no fixed point (none); stop at the first
+    k >= 2 equal to k - 1; with ⊥ terminal by rule, ⊥ ends the walk at once. halting_summary's
+    correct: stopped on the terminal."""
+    from looped_lm.dataset_generation.vocab import DEAD_END
+    from looped_lm.extrap import walker as wk
+    D = DEAD_END
+    dec = torch.tensor([[5, 6, 100, 100, 100], [5, 6, D, D, D], [5, 6, 7, 7, 7], [5, 6, 7, 8, 9],
+                        [5, 101, 101, 0, 0], [5, 5, 6, 6, 6], [D, 6, 7, 8, 9]])
+    targets = torch.tensor([[100, 101]]).expand(7, 2)
+    o, node, stop = wk.halt_outcome(dec, targets)
+    S, F_, O, N = wk.SUCCESS, wk.FAILURE, wk.OTHER, wk.NONE
+    assert o.tolist() == [S, F_, O, N, S, O, N] and stop.tolist() == [4, 4, 4, 0, 3, 2, 0]
+    assert node.tolist() == [100, D, 7, 9, 101, 5, 9]
+    o2, node2, stop2 = wk.halt_outcome(dec, targets, dead_terminal=True)
+    assert o2.tolist() == [S, F_, O, N, S, O, F_] and stop2.tolist() == [4, 3, 4, 0, 3, 2, 1]
+    terminal = torch.tensor([100, D, 100, 100, 100, D, D])
+    success = torch.tensor([True, False, True, True, True, False, False])
+    hs = wk.halting_summary(dec, targets, terminal, success)
+    assert hs["success"]["n"] == 4 and hs["success"]["correct"] == 0.25 and hs["success"]["wrong_target"] == 0.25
+    assert abs(hs["failure"]["correct"] - 1 / 3) < 1e-6 and abs(hs["failure"]["outcomes"]["other"] - 1 / 3) < 1e-6
+    assert abs(wk.halting_summary(dec, targets, terminal, success, True)["failure"]["correct"] - 2 / 3) < 1e-6
+
+
+def _fake_walker(cells: dict, halt: float, rule: float, bot: float = 1.0) -> dict:
+    q = {"cells": dict(cells, **{"⊥ > ⊥": bot}),
+         "halt": {sd: {"correct": halt} for sd in ("success", "failure")},
+         "halt_rule": {sd: {"correct": rule} for sd in ("success", "failure")}}
+    return {"depths": {"1": {"q0": q}}}
+
+
+def test_walker_gate_and_proposal_run():
+    """A tiny proposal run from a branching-1 checkpoint (11 new embedding rows: ⊥ and PROPOSE_VOCAB's
+    tail) trains, checks and writes the grid with ⊥ in the hard decoder; walker.py on it: the own walk
+    is reproduced exactly when its own decoded nodes are handed over as the teacher (an iteration
+    reads the handed node alone), the summaries and the gate's fields, the CLI and the report with
+    the curriculum; the gate at its line (0.98 passes), the fallback (only ⊥ > ⊥ below, halting with
+    ⊥ terminal by rule passes) and the fail cases; refused configs and runs."""
+    import contextlib
+    import io
+    from looped_lm.extrap import walker as wk
+    with tempfile.TemporaryDirectory() as d:
+        assert train(run_cfg(d, run_name="b1", grid=False, self_loops=True), tiny_cfg(), stop_after=1) == \
+            {"interrupted_at": 1}
+        ckpt = os.path.join(d, "b1", "ckpt_latest.pt")
+        kw = dict(run_name="prop", init_from=ckpt, stages="1,2", edges=81, n_offset=2, edge_isolation=True,
+                  isolate_targets=True, walk_supervision=True, frozen_context=True, handoff="hard",
+                  grid_depth_max=3, **PROP)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = train(run_cfg(d, **kw), tiny_cfg())
+        assert res["status"] == "completed" and "11 new embedding row(s)" in out.getvalue(), out.getvalue()[:400]
+        rd = os.path.join(d, "prop")
+        g = json.load(open(os.path.join(rd, "grid.json")))
+        assert set(g["walk_tf"]) == {"1", "2", "3"} and g["n_max"] == 24
+        model, t, data, _ = ex_grid.load_run(rd)
+        assert data.proposal and data.absorbing_dead_end and model.config.vocab_size == 2070
+        batch = eval_set(data, 2, 6)
+        own = wk.walk_decode(model, batch, 6, "cpu", False, isolation(t), bs=4)
+        again = wk.walk_decode(model, dict(batch, walk=own), 6, "cpu", False, isolation(t), teacher=True, bs=4)
+        assert torch.equal(own[..., 1:], again[..., 1:])
+        r = wk.walker_run(rd, "cpu", depths=(1, 2), samples=8, bs=4)
+        assert r["n_max"] == 6 and r["n_long"] == 24 and r["curriculum"]["status"] == "completed"
+        q = r["depths"]["2"]["q0"]
+        assert set(q["cells"]) == {"k1", "k2", "k3", "t > t", "⊥ > ⊥"} and len(q["hop"]["pooled"]) == 6
+        assert q["halt"]["success"]["n"] + q["halt"]["failure"]["n"] == 8 and r["depths"]["2"]["all"]["n"] == 32
+        assert r["gate"]["case"] in ("pass", "fallback", "fail")
+        jp = os.path.join(d, "walker.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            wk.main(["--runs", rd, "--out", jp, "--depths", "1,2", "--samples", "8", "--device", "cpu", "--bs", "4"])
+        with contextlib.redirect_stdout(io.StringIO()) as rep:
+            wk.main(["--out", jp, "--report"])
+        assert "curriculum: completed" in rep.getvalue() and "**The gate:" in rep.getvalue()
+        assert json.load(open(jp))["complete"]
+        for bad in (os.path.join(d, "b1"),):
+            try:
+                wk.walker_run(bad, "cpu", depths=(1,), samples=4)
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        for bad in (dict(kw, absorbing_dead_end=False), dict(kw, handoff="soft", walk_target="frontier"),
+                    dict(kw, walk_supervision=False), dict(kw, proposal=False, dead_end_terminals=False)):
+            try:
+                train(run_cfg(d, **dict(bad, run_name="bad")), tiny_cfg())
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+    ok = {"k1": 0.98, "k2": 1.0, "t > t": 0.99}
+    assert wk.run_gate(_fake_walker(ok, 0.98, 0.98))["case"] == "pass"
+    assert wk.run_gate(_fake_walker(ok, 0.5, 0.98, bot=0.97))["case"] == "fallback"
+    assert wk.run_gate(_fake_walker(ok, 0.99, 0.97, bot=0.97))["case"] == "fail"
+    assert wk.run_gate(_fake_walker(dict(ok, k1=0.979), 0.99, 0.99))["case"] == "fail"
+    assert wk.run_gate(_fake_walker(ok, 0.979, 0.99))["case"] == "fail"
+    runs = [{"gate": {"case": c}} for c in ("pass", "fallback", "pass")]
+    assert wk.overall(runs)["verdict"].startswith("holds with the fallback")
+    assert wk.overall(runs[:1] + runs[2:])["verdict"] == "holds"
+    assert wk.overall(runs + [{"gate": {"case": "fail"}}])["verdict"] == "doesn't hold"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

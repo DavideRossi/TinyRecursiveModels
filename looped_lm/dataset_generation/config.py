@@ -16,6 +16,7 @@ TARGET_POSITIONS = ("after", "before")
 ANSWER_FORMATS = ("direct", "path", "frontier", "dfs", "dfs_sep", "dfs_term", "dfs_dead", "copy")
 TARGETS_MODES = ("per_component", "fixed")
 SYNTAXES = ("arrow", "pair")
+PROPOSAL_OTHER = (1, 4)  # proposal: the walk depth of the branch the query doesn't name, uniform over lo ... hi
 
 
 class Dist:
@@ -162,6 +163,22 @@ class TaskConfig:
                    formats direct and dfs_dead) every component a fork tree (fork_tree.py): forks
                    along the path and decoy forks in the dead ends, 2-4 leaves, every dead end ending
                    before the target's depth. Off by default (and then left out of the saved config).
+    dead_end_absorbing: (dead_end_terminals) one edge "⊥ > ⊥" per sample, shuffled with the others and
+                   counted in the edge count, so that a walk that reaches ⊥ stays there. Off by default
+                   (and then left out of the saved config).
+    proposal:      (uniform_shape, dead_end_terminals, dead_end_absorbing, target_self_loops, branching 2,
+                   answer format direct, syntax arrow; no dead_end_shorter, no fork_tree) each query
+                   names one child c of its source x: the prompt "Q: x try c ?" (vocab.PROPOSE), and the
+                   answer is where the walk from c ends, the target t or ⊥. Every component has two
+                   branches from its source, one ending at its target (with its self-loop), the other in
+                   "> ⊥". depth is the walk depth h of the named branch, counted from c: h hops from c to
+                   t (a branch of h + 1 nodes) or to ⊥ (a dead end of h nodes); the other branch's walk
+                   depth is drawn from PROPOSAL_OTHER, independent of the side. One h per sample;
+                   each component draws its side (the named branch is the target's or the dead end)
+                   with probability 1/2, distractors alike (their named branch is never asked);
+                   padding has two dead ends of walk depths h and one from PROPOSAL_OTHER. A component
+                   then has h + h' + 2 edges either way. The data use PROPOSE_VOCAB. Off by default
+                   (and then left out of the saved config).
     """
     name: str = "default"
     depth: Any = 4
@@ -187,6 +204,8 @@ class TaskConfig:
     dead_end_shorter: bool = False
     dead_end_terminals: bool = False
     fork_tree: bool = False
+    dead_end_absorbing: bool = False
+    proposal: bool = False
 
     def __post_init__(self):
         self.depth = Dist.from_spec(self.depth)
@@ -223,6 +242,8 @@ class TaskConfig:
         """Edges of a component of this shape with a target (terminal edges included); with
         dead_end_shorter, at its longest (every dead end of length d - 1)."""
         dead = int(self.dead_end_terminals)
+        if self.proposal:  # the named branch at walk depth h, the other at its longest
+            return depth + PROPOSAL_OTHER[1] + 2
         if self.fork_tree:
             from .fork_tree import max_edges
             return max_edges(depth, dead)
@@ -233,9 +254,10 @@ class TaskConfig:
 
     @property
     def extra_edges(self) -> int:
-        """Edges outside every component: the two absorbing edges, and the targets' self-loops."""
+        """Edges outside every component: the two absorbing edges (or "⊥ > ⊥" alone, dead_end_absorbing),
+        and the targets' self-loops."""
         loops = self.num_targets.max if self.target_self_loops and self.num_targets is not None else 0
-        return 2 * int(self.absorbing_terminals) + loops
+        return 2 * int(self.absorbing_terminals) + int(self.dead_end_absorbing) + loops
 
     def step_tokens(self):
         """(token ids, probabilities) of the steps of a dfs_term branch (stride_mix; ">" alone if None)."""
@@ -279,6 +301,8 @@ class TaskConfig:
         term = ", terminal edges included" if self.terminal_edges else ""
         if self.absorbing_terminals:
             term += ", + 2 absorbing edges"
+        if self.dead_end_absorbing:
+            term += ", + the edge ⊥ > ⊥"
         if self.target_self_loops:
             term += f", + {self.num_targets.max} target self-loops"
         if self.fixed:
@@ -356,7 +380,7 @@ class TaskConfig:
                                  "distractor_depth and distractor_branching must be unset")
             if self.trim_edges is not None:
                 raise ValueError("uniform_shape: no trimming (a trimmed distractor would have fewer branches)")
-        for name in ("dead_end_shorter", "dead_end_terminals", "fork_tree"):
+        for name in ("dead_end_shorter", "dead_end_terminals", "fork_tree", "dead_end_absorbing", "proposal"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be true or false, got {getattr(self, name)!r}")
         if self.dead_end_shorter and not self.uniform_shape:
@@ -373,6 +397,20 @@ class TaskConfig:
             raise ValueError("fork_tree needs branching 2 and edge_order random")
         if self.fork_tree and self.answer_format not in ("direct", "dfs_dead"):
             raise ValueError("fork_tree: answer_format direct or dfs_dead")
+        if self.dead_end_absorbing and not self.dead_end_terminals:
+            raise ValueError("dead_end_absorbing needs dead_end_terminals: it continues the dead ends' \"> ⊥\"")
+        if self.proposal:
+            needs = [n for bad, n in ((not self.uniform_shape, "uniform_shape"),
+                                      (not self.dead_end_terminals, "dead_end_terminals"),
+                                      (not self.dead_end_absorbing, "dead_end_absorbing"),
+                                      (not self.target_self_loops, "target_self_loops"),
+                                      (self.branching.support != [2], "branching 2"),
+                                      (self.answer_format != "direct", "answer_format direct"),
+                                      (self.syntax != "arrow", "syntax arrow"),
+                                      (self.dead_end_shorter, "no dead_end_shorter"),
+                                      (self.fork_tree, "no fork_tree")) if bad]
+            if needs:
+                raise ValueError("proposal needs " + ", ".join(needs))
         if self.answer_format == "dfs_dead" and self.syntax != "arrow":
             raise ValueError("answer_format 'dfs_dead' needs syntax 'arrow'")
         if not isinstance(self.target_self_loops, bool):
@@ -440,7 +478,8 @@ class TaskConfig:
         for f in dataclasses.fields(self):
             v = getattr(self, f.name)
             if f.name in ("terminal_edges", "absorbing_terminals", "stride_mix", "uniform_shape",
-                          "target_self_loops", "dead_end_shorter", "dead_end_terminals", "fork_tree") and not v:
+                          "target_self_loops", "dead_end_shorter", "dead_end_terminals", "fork_tree",
+                          "dead_end_absorbing", "proposal") and not v:
                 continue  # left out when off: the configs (and fingerprints) of existing data are unchanged
             out[f.name] = v.spec if isinstance(v, Dist) else v
         return out

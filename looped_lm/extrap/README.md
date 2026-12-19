@@ -105,6 +105,9 @@ four nodes; S-TF snapped and chain of thought):
   - **Hypothesis (untested):** viability and confidence compete in one softmax.
   - **The thread is closed:** a single blended state did not learn to keep the alternatives while
     committing to a line.
+- **Bounded latent reasoning, stage A** (`docs/Bounded_Latent_Reasoning_plan.md`): the walker, a
+  hard-handoff loop walking the branch a proposal names to the target or to an absorbing ⊥. Planned,
+  not run.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -123,6 +126,7 @@ extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the p
 extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
 extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading; --interventions (swap, scale, restrict); --lookup (the lookup asymmetry, the position swap): python -m looped_lm.extrap.offset_diag
 extrap/head_slots.py    fork-tree S runs: per head of the lookup layer, which candidate it commits to, the coverage by width; --verdict (heads as slots): python -m looped_lm.extrap.head_slots
+extrap/walker.py        proposal runs (stage A of docs/Bounded_Latent_Reasoning_plan.md): per-hop accuracy, halting outcome, the gate: python -m looped_lm.extrap.walker
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3063,8 +3067,8 @@ U and R.**
   samples still uncommitted (r ∈ [0.1, 0.9]), and uncommitted at every hop so far; for the paired
   runs, the fraction of pairs on opposite branches (one r below 0.1, the other above 0.9).
   - The per-hop fraction, from this run's r histograms (bins of 0.05; U, main): at α = 0.5, 0.80–0.82
-    at k = 3, 0.18–0.22 at k = 4, 0.04–0.06 at k = 5, at most 0.01 at k = 6–7. At α = 0.3 and 0.7,
-    0.06–0.11 at k = 3 and at most 0.02 after. R is the same within 0.01.
+    at k = 3, 0.18–0.22 at k = 4, 0.04–0.06 at k = 5, 0.0095–0.015 at k = 6 and at most 0.007 at
+    k = 7. At α = 0.3 and 0.7, 0.06–0.11 at k = 3 and at most 0.02 after. R is the same within 0.01.
   - The other two need the per-sample pairs: they come with the sweep rerun (below).
 - **Reading: amplification to commitment.** The map pushes every sample's share away from balance,
   and within two hops nearly every sample has committed to one branch.
@@ -3944,6 +3948,83 @@ pushes the forking parent's children toward zero, and the snap then drops them.
 **The thread is closed here.** A single blended state did not learn to keep the alternatives while
 committing to a line. No further diagnostics on it.
 
+## Bounded latent reasoning, stage A: the walker (planned, not run)
+
+The first stage of the plan in `docs/Bounded_Latent_Reasoning_plan.md` (the reference: the stages,
+the criteria). Stage A trains the walker that stages B and C freeze: a hard-handoff loop that walks
+one named branch from a fork to its end, the target or a dead end, and settles there. Only what
+stage A needs is built; the outer state, the feedback head, the gate and the keys are not.
+
+### The task: proposals (`--proposal`, `--absorbing_dead_end`)
+
+- **The prompt names the branch:** each query is "Q: x try c ?", c one of x's two children (`try`
+  is a new token after the strides, id 2069; the vocabulary is 2,070 tokens, every earlier id
+  unchanged). The walk starts at c; the answer is where it ends, the target t or ⊥.
+- **Absorbing ⊥:** one edge "⊥ > ⊥" per sample, so a walk that reaches ⊥ stays there, as a target
+  stays on its self-loop. The hard decoder (`frozen.walk_ids`) then decodes to ⊥ as well as the node
+  names; runs without the flag decode as before.
+- **Depth is counted from c:** the walk depth h is the hops from c to t (a path branch of h + 1
+  nodes) or to ⊥ (a dead end of h nodes and its "> ⊥"). So h = 1 is a genuine hop, with a fork at
+  x, from the first stage on.
+- **The shapes:** every component has two branches from its source. Each query draws its side with
+  probability 1/2 (c heads the target's branch: success; or the dead end: failure); the other
+  branch's walk depth is uniform over 1 … 4, independent of the side, so the lengths don't tell
+  the outcome (`dead_end_shorter` is off). One h per sample; distractors drawn the same way;
+  target-less padding has two dead ends.
+- **The walk:** iteration 1 reads c, iterations 2 … h + 1 make the h hops (the last into t or ⊥),
+  iteration h + 2 confirms (t > t, ⊥ > ⊥). The per-iteration targets are c, …, the terminal, then
+  the terminal again; `outcome` per query says which side.
+
+### Runs
+
+- **The model:** prelude 1, core 2, coda 1, width 256, 4 heads, about 4.86 M parameters, from the
+  phase 1 weights `extrap_p1_s{0,1,2}` (the embedding grows by 11 rows: ⊥ and the tail up to `try`).
+- **The data:** 160 edges (h up to 12 with the other branch at most 4), 8 targets, 4 queries, batch
+  128, learning rate 3e-4, edge isolation with the target list isolated, target self-loops.
+- **Training:** the hard handoff, teacher-forced, with supervision at every iteration (walk weight
+  0.5). Stages 2, 3, 4 (depths 1 … D_s each), counts D_s + 2 … 2 D_s + 2 (`--n_offset 2`: halting
+  takes h + 2 iterations), stage threshold 0.98, at most 30,000 steps per stage.
+- **Expected:** 2,000–10,000 steps at about 110 ms: 5–20 minutes per run (H on single chains took
+  2,000 steps; H-TF on these graphs walked right after a right first hop, 0.995–1.000). The bench
+  first.
+
+### The gate, set before results (`walker.py`)
+
+On the held-out sets of h = 1 … 4 (split eval, 2,000 samples each), query 0 (all queries reported):
+- **Per-hop accuracy:** the true node handed over at every iteration; each hop k = 1 … h + 1 (pooled
+  over the sides) and the two confirmation hops (t > t, ⊥ > ⊥) apart. With the hard handoff this is
+  also each hop's accuracy on the model's own walk where the hop before was right.
+- **Halting outcome:** on its own walk, to the largest training count (10): stop at the first k ≥ 2
+  that repeats k − 1. A listed target is success, ⊥ failure, anything else or no fixed point
+  unresolved. Correct: stopped on the true target (success side) or on ⊥ (failure side).
+- **Passes** if every hop cell ≥ 0.98 and halting is correct in ≥ 0.98 on each side at each h, in 3 of
+  3 seeds.
+- **Fallback, set before results:** if every hop passes except the ⊥ > ⊥ confirmation, no retraining;
+  it is reported, and decoding ⊥ is terminal by rule (halting under that rule must pass).
+- Reported, not gated: the hops after h + 2, halting at 40 iterations, the grid to h = 12.
+
+### Commands
+
+```bash
+A="--stages 2,3,4 --edges 160 --num_targets 8 --num_queries 4 --branching 2 --proposal true \
+   --absorbing_dead_end true --dead_end_terminals true --self_loops true --edge_isolation true \
+   --isolate_targets true --frozen_context true --handoff hard --walk_supervision true \
+   --n_offset 2 --threshold 0.98"
+# 0. bench (writes nothing)
+sbatch -p "${PART:-l40s}" -J extrap_blrA_bench --time=00:30:00 slurm/extrap.sbatch train_extrap $A \
+    --run_name blrA_bench --bench_steps 200
+# 1. the 3 runs
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrA_s$s --time=06:00:00 slurm/extrap.sbatch train_extrap $A \
+        --run_name blrA_s$s --seed $s --init_from checkpoints/looped_lm/extrap_p1_s$s/ckpt_latest.pt
+done
+# 2. the gate, once all three have result.json
+sbatch -p "${PART:-l40s}" -J extrap_blrA_gate --time=01:00:00 slurm/extrap.sbatch walker \
+    --runs checkpoints/extrap/blrA_s0 checkpoints/extrap/blrA_s1 checkpoints/extrap/blrA_s2 \
+    --out checkpoints/extrap/walker_gate.json
+python -m looped_lm.extrap.walker --out checkpoints/extrap/walker_gate.json --report
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -4395,3 +4476,16 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       commitment per parent against per candidate on known shares; the readout by role, the ratio
       (0.5 under probability flow, 1.0 uniform, on both sides) and the reading at its lines (0.4,
       0.6, 0.9, 1.1; coverage 1.8); the CLI and the report.
+- **Proposals (stage A):**
+  - the generator: `try` after the strides (STRIDE_VOCAB unchanged), 518 tokens with 160 edges at
+    every h, one "⊥ > ⊥", "Q: x try c ?" with c a child of x, the walk from c reaching its terminal
+    in exactly h hops and staying, the answer and the outcome, both sides and other-branch depths
+    1 … 4, refused configs;
+  - the batch (walk, target, outcome, no frontier); `walk_ids` with and without ⊥; the hard handoff
+    handing over ⊥ only with `dead_end`;
+  - `walker.halt_outcome` on scripted walks (success, a wrong target, failure, other, none; ⊥
+    terminal by rule) and the halting summary;
+  - a tiny proposal run from a branching-1 checkpoint (11 new embedding rows) trains and writes its
+    grid; its own walk reproduced exactly with its own decoded nodes handed over as the teacher;
+    `walker.py`'s summaries, CLI and report; the gate at 0.98, the fallback and the fail cases;
+    refused configs and runs.

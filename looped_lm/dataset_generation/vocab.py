@@ -14,6 +14,10 @@ STRIDE_VOCAB (2,069 tokens) appends the stride tokens ">1" ... ">8" (ids 2061 ..
 terminals, for absorbing terminal edges and strided dfs_term answers (dataset README, "Strides"):
 ">k x" says that x is k hops ahead of the node written before. ">1" means the same as ">" (one hop)
 but is a different token. TERM_VOCAB and its fingerprint are unchanged.
+
+PROPOSE_VOCAB (2,070 tokens) appends one token after the strides, "try" (PROPOSE, id 2069), for the
+proposal prompts "Q: x try c ?" (TaskConfig.proposal: the query names the child of x the walk
+starts from). STRIDE_VOCAB and every id before it are unchanged.
 """
 import hashlib
 import json
@@ -28,6 +32,8 @@ MAX_STRIDE = 8
 STRIDES = [f">{k}" for k in range(1, MAX_STRIDE + 1)]
 STRIDE_BASE = TARGET_END + 1  # 2061: the id of ">1"; ">k" is STRIDE_BASE + k - 1
 STRIDE_TOKENS = tuple(range(STRIDE_BASE, STRIDE_BASE + MAX_STRIDE))
+PROPOSE_NAME = "try"
+PROPOSE = STRIDE_BASE + MAX_STRIDE  # 2069: the proposal token, after the strides
 
 
 def stride_token(k: int) -> int:
@@ -47,18 +53,22 @@ def hops(step: int) -> int:
 
 
 class Vocab:
-    def __init__(self, node_pool: int = NODE_POOL, terminals: bool = False, strides: bool = False):
+    def __init__(self, node_pool: int = NODE_POOL, terminals: bool = False, strides: bool = False,
+                 propose: bool = False):
         if node_pool < 1:
             raise ValueError(f"node_pool must be positive, got {node_pool}")
         if terminals and node_pool != NODE_POOL:
             raise ValueError("the terminal tokens follow the full pool of node names")
         if strides and not terminals:
             raise ValueError("the stride tokens follow the terminal tokens")
+        if propose and not strides:
+            raise ValueError("the proposal token follows the stride tokens")
         self.node_pool = int(node_pool)
         self.terminals = bool(terminals)
         self.strides = bool(strides)
+        self.propose = bool(propose)
         self.tokens: List[str] = (SPECIALS + [f"n{i}" for i in range(self.node_pool)] + (TERMINALS if terminals else [])
-                                  + (STRIDES if strides else []))
+                                  + (STRIDES if strides else []) + ([PROPOSE_NAME] if propose else []))
         self.ids = {t: i for i, t in enumerate(self.tokens)}
 
     @property
@@ -114,6 +124,8 @@ class Vocab:
             out["terminals"] = TERMINALS
         if self.strides:
             out["strides"] = STRIDES
+        if self.propose:
+            out["propose"] = [PROPOSE_NAME]
         out["tokens"] = self.tokens
         return out
 
@@ -128,7 +140,8 @@ class Vocab:
     def load(cls, path: str) -> "Vocab":
         with open(path) as f:
             data = json.load(f)
-        vocab = cls(data["node_pool"], terminals=bool(data.get("terminals")), strides=bool(data.get("strides")))
+        vocab = cls(data["node_pool"], terminals=bool(data.get("terminals")), strides=bool(data.get("strides")),
+                    propose=bool(data.get("propose")))
         if data["tokens"] != vocab.tokens:
             raise ValueError(f"{path} does not match the vocabulary of this code version")
         return vocab
@@ -137,11 +150,15 @@ class Vocab:
 VOCAB = Vocab()
 TERM_VOCAB = Vocab(terminals=True)
 STRIDE_VOCAB = Vocab(terminals=True, strides=True)
+PROPOSE_VOCAB = Vocab(terminals=True, strides=True, propose=True)
 
 
-def vocab_for(terminal_edges: bool, absorbing_terminals: bool = False) -> Vocab:
-    """The vocabulary a set or stream needs: STRIDE_VOCAB with absorbing terminal edges (the
-    configurations of strided answers), TERM_VOCAB with terminal edges, VOCAB otherwise."""
+def vocab_for(terminal_edges: bool, absorbing_terminals: bool = False, proposal: bool = False) -> Vocab:
+    """The vocabulary a set or stream needs: PROPOSE_VOCAB with proposal prompts, STRIDE_VOCAB with
+    absorbing terminal edges (the configurations of strided answers), TERM_VOCAB with terminal
+    edges, VOCAB otherwise."""
+    if proposal:
+        return PROPOSE_VOCAB
     if absorbing_terminals:
         return STRIDE_VOCAB
     return TERM_VOCAB if terminal_edges else VOCAB

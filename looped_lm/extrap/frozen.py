@@ -19,7 +19,9 @@ core input is the injection W [v ; e] (e: the prelude's output at the query), wi
 - hard: the embedding of one node: the true current node walk[k - 1] when a teacher (the batch's
   walk) is given (training with teacher forcing), else the argmax of head(h_k) over the node tokens,
   in training too without teacher forcing. The argmax is discrete, so no gradient reaches earlier
-  iterations through it; the embedding row handed over still trains, as the teacher's does.
+  iterations through it; the embedding row handed over still trains, as the teacher's does. With
+  dead_end (runs with the edge "⊥ > ⊥", absorbing_dead_end) the argmax is over the node tokens and
+  ⊥ (walk_ids), so a walk can reach ⊥ and stay there.
 v is rescaled to the RMS of the query's own s_1, with no gradient through that scale, so that the
 core sees the same scale at every iteration (for every handoff, latent included).
 
@@ -34,11 +36,12 @@ import math
 import torch
 import torch.nn.functional as F
 
-from ..dataset_generation.vocab import VOCAB
+from ..dataset_generation.vocab import DEAD_END, VOCAB
 from ..model.layers import apply_rotary_pos_emb
 
 HANDOFFS = ("latent", "soft", "hard")
 _NODE_IDS = {}
+_WALK_IDS = {}
 
 
 def node_ids(vocab_size: int, device) -> torch.Tensor:
@@ -47,6 +50,19 @@ def node_ids(vocab_size: int, device) -> torch.Tensor:
     if key not in _NODE_IDS:
         _NODE_IDS[key] = torch.tensor([i for i in range(vocab_size) if VOCAB.is_node(i)], device=device)
     return _NODE_IDS[key]
+
+
+def walk_ids(vocab_size: int, device, dead_end: bool = False) -> torch.Tensor:
+    """The tokens the hard handoff decodes to: the node names (node_ids), and ⊥ after them with
+    dead_end (the vocabulary must hold it)."""
+    if not dead_end:
+        return node_ids(vocab_size, device)
+    if DEAD_END >= vocab_size:
+        raise ValueError(f"dead_end: the vocabulary of {vocab_size} tokens has no ⊥ ({DEAD_END})")
+    key = (vocab_size, str(device))
+    if key not in _WALK_IDS:
+        _WALK_IDS[key] = torch.cat([node_ids(vocab_size, device), torch.tensor([DEAD_END], device=device)])
+    return _WALK_IDS[key]
 
 
 def query_positions(pos: torch.Tensor) -> torch.Tensor:
@@ -143,13 +159,14 @@ def frontier_weights(front: torch.Tensor, alpha: torch.Tensor = None, start: int
 
 
 def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1, snap: float = None,
-                   weights=None):
+                   weights=None, dead_end: bool = False):
     """v for the iteration after k (module docstring), rescaled to `scale` (the RMS of s_1, [B, Q, 1],
     no gradient). s: the state s_k [B, Q, W]; h: the readout h_k; teacher: the batch's walk [B, Q, P]
     (hard handoff in training), its frontier [B, Q, P, F] (soft handoff in training, the frontier
     teacher: the mean of the embeddings of F_{k-1}'s nodes, -1 slots left out; with weights [B, Q, P,
     F], from frontier_weights, their weighted sum) or None. snap (soft handoff without a teacher; a
-    diagnostic): the even mix of snap_support(h, snap)."""
+    diagnostic): the even mix of snap_support(h, snap). dead_end (hard handoff): the argmax over
+    walk_ids, ⊥ included."""
     if handoff == "latent":
         v = s
     elif handoff in ("soft", "hard"):
@@ -168,12 +185,12 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1, s
         elif handoff == "soft" and snap is not None:
             sel = snap_support(model, h, snap).to(s.dtype)
             v = (sel @ model.embed.weight[ids].to(s.dtype)) / sel.sum(-1, keepdim=True)
-        else:
+        elif handoff == "soft":
             logits = model.head(h)[..., ids].float()
-            if handoff == "soft":
-                v = torch.softmax(logits, dim=-1).to(s.dtype) @ model.embed.weight[ids].to(s.dtype)
-            else:
-                v = model.embed(ids[logits.argmax(-1)])
+            v = torch.softmax(logits, dim=-1).to(s.dtype) @ model.embed.weight[ids].to(s.dtype)
+        else:
+            wids = walk_ids(model.config.vocab_size, s.device, dead_end)
+            v = model.embed(wids[model.head(h)[..., wids].float().argmax(-1)])
     else:
         raise ValueError(f"handoff must be one of {HANDOFFS}, got {handoff!r}")
     return (v.float() * (scale.detach() / rms(v))).to(s.dtype)
@@ -181,14 +198,15 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1, s
 
 def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, readout=None, attn_mask=None,
                    handoff: str = "latent", teacher=None, keep: dict = None, inject_perm=None,
-                   snap: float = None, probe: dict = None, teacher_weights=None) -> torch.Tensor:
+                   snap: float = None, probe: dict = None, teacher_weights=None, dead_end: bool = False) -> torch.Tensor:
     """n iterations with frozen context (module docstring); readout(k, h_k) after every iteration
     k = 1 ... n, h_k [B, Q, W] the final-norm hidden states at the query positions (pos [B, Q]).
     Returns h_n. keep: a dict that receives the kept keys and values ("core", "coda": per layer)
     and the query states ("states": s_1 ... s_n). inject_perm [B] (a diagnostic, handoff_diag.py):
     from iteration 2 on, sample i's queries are injected with sample inject_perm[i]'s e; the context
     and the handoff stay sample i's own. snap, probe: diagnostics (module docstring). teacher_weights
-    (soft handoff with a frontier teacher): the frontier's weights (frontier_weights), else even."""
+    (soft handoff with a frontier teacher): the frontier's weights (frontier_weights), else even.
+    dead_end (hard handoff): the argmax handed over may be ⊥ (walk_ids)."""
     c = model.config
     if c.positions != "rope":
         raise ValueError("frozen context supports rotary positions only")
@@ -198,6 +216,8 @@ def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, reado
         raise ValueError("snap needs the soft handoff without a teacher")
     if teacher_weights is not None and (handoff != "soft" or teacher is None):
         raise ValueError("teacher_weights need the soft handoff with a frontier teacher")
+    if dead_end and handoff != "hard":
+        raise ValueError("dead_end needs the hard handoff")
     if n < 1 or (n > 1 and not model.core):
         raise ValueError(f"n = {n}: must be >= 1, and > 1 needs core layers")
     B, S = tokens.shape
@@ -224,7 +244,7 @@ def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, reado
             e_q = e_q[inject_perm]
         scale = rms(s).detach()
         for k in range(2, n + 1):
-            v = handoff_vector(model, handoff, s, h, scale, teacher, k - 1, snap, teacher_weights)
+            v = handoff_vector(model, handoff, s, h, scale, teacher, k - 1, snap, teacher_weights, dead_end)
             x = model.inject_input(v, e_q)
             probs = None
             if probe is not None and probe.get("k") == k:

@@ -24,6 +24,10 @@ included); the targets keep their self-loops. stride_mix: the step tokens of dfs
 drawn with a generator of their own (stride_rng), so the graphs and queries don't depend on it.
 fork_tree (with dead_end_shorter): every component a fork tree (fork_tree.py), its edges shuffled
 with the others; dfs_dead answers are then its depth-first trace (formats.dfs_dead_tree).
+dead_end_absorbing: one edge "⊥ > ⊥", placed like the self-loops. proposal (config.py): every
+component two branches from its source, the query "Q: x try c ?" naming one child c, the answer
+where the walk from c ends (t or ⊥); each query's metadata adds proposed (c), proposed_branch,
+outcome (success | failure), terminal and walk (c ... the terminal: h + 1 nodes).
 See README.md.
 """
 import dataclasses
@@ -31,10 +35,11 @@ from typing import Any, List, Optional
 
 import numpy as np
 
-from .config import TaskConfig
+from .config import PROPOSAL_OTHER, TaskConfig
 from . import fork_tree
 from .formats import ROLE_END, ROLE_FINAL, ROLE_OTHER, ROLE_STRIDE, answer_tokens, dfs_dead_tree
-from .vocab import ARROW, ASK, BOS, DEAD_END, EOS, QUERY, SEP, STRIDE_VOCAB, TARGET_END, TARGETS, VOCAB, Vocab
+from .vocab import (ARROW, ASK, BOS, DEAD_END, EOS, PROPOSE, PROPOSE_VOCAB, QUERY, SEP, TARGET_END, TARGETS, VOCAB,
+                    Vocab)
 
 # Seed namespaces: the same seed number gives unrelated samples in different splits
 SPLITS = {"train": 0, "eval": 1, "debug": 2}
@@ -55,6 +60,7 @@ class Component:
     dead_term: int = 0        # 1: "x > ⊥" after every branch end that is not the target (dead_end_terminals)
     tree: Optional[Any] = None  # fork_tree.Tree (fork_tree): branches are then its leaves' routes from the source
     names: Optional[List[int]] = None  # fork_tree: per tree node, its token id
+    proposed: Optional[int] = None  # proposal: index into branches of the branch the query names
 
     @property
     def num_edges(self) -> int:
@@ -93,7 +99,7 @@ class Sample:
     def __len__(self):
         return len(self.tokens)
 
-    def text(self, vocab: Vocab = STRIDE_VOCAB, pretty: bool = True) -> str:
+    def text(self, vocab: Vocab = PROPOSE_VOCAB, pretty: bool = True) -> str:
         return vocab.to_text(self.tokens, pretty=pretty)
 
 
@@ -277,6 +283,8 @@ def _components_uniform(config: TaskConfig, rngs: dict, total_edges: Optional[in
     rng, t = rngs["shapes"], config.term
     if config.dead_end_shorter:
         return _components_dead_ends(config, rngs, total_edges)
+    if config.proposal:
+        return _components_proposal(config, rngs, total_edges)
     d, b = config.depth.sample(rng), config.branching.sample(rng)
     q = config.num_queries.sample(rng)
     num_targets = config.num_targets.sample(rng)
@@ -298,6 +306,52 @@ def _components_uniform(config: TaskConfig, rngs: dict, total_edges: Optional[in
         remaining -= size
     if remaining > 0:
         comps.append(_filler(remaining, config, rngs["pad"]))
+    return comps
+
+
+def _components_proposal(config: TaskConfig, rngs: dict, total_edges: Optional[int]) -> List[Component]:
+    """proposal (config.py): one walk depth h per sample; every component has two branches from its
+    source, the named one of walk depth h and the other of walk depth h' (PROPOSAL_OTHER). A branch
+    of walk depth w ending at the target has w + 1 nodes; a dead end, w nodes and its "> ⊥". Each
+    component with a target draws its side: the named branch is the target's (success) or the
+    dead end (failure). Queries, then distractors (num_targets - num_queries; drawn the same way,
+    their side never asked), then target-less padding (two dead ends, of walk depths h and h') while
+    it fits, then the filler with the remainder."""
+    rng = rngs["shapes"]
+    h = config.depth.sample(rng)
+    q = config.num_queries.sample(rng)
+    num_targets = config.num_targets.sample(rng)
+    lo, hi = PROPOSAL_OTHER
+
+    def comp(kind: str, r: np.random.Generator) -> Component:
+        other = int(r.integers(lo, hi + 1))
+        if kind == "padding":
+            return Component(kind, h, 2, None, drawn_branching=2, lengths=[h, other], dead_term=1)
+        success = bool(r.integers(2))
+        walk_path, walk_dead = (h, other) if success else (other, h)
+        return Component(kind, h, 2, 0, drawn_branching=2, lengths=[walk_path + 1, walk_dead], dead_term=1,
+                         proposed=0 if success else 1)
+    comps = [comp("query", rng) for _ in range(q)]
+    comps += [comp("distractor", rngs["trim"]) for _ in range(num_targets - q)]
+    target = config.total_edges.sample(rng) if config.total_edges is not None else None
+    if total_edges is not None:
+        target = total_edges
+    if target is None:
+        return comps
+    remaining = target - config.extra_edges - sum(c.num_edges for c in comps)
+    assert remaining >= 0, f"{target - remaining} edges needed, more than {target}; TaskConfig should have refused this"
+    failures = 0
+    while remaining > 0:
+        c = comp("padding", rngs["pad"])
+        if _fits(c.num_edges, remaining, 1):
+            comps.append(c)
+            remaining -= c.num_edges
+            failures = 0
+            continue
+        failures += 1
+        if failures >= PADDING_ATTEMPTS:
+            comps.append(_filler(remaining, config, rngs["pad"]))
+            remaining = 0
     return comps
 
 
@@ -408,6 +462,8 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
             branch_edges.append(seq[::-1] if config.edge_order == "reverse" else seq)
     if config.absorbing_terminals:  # one sequence each, ordered among the others like a branch
         branch_edges += [[(DEAD_END, DEAD_END)], [(TARGET_END, TARGET_END)]]
+    if config.dead_end_absorbing:  # "⊥ > ⊥", likewise
+        branch_edges.append([(DEAD_END, DEAD_END)])
     if config.target_self_loops:  # "t > t" per target, likewise
         branch_edges += [[(c.branches[c.target_branch][-1],) * 2] for c in comps if c.target_branch is not None]
     if config.edge_order == "random":
@@ -431,6 +487,8 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
         order = sorted(range(c.branching), key=lambda k: edge_pos[(c.source, c.branches[k][0])])
         if c.target_branch is not None:
             c.target_branch = order.index(c.target_branch)
+        if c.proposed is not None:
+            c.proposed = order.index(c.proposed)
         c.branches = [c.branches[k] for k in order]
 
     targets = [c.branches[c.target_branch][-1] for c in comps if c.target_branch is not None]
@@ -470,8 +528,14 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
     queries = []
     for qi, c in enumerate(queried):
         prompt_pos = len(toks)
-        emit([QUERY, c.source] if pair else [QUERY, c.source, ASK], q=qi, d=c.depth, b=c.branching)
-        if c.tree is not None and config.answer_format == "dfs_dead":
+        if config.proposal:
+            emit([QUERY, c.source, PROPOSE, c.branches[c.proposed][0], ASK], q=qi, d=c.depth, b=c.branching)
+        else:
+            emit([QUERY, c.source] if pair else [QUERY, c.source, ASK], q=qi, d=c.depth, b=c.branching)
+        if config.proposal:  # where the walk from the named child ends
+            success = c.proposed == c.target_branch
+            ids, rls = [c.branches[c.target_branch][-1] if success else DEAD_END], [ROLE_FINAL]
+        elif c.tree is not None and config.answer_format == "dfs_dead":
             kids = {}
             for i, par in enumerate(c.tree.parents[1:], 1):
                 kids.setdefault(c.names[par], []).append(c.names[i])
@@ -489,6 +553,10 @@ def make_sample(config: TaskConfig, seed: int, index: int, split: str = "train",
                 "branching": c.branching, "branch_order": [br[0] for br in c.branches]}
         if config.dead_end_shorter or config.dead_end_terminals:  # (only there: older samples' metadata unchanged)
             meta.update(branches=[list(br) for br in c.branches], target_branch=c.target_branch)
+        if config.proposal:
+            br, success = c.branches[c.proposed], c.proposed == c.target_branch
+            meta.update(proposed=br[0], proposed_branch=c.proposed, outcome="success" if success else "failure",
+                        terminal=ids[0], walk=list(br) + ([] if success else [DEAD_END]))
         queries.append(dict(meta, prompt_pos=prompt_pos, answer_start=answer_start, answer_end=answer_end))
 
     distractors = [{"depth": c.depth, "drawn_branching": c.drawn_branching or c.branching, "branching": c.branching}

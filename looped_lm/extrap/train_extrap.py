@@ -18,6 +18,11 @@
     ... --handoff soft --eval_snap 0.1   (the checks and the grid hand over the snapped support: the even
         mix of the nodes at probability >= 0.1, frozen.snap_support; training unchanged; the grid keeps
         the own soft handoff's numbers too)
+    ... --proposal true --absorbing_dead_end true --branching 2 --dead_end_terminals true --self_loops true
+        --frozen_context true --handoff hard --walk_supervision true --n_offset 2
+        (docs/Bounded_Latent_Reasoning_plan.md, stage A: each query "Q: x try c ?" names a child c of x,
+        the walk runs from c to the target or to ⊥, which "⊥ > ⊥" holds; the depth is the walk depth from
+        c; the hard handoff decodes to ⊥ too; halting and the gate: walker.py)
 
 Curriculum: stages of maximum depth D_s (--stages, e.g. 1,2,3,4); in a stage each sample's depth
 is uniform over 1 ... D_s, and each step's iteration count n uniform over D_s + n_offset ...
@@ -100,6 +105,8 @@ class ExtrapTrainConfig:
     dead_end_shorter: bool = False       # dead ends of lengths 1 ... d - 1 (branching 1 at d = 1; data.py)
     dead_end_terminals: bool = False     # "x > ⊥" after every dead end (the vocabulary gains ⊥)
     fork_tree: bool = False              # forks along the path, decoy forks in the dead ends (fork_tree.py)
+    proposal: bool = False               # "Q: x try c ?": the walk from the named child c to t or ⊥ (data.py)
+    absorbing_dead_end: bool = False     # the edge "⊥ > ⊥"; the hard handoff then decodes to ⊥ too
     edge_order: str = "random"           # random | reverse (each chain's edges after their successors)
     self_loops: bool = False             # an edge "t > t" on every target, counted in the edges
     n_ratio: float = 2.0                 # training counts D_s + n_offset ... round(n_ratio * D_s) + n_offset
@@ -162,7 +169,8 @@ class ExtrapTrainConfig:
         return ExtrapData(edges=self.edges, num_targets=self.num_targets, num_queries=self.num_queries,
                           branching=self.branching, edge_order=self.edge_order, self_loops=self.self_loops,
                           answer_format=self.answer_format, dead_end_shorter=self.dead_end_shorter,
-                          dead_end_terminals=self.dead_end_terminals, fork_tree=self.fork_tree)
+                          dead_end_terminals=self.dead_end_terminals, fork_tree=self.fork_tree,
+                          proposal=self.proposal, absorbing_dead_end=self.absorbing_dead_end)
 
     @property
     def cot(self) -> bool:
@@ -243,8 +251,8 @@ class ExtrapTrainConfig:
                 raise ValueError("walk_target frontier needs walk_supervision true")
             return
         problems = [s for bad, s in ((self.n_offset < 1, "n_offset >= 1"), (self.bptt != "full", "bptt full"),
-                                     (self.branching != 1 and not self.dead_end_shorter,
-                                      "branching 1 or dead_end_shorter"),
+                                     (self.branching != 1 and not self.dead_end_shorter and not self.proposal,
+                                      "branching 1, dead_end_shorter or proposal"),
                                      (not 0 < self.walk_weight <= 1, "0 < walk_weight <= 1")) if bad]
         if problems:
             raise ValueError("walk_supervision needs " + ", ".join(problems))
@@ -273,6 +281,33 @@ class ExtrapTrainConfig:
                                       "walk_supervision true (handoff hard)")) if bad]
         if problems:
             raise ValueError("frozen_context needs " + ", ".join(problems))
+
+    def check_proposal(self) -> None:
+        """absorbing_dead_end needs dead_end_terminals; proposal needs absorbing_dead_end, branching 2,
+        dead_end_terminals, self_loops, no dead_end_shorter or fork_tree, frozen context with the hard
+        handoff and walk supervision on the path (the walk from c), and the direct answer."""
+        if self.absorbing_dead_end and not self.dead_end_terminals:
+            raise ValueError("absorbing_dead_end needs dead_end_terminals")
+        if not self.proposal:
+            return
+        problems = [s for bad, s in ((not self.absorbing_dead_end, "absorbing_dead_end true"),
+                                     (self.branching != 2, "branching 2"),
+                                     (not self.dead_end_terminals, "dead_end_terminals true"),
+                                     (not self.self_loops, "self_loops true"),
+                                     (self.dead_end_shorter, "dead_end_shorter false"),
+                                     (self.fork_tree, "fork_tree false"),
+                                     (not self.frozen_context or self.handoff != "hard",
+                                      "frozen_context true and handoff hard"),
+                                     (not self.walk_supervision or self.walk_target != "path",
+                                      "walk_supervision true, walk_target path"),
+                                     (self.answer_format != "direct", "answer_format direct")) if bad]
+        if problems:
+            raise ValueError("proposal needs " + ", ".join(problems))
+
+    @property
+    def dead_end(self) -> bool:
+        """Whether the hard handoff decodes to ⊥ too (absorbing_dead_end with the hard handoff)."""
+        return self.absorbing_dead_end and self.frozen == "hard"
 
     @property
     def frozen(self):
@@ -316,7 +351,7 @@ def answer_loss(model, batch: dict, n: int, grad_last=None, isolate: bool = Fals
 
 
 def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float = 0.5, frozen: str = None,
-              teacher_forcing: bool = True, walk_target: str = "path"):
+              teacher_forcing: bool = True, walk_target: str = "path", dead_end: bool = False):
     """(loss, first-query correct [B], {"final": answer loss, "walk": mean per-iteration loss}) after n
     iterations, with the coda and head read after every iteration k = 1 ... n at every query's
     position: the per-iteration target is the current node a_{k-1} of the query's path (x at k = 1,
@@ -330,7 +365,8 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
     vocabulary, its floor the labels' entropy), and the soft handoff is handed the frontier's even mix
     (frozen.handoff_vector). With batch["alpha"] [B, Q] (graded_alpha): the handoff weighs the frontier
     alpha (path) / 1 - alpha (dead end) from F_1 on, the targets from F_2 on (frozen.frontier_weights:
-    the readout of F_1 is handed {x}, where alpha is not observable, and keeps the even target)."""
+    the readout of F_1 is handed {x}, where alpha is not observable, and keeps the even target).
+    dead_end: the hard handoff's argmax may be ⊥ (frozen.walk_ids; without teacher forcing)."""
     tok, pos, walk = batch["tokens"], batch["pos"], batch["walk"]
     rows = torch.arange(len(tok), device=tok.device)[:, None]
     P = walk.shape[-1]
@@ -353,7 +389,7 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
     if frozen:
         teacher = (walk if frozen == "hard" and teacher_forcing else front if frozen == "soft" else None)
         frozen_readout(model, tok, pos, n, readout, attention_mask(tok, isolate), frozen, teacher,
-                       teacher_weights=w_hand if frozen == "soft" else None)
+                       teacher_weights=w_hand if frozen == "soft" else None, dead_end=dead_end)
     else:
         model.readout_states(tok, n, readout, attention_mask(tok, isolate))
     logits = last["logits"]
@@ -364,12 +400,13 @@ def walk_loss(model, batch: dict, n: int, isolate: bool = False, weight: float =
 
 
 def check(model, sets: dict, max_depth: int, n_ratio: float, device, amp: bool, n_offset: int = 0,
-          isolate: bool = False, frozen: str = None, snap: float = None) -> dict:
+          isolate: bool = False, frozen: str = None, snap: float = None, dead_end: bool = False) -> dict:
     """The stage check: accuracy (first query) at every depth 1 ... max_depth and count 1 ... hi; value:
     the lowest over depths and the training counts lo ... hi; walk: the current-node accuracy at every
     depth and count (grid.accuracy_by_n; snap: with the snapped handoff)."""
     lo, hi = n_range(max_depth, n_ratio, n_offset)
-    r = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate, frozen=frozen, snap=snap)
+    r = {d: accuracy_by_n(model, sets[d], hi, device, amp, isolate=isolate, frozen=frozen, snap=snap,
+                          dead_end=dead_end)
          for d in range(1, max_depth + 1)}
     acc = {d: x["first"] for d, x in r.items()}
     per_depth = {d: min(a[lo - 1:hi]) for d, a in acc.items()}
@@ -500,6 +537,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     cfg.check_cot()
     cfg.check_frozen()
     cfg.check_graded()
+    cfg.check_proposal()
     alphas, save_at = cfg.alpha_range(), cfg.save_at()
     n_hi = cfg.counts(depths[-1])[1]
     if 3 * depths[-1] > data.max_depth() and not cfg.grid_depth_max:
@@ -586,7 +624,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                 loss, ok = cot_loss(model, batch, cfg.isolation)
             elif cfg.walk_supervision:
                 loss, ok, part = walk_loss(model, batch, n, cfg.isolation, cfg.walk_weight, cfg.frozen,
-                                           cfg.teacher_forcing, cfg.walk_target)
+                                           cfg.teacher_forcing, cfg.walk_target, cfg.dead_end)
                 parts.append(part)
             else:
                 loss, ok = answer_loss(model, batch, n, grad_last, cfg.isolation, cfg.frozen)
@@ -635,7 +673,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
                 save(os.path.join(cfg.run_dir, f"ckpt_stage{k}.pt"), weights_only=True)
         elif (step - state["stage_start"]) % cfg.check_interval == 0:
             c = check(model, sets, depths[k], cfg.n_ratio, device, amp, cfg.n_offset, cfg.isolation, cfg.frozen,
-                      cfg.eval_snap or None)
+                      cfg.eval_snap or None, cfg.dead_end)
             log({"step": step, "stage": k, "check/value": c["value"], "check/n_lo": c["n_lo"], "check/n_hi": c["n_hi"],
                  "check/per_depth": {str(d): v for d, v in c["per_depth"].items()},
                  "check/acc": {str(d): v for d, v in c["acc"].items()},
@@ -699,7 +737,7 @@ def parse_args(argv=None):
     cfg = ExtrapTrainConfig(**{f.name: a[f.name] for f in dataclasses.fields(ExtrapTrainConfig)})
     model_cfg = ModelConfig(**{f.name: a[f.name] for f in dataclasses.fields(ModelConfig)})
     cfg.stage_depths(), cfg.grad_last(), cfg.check_walk(), cfg.check_cot(), cfg.check_frozen()  # checks
-    cfg.check_graded(), cfg.save_at()
+    cfg.check_graded(), cfg.check_proposal(), cfg.save_at()
     return cfg, model_cfg
 
 

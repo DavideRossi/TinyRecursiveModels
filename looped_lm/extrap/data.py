@@ -27,6 +27,13 @@ sibling [B, Q, P] (path_siblings: the other child of each path node's parent; -1
 answer_format "dfs_dead" (chain of thought with backtracking): each answer is the generator's
 dfs_dead trace, every branch in edge order written to its end, a dead end as "b_1 > ... > b_l > ⊥
 <bt>", the target's branch as "a_1 > ... > t", then ";" (lm_pos / lm_tgt as path_sep's).
+
+Proposals (proposal, docs/Bounded_Latent_Reasoning_plan.md, stage A): each query "Q: x try c ?"
+names a child c of x (TaskConfig.proposal); the depth is the walk depth h from c, and the answer
+where the walk ends: the target t or ⊥ (absorbing_dead_end: the edge "⊥ > ⊥"; the vocabulary is
+PROPOSE_VOCAB's). walk [B, Q, P] is then c, ..., the terminal (t or ⊥), then the terminal again;
+outcome [B, Q] is 1 where the walk from c reaches the target (success), 0 where it ends in ⊥. No
+frontier (one branch is walked).
 """
 import dataclasses
 
@@ -36,7 +43,7 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from ..dataset_generation.config import TaskConfig
 from ..dataset_generation.generate import make_batch, make_sample
-from ..dataset_generation.vocab import DEAD_END, NODE_POOL, PAD
+from ..dataset_generation.vocab import DEAD_END, NODE_POOL, PAD, PROPOSE_VOCAB
 from ..diagnostics.edge_isolation import edge_mask, prompt_mask
 
 EVAL_SEED = 12345        # held-out sets: split "eval", this seed, stream = the depth, indices 0 ... N - 1
@@ -59,6 +66,8 @@ class ExtrapData:
     dead_end_shorter: bool = False    # dead ends of lengths 1 ... d - 1 (branching 1 at d = 1)
     dead_end_terminals: bool = False  # "x > ⊥" after every dead end
     fork_tree: bool = False           # forks along the path and decoy forks in the dead ends (fork_tree.py)
+    proposal: bool = False            # "Q: x try c ?": the walk from the named child c (module docstring)
+    absorbing_dead_end: bool = False  # the edge "⊥ > ⊥" (with dead_end_terminals)
 
     def __post_init__(self):
         if self.answer_format not in ANSWER_FORMATS:
@@ -70,8 +79,10 @@ class ExtrapData:
 
     @property
     def vocab_size(self) -> int:
-        """The model's vocabulary: VOCAB, and ⊥ with dead_end_terminals."""
+        """The model's vocabulary: VOCAB, and ⊥ with dead_end_terminals; PROPOSE_VOCAB with proposals."""
         from ..dataset_generation.vocab import VOCAB
+        if self.proposal:
+            return PROPOSE_VOCAB.size
         return VOCAB_SIZE_DEAD if self.dead_end_terminals else VOCAB.size
 
     def task(self, depth) -> TaskConfig:
@@ -83,16 +94,18 @@ class ExtrapData:
             depth=spec, branching=self.branching, total_edges=self.edges, edge_order=self.edge_order,
             answer_format=ANSWER_FORMATS[self.answer_format], pool_size=NODE_POOL, uniform_shape=True,
             target_self_loops=self.self_loops, dead_end_shorter=self.dead_end_shorter,
-            dead_end_terminals=self.dead_end_terminals, fork_tree=self.fork_tree))
+            dead_end_terminals=self.dead_end_terminals, fork_tree=self.fork_tree,
+            dead_end_absorbing=self.absorbing_dead_end, proposal=self.proposal))
 
     def max_depth(self) -> int:
-        """The deepest graphs the edge budget holds (T components of that depth, and T self-loops)."""
+        """The deepest graphs the edge budget holds (T components of that depth, the T self-loops and
+        "⊥ > ⊥")."""
         loops = self.num_targets if self.self_loops else 0
         if not (self.dead_end_shorter or self.dead_end_terminals):
             return (self.edges - loops) // (self.num_targets * self.branching)
         task = self.task(1)
         d = 0
-        while self.num_targets * task.component_edges(d + 1, self.branching) + loops <= self.edges:
+        while self.num_targets * task.component_edges(d + 1, self.branching) + task.extra_edges <= self.edges:
             d += 1
         return d
 
@@ -125,7 +138,9 @@ def encode(samples) -> dict:
     out = {"tokens": torch.from_numpy(tokens), "pos": torch.from_numpy(pos), "target": torch.from_numpy(target),
            "depth": torch.from_numpy(depth), "walk": torch.from_numpy(walk_nodes(samples)),
            "lm_pos": torch.from_numpy(lm_pos), "lm_tgt": torch.from_numpy(lm_tgt)}
-    if all("branches" in q for s in samples for q in s.queries):
+    if all("walk" in q for s in samples for q in s.queries):  # proposals: the walk from c, no frontier
+        out["outcome"] = torch.tensor([[q["outcome"] == "success" for q in s.queries] for s in samples])
+    elif all("branches" in q for s in samples for q in s.queries):
         out["frontier"], out["ell"] = (torch.from_numpy(x) for x in frontier_nodes(samples))
         out["forks"] = torch.from_numpy(path_forks(samples, out["walk"].shape[-1]))
         out["fork_kids"] = torch.from_numpy(fork_children(samples, out["walk"].shape[-1]))
@@ -222,8 +237,11 @@ def walk_nodes(samples) -> np.ndarray:
     """[B, Q, P] (P = 1 + the largest depth): the nodes of each query's path, a_0 = x (the source),
     a_1, ..., a_d = the target, then the target again up to P - 1. walk[..., min(k - 1, P - 1)] is
     the current node after iteration k (iteration 1: x; iteration d + 1 onward: the target, held by
-    its self-loop). With branching 1 the path is the only walk from x."""
-    paths = [[[q["source"]] + list(q["path"]) for q in s.queries] for s in samples]
+    its self-loop). With branching 1 the path is the only walk from x. Proposals: the walk from the
+    named child c instead, c ... the terminal (t or ⊥), so iteration 1 reads c and iteration h + 1
+    the terminal."""
+    paths = [[list(q["walk"]) if "walk" in q else [q["source"]] + list(q["path"]) for q in s.queries]
+             for s in samples]
     P = max(len(p) for ps in paths for p in ps)
     return np.asarray([[p + [p[-1]] * (P - len(p)) for p in ps] for ps in paths], dtype=np.int64)
 

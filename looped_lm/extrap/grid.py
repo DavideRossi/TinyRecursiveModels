@@ -43,6 +43,11 @@ dead end) and the guessing baseline describe one fork: the first hop by l, the a
 first hop and the baseline (branch), and the trace grid's 2d + l + 1 and accuracy by l. The
 frontier masses stay ("dead": every frontier node but the path's). Survival per hop by width and
 halting: halt_diag.py.
+
+Proposals (proposal; docs/Bounded_Latent_Reasoning_plan.md, stage A): the depth is the walk depth h
+from the named child c, iteration 1 reads c and iteration h + 1 the terminal (t or ⊥), so the grid
+and its hop products read as above with d = h; a run with absorbing_dead_end hands over its argmax
+with ⊥ among the tokens (frozen.walk_ids). Halting and the gate: walker.py.
 """
 import argparse
 import json
@@ -63,6 +68,11 @@ def frozen_handoff(train: dict):
     return train.get("handoff", "latent") if train.get("frozen_context", False) else None
 
 
+def dead_end_decoding(train: dict) -> bool:
+    """Whether a run's hard handoff decodes to ⊥ too (absorbing_dead_end with the hard handoff)."""
+    return bool(train.get("absorbing_dead_end", False)) and frozen_handoff(train) == "hard"
+
+
 def refuse_frozen(train: dict, what: str) -> None:
     """Diagnostics that read the iterations of the plain loop refuse frozen-context runs."""
     if train.get("frozen_context", False):
@@ -71,14 +81,15 @@ def refuse_frozen(train: dict, what: str) -> None:
 
 @torch.no_grad()
 def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 256, isolate: bool = False,
-                  frozen: str = None, teacher: bool = False, snap: float = None) -> dict:
+                  frozen: str = None, teacher: bool = False, snap: float = None, dead_end: bool = False) -> dict:
     """{"first": [accuracy of query 0 at n = 1 ... n_max], "all": [over every query], "walk": [query 0's
     current-node accuracy after iteration k = 1 ... n_max: the decoded node is a_{k-1} of its path,
     the target from k = d + 1 on (data.walk_nodes)], "samples": N}. isolate: with the edge-isolation
     mask (data.attention_mask), as the run was trained. frozen: the handoff of a frozen-context run
     (frozen.py), None for the plain loop; teacher (hard handoff only): the true node handed over at
     every iteration; snap (soft handoff only): the snapped handoff at tau = snap (frozen.snap_support),
-    and with branching 2 the agreement of the snapped support with F_{k-1} per k."""
+    and with branching 2 the agreement of the snapped support with F_{k-1} per k. dead_end (hard
+    handoff): ⊥ among the tokens handed over (frozen.walk_ids)."""
     if teacher and frozen != "hard":
         raise ValueError("teacher forcing needs the hard handoff")
     if snap and frozen != "soft":
@@ -135,7 +146,7 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
         with torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
             if frozen:
                 frozen_readout(model, tok, pos, n_max, readout, attention_mask(tok, isolate), frozen,
-                               walk if teacher else None, snap=snap or None)
+                               walk if teacher else None, snap=snap or None, dead_end=dead_end)
             else:
                 model.readout_states(tok, n_max, readout, attention_mask(tok, isolate))
     model.train(was)
@@ -160,7 +171,7 @@ def accuracy_by_n(model, batch: dict, n_max: int, device, amp: bool, bs: int = 2
 
 
 def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, amp: bool, bs: int = 256,
-             isolate: bool = False, frozen: str = None, snap: float = None) -> dict:
+             isolate: bool = False, frozen: str = None, snap: float = None, dead_end: bool = False) -> dict:
     out = {"depths": list(depths), "n_max": n_max, "samples": samples, "first": {}, "all": {}, "walk": {}}
     if frozen:
         out["frozen_handoff"] = frozen
@@ -168,7 +179,7 @@ def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, 
         out["walk_tf"] = {}
     for d in depths:
         s = eval_set(data, d, samples)
-        r = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen, snap=snap)
+        r = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen, snap=snap, dead_end=dead_end)
         out["first"][str(d)], out["all"][str(d)], out["walk"][str(d)] = r["first"], r["all"], r["walk"]
         if "branch" in r:
             out.setdefault("branch", {})[str(d)] = r["branch"]
@@ -176,7 +187,7 @@ def run_grid(model, data: ExtrapData, depths, n_max: int, samples: int, device, 
               flush=True)
         print(f"grid walk d = {d}: " + " ".join(f"{a:.2f}" for a in r["walk"]), flush=True)
         if frozen == "hard":
-            tf = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen, teacher=True)["walk"]
+            tf = accuracy_by_n(model, s, n_max, device, amp, bs, isolate, frozen, teacher=True, dead_end=dead_end)["walk"]
             out["walk_tf"][str(d)] = tf
             print(f"grid walk, true node handed over, d = {d}: " + " ".join(f"{a:.2f}" for a in tf), flush=True)
     return out
@@ -248,7 +259,8 @@ def load_run(run_dir: str, ckpt: str = "latest", device="cpu"):
                       self_loops=t.get("self_loops", False), answer_format=t.get("answer_format", "direct"),
                       dead_end_shorter=t.get("dead_end_shorter", False),
                       dead_end_terminals=t.get("dead_end_terminals", False),
-                      fork_tree=t.get("fork_tree", False))
+                      fork_tree=t.get("fork_tree", False), proposal=t.get("proposal", False),
+                      absorbing_dead_end=t.get("absorbing_dead_end", False))
     return model, t, data, ck
 
 
@@ -268,7 +280,8 @@ def write_grid(run_dir: str, model, train: dict, data: ExtrapData, device, amp: 
     samples = samples or train.get("grid_samples", 1000)
     snap = train.get("eval_snap") or None
     g = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp,
-                 isolate=isolation(train), frozen=frozen_handoff(train), snap=snap)
+                 isolate=isolation(train), frozen=frozen_handoff(train), snap=snap,
+                 dead_end=dead_end_decoding(train))
     if snap:  # the own soft handoff alongside
         own = run_grid(model, data, range(1, depth_max + 1), n_max, samples, device, amp,
                        isolate=isolation(train), frozen=frozen_handoff(train))
