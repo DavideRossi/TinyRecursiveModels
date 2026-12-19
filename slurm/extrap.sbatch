@@ -23,6 +23,9 @@ SCRATCH="/scratch.hpc/${USER}"
 SIF="${SIF:-${SCRATCH}/trm.sif}"
 MODULE="${1:?usage: sbatch slurm/extrap.sbatch MODULE [args...] (MODULE: train_extrap, grid, audit, edge_order, walk_diag, cost, or a diagnostic)}"
 shift
+export APPTAINERENV_TRITON_CACHE_DIR="/tmp/${USER}_triton_${SLURM_JOB_ID}"
+export APPTAINERENV_TORCHINDUCTOR_CACHE_DIR="/tmp/${USER}_inductor_${SLURM_JOB_ID}"
+trap 'rm -rf /tmp/${USER}_triton_${SLURM_JOB_ID} /tmp/${USER}_inductor_${SLURM_JOB_ID}' EXIT
 
 cd "${SLURM_SUBMIT_DIR}"
 echo "Job ${SLURM_JOB_ID} on $(hostname), start $(date): looped_lm.extrap.${MODULE} $*"
