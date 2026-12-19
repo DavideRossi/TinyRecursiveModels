@@ -10,6 +10,8 @@ the pieces, the scoring and the criteria). The stage A walker stays frozen; only
     python -m looped_lm.extrap.exclusion --rescore RUN_DIR [RUN_DIR ...]   (score finished runs again from
         their final weights; result.json rewritten, the earlier one kept as result_scoring1.json)
     ... --pointer_hops 2   (the decision's pointer in two hops: Heads)
+    ... --decision binary   (the decision a 2-way readout, keep or switch, from norm(o') (the control: from
+        its own query input); cross-entropy on the observed outcome's label; switch means x's other child)
 
 One sample: stage A's prompt (4 queries generated) cut after query 0's "?" (slot p0), so the graphs
 are stage A's and the other queried components are distractors.
@@ -23,11 +25,12 @@ are stage A's and the other queried components are distractors.
   entry u(outcome), a learned embedding of success / failure / unresolved.
 - The merge: f = the feedback head (one attention, query from [rms(o); u(outcome)], over the record);
   g = sigmoid(W_g [rms(o); f] + b_g); o' = o + g * W_f f. The record is then discarded.
-- The decision: a pointer, its query W_q norm(o') over the prompt's edges, each keyed W_k [E(s); E(t)]
+- The decision (--decision pointer, the default): a pointer, its query W_q norm(o') over the prompt's edges, each keyed W_k [E(s); E(t)]
   (E the walker's frozen embedding), its value its destination: the decision is the destination
   with the most attention mass; the loss -log of the mass on the label's edges. The labels follow
   the observed outcome: c after success, the other child c' of x after failure; unresolved samples
-  are out of the loss.
+  are out of the loss. --decision binary: a 2-way readout instead, keep or switch, from norm(o') (the
+  control: its own query input), cross-entropy on the same labels; keep decides c, switch c'.
 - After a switch, "Q: x try c' ?" is walked, isolated from query 0, O and everything after the target
   list, with query 0's position ids: computed as query 0 rerun with c' in place of c.
 Arms: main (as above); flag (f = u(outcome), no feedback head); control (no O, no merge: the
@@ -72,6 +75,7 @@ from .grid import frozen_handoff, load_run
 from .walker import FAILURE, SUCCESS, halt_outcome
 
 ARMS = ("main", "flag", "control")
+DECISIONS = ("pointer", "binary")
 SCORE_SEED = 34567
 STREAM_STAGE = 10          # StageStream stage: the training stream is stream 11 of split "train"
 WALKER_STEPS = {"blrA_s0": 7500, "blrA_s1": 7500, "blrA_s2": 8000}  # the steps stage A's gate read
@@ -108,6 +112,7 @@ class ExclusionConfig:
     bench_steps: int = 0
     bench_samples: int = 64   # the bench's probe: this many per depth of split eval seed EVAL_SEED
     pointer_hops: int = 1     # 2: the decision's pointer in two hops (Heads)
+    decision: str = "pointer"  # pointer (a node, over the edges) | binary (keep or switch: Heads)
     eval_bs: int = 256
 
     @property
@@ -122,6 +127,10 @@ class ExclusionConfig:
             raise ValueError(f"arm must be one of {ARMS}, got {self.arm!r}")
         if self.pointer_hops not in (1, 2):
             raise ValueError(f"pointer_hops must be 1 or 2, got {self.pointer_hops}")
+        if self.decision not in DECISIONS:
+            raise ValueError(f"decision must be one of {DECISIONS}, got {self.decision!r}")
+        if self.decision == "binary" and self.pointer_hops != 1:
+            raise ValueError("pointer_hops applies to the pointer decision only")
         if not self.walker:
             raise ValueError("--walker is required")
         if not self.run_name and not self.bench_steps:
@@ -254,15 +263,19 @@ class Heads(nn.Module):
     """The trainable pieces of one arm (module docstring); width W. hops 2: the decision's pointer in two
     hops. Hop 1: a query from the arm's query input (o', or the control's [h_1; u]) over the edges, reading
     the attended edges' source embeddings (intended: the edge ending at c, so it reads x). Hop 2: the
-    pointer, its query from [norm(query input); norm(hop 1's output)]; the decision is hop 2's."""
+    pointer, its query from [norm(query input); norm(hop 1's output)]; the decision is hop 2's.
+    decision "binary": no pointer; a 2-way readout W_b norm(query input) + b_b, keep (0) or switch (1)."""
 
-    def __init__(self, arm: str, width: int, e_init: torch.Tensor, eps: float = 1e-5, hops: int = 1):
+    def __init__(self, arm: str, width: int, e_init: torch.Tensor, eps: float = 1e-5, hops: int = 1,
+                 decision: str = "pointer"):
         super().__init__()
         if arm not in ARMS:
             raise ValueError(f"arm must be one of {ARMS}, got {arm!r}")
         if hops not in (1, 2):
             raise ValueError(f"hops must be 1 or 2, got {hops}")
-        self.arm, self.hops, W = arm, hops, width
+        if decision not in DECISIONS or (decision == "binary" and hops != 1):
+            raise ValueError(f"decision must be one of {DECISIONS} (binary with one hop), got {decision!r}, {hops}")
+        self.arm, self.hops, self.decision, W = arm, hops, decision, width
         self.u = nn.Embedding(3, W)                       # success, failure, unresolved
         if arm != "control":
             self.e_o = nn.Parameter(e_init.detach().clone().float())
@@ -274,14 +287,18 @@ class Heads(nn.Module):
             self.fb_k = nn.Linear(W, W, bias=False)
             self.fb_v = nn.Linear(W, W, bias=False)
         qin = 2 * W if arm == "control" else W
-        if hops == 2:
+        if decision == "binary":
+            self.bin_norm = RMSNorm(qin, eps)
+            self.bin = nn.Linear(qin, 2)
+        elif hops == 2:
             self.h1_norm = RMSNorm(qin, eps)
             self.h1_q = nn.Linear(qin, W, bias=False)
             self.h1_k = nn.Linear(2 * W, W, bias=False)
             self.r_norm = RMSNorm(W, eps)
-        self.q_norm = RMSNorm(qin, eps)
-        self.q = nn.Linear(qin + (W if hops == 2 else 0), W, bias=False)
-        self.k = nn.Linear(2 * W, W, bias=False)
+        if decision == "pointer":
+            self.q_norm = RMSNorm(qin, eps)
+            self.q = nn.Linear(qin + (W if hops == 2 else 0), W, bias=False)
+            self.k = nn.Linear(2 * W, W, bias=False)
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.normal_(m.weight, 0.0, 0.02)
@@ -314,6 +331,10 @@ class Heads(nn.Module):
         s = (self.k(edge_keys) @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])
         return s.softmax(-1)
 
+    def binary(self, qin: torch.Tensor) -> torch.Tensor:
+        """The binary decision's logits [B, 2] (keep, switch)."""
+        return self.bin(self.bin_norm(qin.float()))
+
     def hop1(self, qin: torch.Tensor, edge_keys: torch.Tensor) -> torch.Tensor:
         """Hop 1's attention [B, E] (hops 2): the query W_q1 norm(qin) over the edges keyed W_k1 [E(s); E(t)]."""
         q = self.h1_q(self.h1_norm(qin.float()))
@@ -342,8 +363,10 @@ def decide(alpha: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
 def forward(model, heads: Heads, prep: dict, n: int, isolate, amp: bool, outcome: torch.Tensor = None,
             gate_off: bool = False) -> dict:
     """The walk (no gradient), the outcome, then the arm's pieces: {alpha [B, E] (the decision's pointer),
-    alpha1 (hop 1's, hops 2; else None), decision [B], label [B], labelled [B], outcome [B], node [B],
-    stop [B], o, o2 (o')}. outcome: overrides the walk's (tests).
+    alpha1 (hop 1's, hops 2; else None), logits2 [B, 2] (the binary decision; else None; alpha then None),
+    decision [B] (a node: binary, c on keep and c' on switch), label [B] (c after success, c' after
+    failure), labelled [B], outcome [B], node [B], stop [B], o, o2 (o')}. outcome: overrides the walk's
+    (tests).
     gate_off: g = 0, so o' = o (tests)."""
     tok, p0 = prep["tok"], prep["p0"]
     keep = {}
@@ -367,6 +390,13 @@ def forward(model, heads: Heads, prep: dict, n: int, isolate, amp: bool, outcome
             f = u
         o2 = o if gate_off else heads.merge(o, f)
         qin = o2
+    label = torch.where(out3 == O_SUCCESS, prep["c"], prep["other"])
+    base = {"label": label, "labelled": out3 != O_UNRESOLVED, "outcome": out3, "node": node, "stop": stop,
+            "o": o, "o2": o2}
+    if heads.decision == "binary":
+        logits2 = heads.binary(qin)
+        return dict(base, alpha=None, alpha1=None, logits2=logits2,
+                    decision=torch.where(logits2.argmax(-1) == 1, prep["other"], prep["c"]))
     keys = edge_keys(model, prep["src"], prep["dst"])
     alpha1 = None
     if heads.hops == 2:
@@ -374,15 +404,21 @@ def forward(model, heads: Heads, prep: dict, n: int, isolate, amp: bool, outcome
         alpha = heads.pointer(qin, keys, read_sources(alpha1, prep["src"], model.embed.weight.detach().float()))
     else:
         alpha = heads.pointer(qin, keys)
-    label = torch.where(out3 == O_SUCCESS, prep["c"], prep["other"])
-    return {"alpha": alpha, "alpha1": alpha1, "decision": decide(alpha, prep["dst"]), "label": label,
-            "labelled": out3 != O_UNRESOLVED, "outcome": out3, "node": node, "stop": stop, "o": o, "o2": o2}
+    return dict(base, alpha=alpha, alpha1=alpha1, logits2=None, decision=decide(alpha, prep["dst"]))
+
+
+def sample_nll(r: dict, prep: dict) -> torch.Tensor:
+    """[B]: the pointer's -log mass on the label's edges, or the binary decision's cross-entropy (keep after
+    success, switch after failure)."""
+    if r.get("logits2") is not None:
+        return F.cross_entropy(r["logits2"].float(), (r["outcome"] == O_FAILURE).long(), reduction="none")
+    mass = (r["alpha"] * (prep["dst"] == r["label"][:, None])).sum(1)
+    return -torch.log(mass.clamp(min=EPS))
 
 
 def decision_loss(r: dict, prep: dict) -> torch.Tensor:
-    """-log of the pointer's mass on the label's edges, over the labelled samples (0 with none)."""
-    mass = (r["alpha"] * (prep["dst"] == r["label"][:, None])).sum(1)
-    nll = -torch.log(mass.clamp(min=EPS))
+    """The mean sample_nll over the labelled samples (0 with none)."""
+    nll = sample_nll(r, prep)
     m = r["labelled"].float()
     return (nll * m).sum() / m.sum().clamp(min=1)
 
@@ -404,13 +440,15 @@ def evaluate_set(model, heads: Heads, batch: dict, n: int, isolate, num_targets:
         prep = prepare(part, num_targets)
         r = forward(model, heads, prep, n, isolate, amp)
         a, src, dst = r["alpha"], prep["src"], prep["dst"]
-        from_x = src == prep["x"][:, None]
         row = {"outcome": r["outcome"], "decision": r["decision"], "c": prep["c"], "other": prep["other"],
                "true_success": prep["true_success"], "depth": prep["depth"],
-               "x_mass": (a * from_x).sum(1), "x_other_mass": (a * (from_x & (dst == prep["other"][:, None]))).sum(1),
-               "x_c_mass": (a * (from_x & (dst == prep["c"][:, None]))).sum(1),
-               "first_ok": (r["stop"] > 0) & (r["node"] == prep["true_target"]),
-               "loss": -torch.log((a * (dst == r["label"][:, None])).sum(1).clamp(min=EPS))}
+               "first_ok": (r["stop"] > 0) & (r["node"] == prep["true_target"]), "loss": sample_nll(r, prep)}
+        if a is not None:
+            from_x = src == prep["x"][:, None]
+            row.update(x_mass=(a * from_x).sum(1), x_other_mass=(a * (from_x & (dst == prep["other"][:, None]))).sum(1),
+                       x_c_mass=(a * (from_x & (dst == prep["c"][:, None]))).sum(1))
+        else:
+            row["p_switch"] = r["logits2"].float().softmax(-1)[:, 1]
         if r["alpha1"] is not None:
             row["hop1_c_mass"] = (r["alpha1"] * (dst == prep["c"][:, None])).sum(1)
         if second:
@@ -440,8 +478,11 @@ def summarize(s: dict) -> dict:
          "neither_after_failure": _rate(~keep[fail] & ~switch[fail]),
          "unresolved_rate": _rate(unr), "unresolved_keep": _rate(keep[unr]), "unresolved_switch": _rate(switch[unr]),
          "loss": _rate(s["loss"][~unr]),
-         "x_mass": {side: {"from_x": _rate(s["x_mass"][m]), "x_other": _rate(s["x_other_mass"][m]),
-                           "x_c": _rate(s["x_c_mass"][m])} for side, m in (("failure", fail), ("success", suc))}}
+         "x_mass": None if "x_mass" not in s else
+         {side: {"from_x": _rate(s["x_mass"][m]), "x_other": _rate(s["x_other_mass"][m]),
+                 "x_c": _rate(s["x_c_mass"][m])} for side, m in (("failure", fail), ("success", suc))}}
+    if "p_switch" in s:
+        r["p_switch"] = {side: _rate(s["p_switch"][m]) for side, m in (("failure", fail), ("success", suc))}
     if "hop1_c_mass" in s:
         r["hop1"] = {side: {"to_c": _rate(s["hop1_c_mass"][m])} for side, m in (("failure", fail), ("success", suc))}
     if "second_ok" in s:
@@ -500,7 +541,8 @@ def train(cfg: ExclusionConfig, stop_after: int = None) -> dict:
     model, t, data, n, wstep = load_walker(cfg.walker, device, cfg.walker_step)
     isolate = isolation(t)
     torch.manual_seed(cfg.seed)
-    heads = Heads(cfg.arm, model.config.width, model.embed.weight[ASK], hops=cfg.pointer_hops).to(device)
+    heads = Heads(cfg.arm, model.config.width, model.embed.weight[ASK], hops=cfg.pointer_hops,
+                  decision=cfg.decision).to(device)
     opt = torch.optim.AdamW(param_groups(heads, cfg.weight_decay), lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
     num_params = sum(p.numel() for p in heads.parameters())
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
@@ -518,7 +560,8 @@ def train(cfg: ExclusionConfig, stop_after: int = None) -> dict:
                 json.dump({"exclusion": dataclasses.asdict(cfg), "walker_step": wstep, "n_max": n,
                            "num_params": num_params}, f, indent=1)
             open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
-    print(f"{cfg.run_name or 'bench'}: arm {cfg.arm}, pointer hops {cfg.pointer_hops}, {num_params:,} trainable "
+    print(f"{cfg.run_name or 'bench'}: arm {cfg.arm}, decision {cfg.decision}, pointer hops {cfg.pointer_hops}, "
+          f"{num_params:,} trainable "
           f"parameters; walker {cfg.walker} "
           f"(step {wstep}, frozen), n_max {n}", flush=True)
     depths = cfg.depth_list()
@@ -581,7 +624,7 @@ def train(cfg: ExclusionConfig, stop_after: int = None) -> dict:
             c = score(model, heads, data, depths, cfg.check_samples, EVAL_SEED, n, isolate, amp, cfg.eval_bs, False)
             p = c["pooled"]
             log({"step": step, "check": c})
-            xm = p["x_mass"]["failure"]
+            xm = p["x_mass"]["failure"] if p["x_mass"] else {"from_x": None, "x_other": None}
             print(f"step {step}: check keeping {_f(p['keeping'])} switching {_f(p['switching'])} "
                   f"(unresolved {_f(p['unresolved_rate'])}; failure mass on x's edges {_f(xm['from_x'])}, "
                   f"x > c' {_f(xm['x_other'])}) ["
@@ -604,6 +647,7 @@ def train(cfg: ExclusionConfig, stop_after: int = None) -> dict:
     with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
         checks = [json.loads(line) for line in f if '"check"' in line]
     res = {"run": cfg.run_name, "arm": cfg.arm, "seed": cfg.seed, "pointer_hops": cfg.pointer_hops,
+           "decision": cfg.decision,
            "walker": cfg.walker, "walker_step": wstep,
            "status": "completed", "end_step": step, "num_params": num_params, "n_max": n,
            "last_check": checks[-1]["check"]["pooled"] if checks else None, "score": s, **run_case(s["pooled"])}
@@ -622,11 +666,12 @@ def _f(x, nd=3):
 def failures(d: dict) -> dict:
     """On a summary's failure samples: the pointer's mass on x > c', on x > c and on every other edge, and
     the decision's distribution over c, c' and neither (None without failures)."""
-    xm, sw, ne = d["x_mass"]["failure"], d["switching"], d["neither_after_failure"]
+    sw, ne = d["switching"], d["neither_after_failure"]
     if not d["n_failure"] or sw is None:
         return {"n": d["n_failure"], "mass": None, "decision": None}
-    return {"n": d["n_failure"], "mass": {"x > c'": xm["x_other"], "x > c": xm["x_c"], "else": 1 - xm["from_x"]},
-            "decision": {"c": 1 - sw - ne, "c'": sw, "neither": ne}}
+    xm = d["x_mass"]["failure"] if d.get("x_mass") else None
+    mass = None if xm is None else {"x > c'": xm["x_other"], "x > c": xm["x_c"], "else": max(0.0, 1 - xm["from_x"])}
+    return {"n": d["n_failure"], "mass": mass, "decision": {"c": max(0.0, 1 - sw - ne), "c'": sw, "neither": ne}}
 
 
 def print_failures(rows: list, label: str) -> None:
@@ -656,7 +701,8 @@ def print_checks(run_dir: str) -> None:
 
 def print_run(r: dict) -> None:
     s = r["score"]
-    print(f"## {r['run']} (arm {r['arm']}, seed {r['seed']}, pointer hops {r.get('pointer_hops', 1)}; walker "
+    print(f"## {r['run']} (arm {r['arm']}, seed {r['seed']}, decision {r.get('decision', 'pointer')}"
+          f"{', pointer hops 2' if r.get('pointer_hops', 1) == 2 else ''}; walker "
           f"{os.path.basename(r['walker'].rstrip('/'))} at step {r['walker_step']}; step {r['end_step']}; "
           f"{r['num_params']:,} trainable parameters; split eval seed {s['seed']}, {s['samples']} per depth"
           f"{'; rescored: ' + r['rescored'] if r.get('rescored') else ''})\n")
@@ -664,11 +710,14 @@ def print_run(r: dict) -> None:
           "failure: mass on x's edges (x > c', x > c) |")
     print("|---|---|---|---|---|---|---|---|---|")
     for h, d in list(s["depths"].items()) + [("all", s["pooled"])]:
-        xm = d["x_mass"]["failure"]
+        xm = d["x_mass"]["failure"] if d.get("x_mass") else {"from_x": None, "x_other": None, "x_c": None}
         print(f"| {h} | {d['n']} | {d['n_success']} / {d['n_failure']} / {d['n_unresolved']} | {_f(d['keeping'])} | "
               f"{_f(d['switching'])} | {_f(d.get('end_to_end'))} | {_f(d.get('rule'))} | {_f(d.get('single_walk'))} | "
               f"{_f(xm['from_x'])} ({_f(xm['x_other'])}, {_f(xm['x_c'])}) |")
     p = s["pooled"]
+    if p.get("p_switch"):
+        print(f"\n- the binary decision's mean probability of switching: {_f(p['p_switch']['success'])} after success, "
+              f"{_f(p['p_switch']['failure'])} after failure")
     print(f"\n- neither c nor c': {_f(p['neither_after_success'])} after success, {_f(p['neither_after_failure'])} "
           f"after failure; unresolved {p['n_unresolved']} (kept {_f(p['unresolved_keep'])}, switched "
           f"{_f(p['unresolved_switch'])})")
@@ -694,8 +743,8 @@ def print_run(r: dict) -> None:
 def compare(runs: list) -> dict:
     """Per seed: main's case, the flag and control arms' differences from main (keeping, switching,
     end to end), the flag within FLAG_TOL; the verdict of test 1."""
-    if len({r.get("pointer_hops", 1) for r in runs}) > 1:
-        raise ValueError("compare one attempt at a time: these runs differ in pointer_hops")
+    if len({(r.get("pointer_hops", 1), r.get("decision", "pointer")) for r in runs}) > 1:
+        raise ValueError("compare one attempt at a time: these runs differ in pointer_hops or decision")
     by = {}
     for r in runs:
         by.setdefault(r["seed"], {})[r["arm"]] = r
@@ -760,7 +809,8 @@ def rescore(run_dir: str, device="cuda", bs: int = 256) -> dict:
     if ck["step"] != res["end_step"]:
         raise ValueError(f"{run_dir}: ckpt_latest is at step {ck['step']}, the result at {res['end_step']}")
     model, t, data, n, wstep = load_walker(cfg.walker, device, cfg.walker_step)
-    heads = Heads(cfg.arm, model.config.width, model.embed.weight[ASK], hops=cfg.pointer_hops).to(device)
+    heads = Heads(cfg.arm, model.config.width, model.embed.weight[ASK], hops=cfg.pointer_hops,
+                  decision=cfg.decision).to(device)
     heads.load_state_dict(ck["heads"])
     s = score(model, heads, data, cfg.depth_list(), cfg.score_samples, cfg.score_seed, n, isolation(t),
               device.type == "cuda", bs, True)

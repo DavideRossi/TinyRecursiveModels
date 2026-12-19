@@ -115,7 +115,8 @@ four nodes; S-TF snapped and chain of thought):
   frozen walker's outcome, decides keep or switch through a pointer over the edges. First attempt, by
   the rule: test 1 doesn't hold, the main arm passes in 0 of 3 seeds. Every run keeps (0.957–1.000)
   and none switches (0.000); on failures the main and flag arms' pointer goes flat, read as o′ lacking
-  x. Second attempt (the decision's pointer in two hops) planned.
+  x. Second attempt (the pointer in two hops), by the rule: doesn't hold, main 0 of 3; hop 1 never
+  found the edge ending at c. Third attempt (the decision binary, keep or switch) planned.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4148,7 +4149,7 @@ only on the new set.
 **Then the walkers are frozen:** `blrA_s{0,1,2}`, `ckpt_latest`, play the frozen backbone in stages
 B and C.
 
-## Bounded latent reasoning, stage B: exclusion (first attempt: test 1 doesn't hold, main 0 of 3; second attempt, two pointer hops, planned)
+## Bounded latent reasoning, stage B: exclusion (two attempts: test 1 doesn't hold, main 0 of 3 each; third attempt, a binary decision, planned)
 
 Test 1 of `docs/Bounded_Latent_Reasoning_plan.md`, the reference copy for the setup, the scoring and
 the criteria; here the runs. The three stage A walkers (`blrA_s{0,1,2}`, `ckpt_latest`, steps 7,500 /
@@ -4247,15 +4248,23 @@ on split eval seed 34567, 2,000 per depth.
   99.9–100%), with 0.10–0.11 of the mass on x > c.
 - **By the reading set before results:** failures mostly "neither", so **o′ lacks x**; the fallback is
   a second pointer hop.
-- **End to end, pending a rescore.** The scoring compared each final answer with the proposed walk's
-  own terminal, ⊥ on the failure side, instead of the graph's target, so the end-to-end, rule-pipeline
-  and single-walk columns of the runs' result.json are wrong (the rule pipeline about 0.50, the
-  control's end to end 0.995 though it never switches). Keeping, switching, the decisions and the
-  masses are right, and the verdict doesn't depend on those columns (switching is 0.000 everywhere;
-  flag s0 also misses on keeping). The fix follows the path child's chain to its target (`follow`); the
-  runs are rescored from their final weights (`--rescore`), and these columns will be filled in then.
+- **End to end, rescored.** The runs' first scoring compared each final answer with the proposed walk's
+  own terminal, ⊥ on the failure side, instead of the graph's target (the rule pipeline came out about
+  0.50, the control's end to end 0.995 though it never switches). The fix follows the path child's
+  chain to its target (`follow`), and the 9 runs were rescored from their final weights (`--rescore`):
 
-### Second attempt: two pointer hops (planned, not run)
+  | seed | end to end: main / flag / control | rule pipeline | single walk |
+  |---|---|---|---|
+  | 0 | 0.502 / 0.481 / 0.503 | 0.992 | 0.994 |
+  | 1 | 0.506 / 0.506 / 0.506 | 0.998 | 0.998 |
+  | 2 | 0.505 / 0.506 / 0.506 | 0.997 | 0.998 |
+
+  End to end is about the success share (keeping right, every failure wrong), 0.49 below the rule
+  pipeline. The rescore reproduced keeping, switching and the masses exactly, but for flag s0's
+  keeping (0.957 → 0.958, a sample or two). The verdict is unchanged: test 1 doesn't hold, main 0 of 3;
+  the flag arm within 0.01 in 2 of 3 (s0's keeping), the control in 3 of 3.
+
+### Second attempt: two pointer hops
 
 The fallback set before results, as a readout option (`--pointer_hops 2`) for all three arms:
 - **Hop 1:** a query from o′ (the control: its own query input) over the edges, reading the attended
@@ -4286,6 +4295,65 @@ done
 # 3. the reports
 python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB_*
 python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB2_* --checks checkpoints/extrap/blrB2_main_s0
+```
+
+### Result: the second attempt
+
+**Test 1, as the rule produced it: doesn't hold.** The main arm passes in 0 of 3 seeds; the flag arm is
+within 0.01 of main in 2 of 3 (s0's keeping). The prediction (main and flag pass) isn't met. All 9 runs
+completed their 5,000 steps, scored on split eval seed 45678, 2,000 per depth.
+
+| run | keeping | switching | end to end / rule | failures: c / c′ / neither |
+|---|---|---|---|---|
+| main s0 / s1 / s2 | 0.999 / 1.000 / 0.999 | 0.001 / 0.000 / 0.000 | 0.493–0.496 / 0.990–0.998 | 0.000 / ≤ 0.001 / 0.999 |
+| flag s0 / s1 / s2 | 0.946 / 1.000 / 0.999 | 0.002 / 0.000 / 0.000 | 0.467–0.496 / 0.990–0.998 | ≤ 0.004 / ≤ 0.002 / 0.995–0.999 |
+| control s0 / s1 / s2 | 1.000 / 1.000 / 0.999 | 0.000 / 0.001 / 0.001 | 0.493–0.497 / 0.990–0.998 | 0.56–0.69 / ≤ 0.001 / 0.305–0.440 |
+
+The two hops, pooled per run:
+
+| arm | hop 1: mass on the edge ending at c (successes, failures) | hop 2, successes: x > c′ / x > c / else | hop 2, failures: x > c′ / x > c / else |
+|---|---|---|---|
+| main | 0.003–0.006, 0.000 | 0.000 / 0.996–1.000 / ≤ 0.004 | 0.009 / 0.008–0.009 / 0.983 |
+| flag | 0.000–0.002, 0.000 | ≤ 0.001 / 0.896–0.999 / ≤ 0.103 | 0.009 / 0.009–0.010 / 0.982 |
+| control | 0.005, 0.004–0.006 | ≤ 0.001 / 0.939–0.960 / 0.039–0.060 | 0.008 / 0.033–0.036 / 0.956–0.959 |
+
+- **Hop 1 never finds the edge ending at c:** its mass there is 0.000–0.006 on either side, no more than
+  an even spread over the 160 edges (0.006). So hop 2 never receives x.
+- **Hop 2 behaves as the first attempt's single pointer:** c after success, flat after failure (0.009
+  on x > c′). main s0's checks don't move from step 500 to 5,000 (failures all "neither").
+- **The control** now splits its failures between c (0.56–0.69) and "neither", where the first attempt
+  kept c almost always. **Flag s0** is low on keeping again (0.946; 0.958 in the first attempt).
+- **End to end** is about the success share, 0.49, against the rule pipeline's 0.990–0.998.
+- **A guess, untested:** hop 1 has no target of its own; its only gradient comes through hop 2's query.
+  On successes hop 2 reaches c without it, and on failures hop 2 is flat, so that gradient may be too
+  weak to teach hop 1 anything. Where hop 1's attention goes isn't logged, only that it isn't on c's
+  edge.
+- **And a reading:** on failures the decision acts as if c were drowned out of o′ (hop 2's mass on
+  x > c is flat), so hop 1, which queries o′, had no c to look up when it was needed.
+
+### Third attempt: the binary decision (planned, not run)
+
+Stage B's decision made binary, which is exactly the plumbing question test 1 asks. A node output also
+needs x's other child, a graph lookup unrelated to the claim, and both attempts failed on it.
+- **The decision:** a 2-way readout from norm(o′) (the control: from its own query input), keep or
+  switch, cross-entropy on the observed outcome's labels (`--decision binary`). After a switch the
+  harness appends "Q: x try c′ ?" with x's other child, as before.
+- **Trainable parameters:** main 461,058, flag 198,658, control 2,306 (the outcome embeddings and the
+  readout).
+- **Unchanged:** the three arms, the walkers, the fixed 5,000 steps, the checks, the criteria and the
+  scoring rules. **Scored on a fresh seed:** split eval seed 56789. The report adds the mean
+  probability of switching after success and after failure; the pointer's masses no longer apply.
+- **Prediction, set before results:** all three arms pass test 1.
+
+```bash
+for s in 0 1 2; do
+    for arm in main flag control; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrB3_${arm}_s$s --time=01:00:00 slurm/extrap.sbatch exclusion \
+            --walker checkpoints/extrap/blrA_s$s --arm $arm --seed $s --run_name blrB3_${arm}_s$s \
+            --decision binary --score_seed 56789
+    done
+done
+python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB3_* --checks checkpoints/extrap/blrB3_main_s0
 ```
 
 ## Open directions
@@ -4775,4 +4843,7 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
   - two pointer hops: hop 1 attending fully to x > c returns E(x), which hop 2's query reads;
     gradients reach both hops in every arm; with one hop the first attempt's pieces and readout;
   - `--rescore` from the final weights (also of a run saved before `pointer_hops`), the earlier result
-    kept once; a two-hop run's report; no comparison across hop counts.
+    kept once; a two-hop run's report; no comparison across hop counts;
+  - the binary decision: keep decides c and switch c′, the cross-entropy on the observed labels,
+    gradients to every piece of each arm and none to the walker, each arm learning keep and switch on
+    a fixed batch; a binary run's report; refused with two hops; the decision split's c clamped at 0.

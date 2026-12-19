@@ -27,7 +27,7 @@
 | Step record | each hop's vector before decoding, plus the outcome; discarded after the merge | – |
 | Feedback head | attention from the outer state and the outcome over the step record | stages B–C |
 | Gated update | o′ = o + g ⊙ W h. The decision's query is formed from o′ directly; no later position reads O, so its keys and values aren't recomputed (see "Later") | stages B–C |
-| Decision readout | asked after the merge, whatever the outcome: test 1, keep or switch; test 2, the exit. A pointer with its query from o′: over the context's edges in B and C1, over the mapping entries in C2 | stages B–C |
+| Decision readout | asked after the merge, whatever the outcome: test 1, keep or switch: a 2-way readout from o′; test 2, the exit: a pointer with its query from o′, over the context's edges in C1, over the mapping entries in C2 | stages B–C |
 
 ## Stages
 
@@ -48,7 +48,10 @@
 - **The decision is asked after success and failure alike:** keep the proposed branch after success, switch to the other after failure. Keeping and switching are scored separately. If only failures led to a decision, always switching would pass.
 - **The sequence:** stage A's samples, cut after query 0's `?`, so the graphs are exactly stage A's and the other queried components become distractors. The outer position O follows the `?`; it runs once, with the context, and attends to everything before it (the `?` at iteration 1, never the walk). o is O's core output, from a trainable embedding initialized as the `?` row.
 - **The step record:** each hop's final-norm readout h_k, k = 1 … the halting stop (all n_max = 10 hops without one), plus one entry for the outcome (success, failure, unresolved: learned embeddings). The feedback head's query is formed from o and the outcome.
-- **The decision outputs a node:** c after success, the other child of x after failure. **Its readout is a pointer:** a query formed from o′, one attention over the context's 160 edges, each keyed by its source's and destination's embeddings; the decision is the destination with the most attention mass, and the loss is −log of the mass on the label's edges. o′ must supply x and c, and the feedback keep or switch. The same pointer serves C1.
+- **The decision is binary, keep or switch** (from the third attempt on): a 2-way readout from norm(o′) (the control: from its own query input), cross-entropy on the observed outcome's labels. After a switch the harness appends `Q: x try c′ ?` with x's other child, as before.
+  - **Why:** keep or switch is exactly the plumbing question test 1 asks. A node output also needs x's other child, a graph lookup unrelated to the claim, and the first two attempts failed on it (below).
+  - **The first two attempts' decision output a node** (c after success, x's other child after failure) through a pointer: a query formed from o′, one attention over the context's 160 edges, each keyed by its source's and destination's embeddings; the decision the destination with the most attention mass, the loss −log of the mass on the label's edges. Keeping needs only c (one edge ends at c); switching also needs x.
+  - **C1 keeps the pointer:** it needs no x, because one edge ends at the exit.
 - **After a switch, a new query `Q: x try c′ ?` is appended.** O comes before it, so O can't see it. Q′ in turn sees only the prompt up to the target list (not query 0's tokens, not O) and takes query 0's position ids, so the frozen walker computes it exactly as a stage A query 0 asking c′ (in code, query 0's five positions rerun with c′).
 - **Training:** a fixed 5,000 steps, no early stop (batch 128, AdamW, lr 1e-3, warm-up 200). Checks every 500 steps on split eval seed 12345, logged only. The final checkpoint is scored on seed 34567 (2,000 per depth, h = 1 … 4), which neither the checks nor stage A's gate read.
 - **Scoring:**
@@ -57,13 +60,15 @@
   - end to end: the final answer is the true target (keep: the first walk's halting node; switch: Q′'s; any output other than c or the other child is wrong);
   - the walker's own accuracy is the rule pipeline: the same frozen walks, with the decision made by rule (keep on success, switch on failure, unresolved wrong);
   - every criterion per seed, in 3 of 3 seeds.
-- **Reading set before results:** keeping needs only c (one edge ends at c); switching needs x. On failure samples, the pointer's mass on x > c′, on x > c and on every other edge, and the decision's distribution over c, c′ and neither, are reported for each run's final checkpoint and at each check of main_s0. At 5,000 steps (set after a 1,000-step bench kept on every success and switched on no failure):
+- **Reading set before results (the first attempt):** keeping needs only c (one edge ends at c); switching needs x. On failure samples, the pointer's mass on x > c′, on x > c and on every other edge, and the decision's distribution over c, c′ and neither, are reported for each run's final checkpoint and at each check of main_s0. At 5,000 steps (set after a 1,000-step bench kept on every success and switched on no failure):
   - switching ≥ 0.98: test 1 is scored as planned;
   - failures stay on c: the outcome isn't changing the decision; the flag arm against main locates where;
   - failures mostly "neither": o′ lacks x. The fallback is a second pointer hop: the first finds the edge ending at c and reads its source; the second, with that source in the query, finds x's other edge. Not built yet.
 - **Predictions:** the main arm passes in 3 of 3 seeds (keeping and switching ≥ 0.98 per seed, end to end within 0.02 of the rule pipeline); the outcome-flag arm is within 0.01 of the main arm; the control is within 0.01 too (reported, not gated).
 - **First attempt, as produced:** test 1 doesn't hold, the main arm 0 of 3. Every run keeps; none switches. On failures the main and flag arms' pointer goes flat ("neither" in every failure): by the reading, o′ lacks x. The control stays on c.
 - **Second attempt: the fallback, two pointer hops** (`pointer_hops 2`, all three arms). Hop 1: a query from o′ (the control: its own query input) over the edges, reading the attended edge's source embedding; intended: the edge ending at c, so it reads x. Hop 2: a query from [o′ ; hop 1's output] over the edges, as the first pointer; the decision is hop 2's. Everything else unchanged (a fixed 5,000 steps, the criteria), scored on a fresh seed, 45678. Reported in addition, on successes and failures separately: hop 1's mass on the edge ending at c; hop 2's on x > c′, x > c and everything else. **Predictions:** the main and flag arms pass test 1; the control is reported.
+- **Second attempt, as produced:** test 1 doesn't hold, the main arm 0 of 3; the flag arm within 0.01 in 2 of 3. Hop 1 never found the edge ending at c (its mass there at most 0.006, an even spread's 1/160); hop 2 behaved as the first attempt's pointer: c after success, flat after failure.
+- **Third attempt: the binary decision** (`decision binary`, all three arms), a fixed 5,000 steps, the criteria and scoring rules unchanged, scored on a fresh seed, 56789. **Prediction:** all three arms pass test 1.
 - **End to end compares the final answer with the graph's target** (the end of the path child's chain), not the proposed walk's terminal.
 - **Loss:** the decision only. The final answer is scored, not trained: the walker is frozen and receives a discrete node, so no gradient reaches the trainable parts from it.
 - **Control without the protected state:** the decision reads the prompt and the outcome directly: its query is formed from the walker's iteration-1 readout at the `?` and the outcome. The proposal is written in the prompt, so we expect this control to match. Test 1 is therefore a plumbing test: it checks that the outcome reaches the decision, not that the protected state is needed.
@@ -78,9 +83,9 @@
   - the key is drawn uniformly per sample, independently of the graph;
   - it is attached to the step record **only if the walker actually crosses the marked edge**, and never written into the context. We report the visit rate;
   - the walk (its nodes, length and outcome) is identical for every key;
-  - after the merge, the step record is discarded. The decision readout, stage B's pointer (a query from o′ over the context's edges), picks an exit e, and the frozen walker walks from it through a new query `Q: a1 try e ?`, as in stage B. Chance is 1/4;
+  - after the merge, the step record is discarded. The decision readout, a pointer (a query from o′ over the context's edges, as in stage B's first attempt), picks an exit e, and the frozen walker walks from it through a new query `Q: a1 try e ?`, as in stage B. Chance is 1/4;
   - the loss is cross-entropy on the exit. The second walk is deterministic once the exit is chosen.
-- **C1, direct.** The key is the correct exit itself: its node embedding, rescaled to the step vector's RMS as the handoff is, is added to the record. The decision readout is stage B's pointer: a query from o′ over the context's edges, the exit read as the destination of one of a1's edges. One attention suffices: the query comes from o′, and the value it reads is the exit itself.
+- **C1, direct.** The key is the correct exit itself: its node embedding, rescaled to the step vector's RMS as the handoff is, is added to the record. The decision readout is a pointer: a query from o′ over the context's edges, the exit read as the destination of the one edge ending at it (a1 > e). Unlike stage B's switch, it needs no x: one attention suffices, the query comes from o′, and the value it reads is the exit itself.
   - **Trained:** the feedback head, the gate and the decision readout. The walker and backbone stay frozen.
   - **Known cost:** the exit is an ordinary node token, so the record holds it together with the walker's current node, and the model must learn which of the two is the key.
 - **C2, the box.** The key is one of four fresh symbols, K1–K4. After the merge, the mapping is appended as four entries (e.g. `lock: K3 > e1  K1 > e2  K4 > e3  K2 > e4`): a fresh random permutation of the keys onto the exits.
@@ -156,7 +161,7 @@ A few GPU-hours in total; CC's plan check should firm this up.
 ## Code to scope (for the plan check)
 
 - **Generator:** proposal tokens, absorbing `⊥`, depth counted from the proposed child, marks and keys, the locked fork, the mapping entries (C2), and the chain-of-thought trace variant.
-- **Model:** `⊥` in the hard decoder, the outer position, the step record (the key attached only when the marked edge is crossed), the feedback head, the gate, and the decision readout (a pointer with its query from o′: over the edges in B and C1, over the entries in C2).
+- **Model:** `⊥` in the hard decoder, the outer position, the step record (the key attached only when the marked edge is crossed), the feedback head, the gate, and the decision readout (stage B: a 2-way readout from o′; a pointer with its query from o′ over the edges in C1, over the entries in C2).
 - **Training:** flags for stages A–C, the withheld permutations, and the oracle-key check.
 - **Evaluation:** a harness for the comparisons, including the 24-mapping sweep on saved states, uniform pooling and the probes.
 - **Tests:** for all of the above.

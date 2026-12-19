@@ -3313,6 +3313,53 @@ def test_exclusion_pointer_hops():
                 pass
 
 
+def test_exclusion_binary_decision():
+    """The binary decision (--decision binary): a 2-way readout, keep decides c and switch c'; the loss is
+    the cross-entropy on the observed outcome's label; gradients reach every piece of each arm and never the
+    walker; each arm learns keep after success and switch after failure on a fixed batch; refused with two
+    pointer hops."""
+    from looped_lm.extrap import exclusion as ex
+    from looped_lm.dataset_generation.vocab import ASK
+    with tempfile.TemporaryDirectory() as d:
+        rd = _tiny_walker(d)
+        model, t, data, n, _ = ex.load_walker(rd, "cpu")
+        iso = isolation(t)
+        prep = ex.prepare(eval_set(data, 2, 8), data.num_targets)
+        forced = torch.tensor([0, 1, 0, 1, 0, 1, 2, 2])
+        want = {"main": {"u", "e_o", "gate", "w_f", "fb_norm", "fb_q", "fb_k", "fb_v", "bin_norm", "bin"},
+                "flag": {"u", "e_o", "gate", "w_f", "bin_norm", "bin"}, "control": {"u", "bin_norm", "bin"}}
+        for arm in ex.ARMS:
+            torch.manual_seed(0)
+            h = ex.Heads(arm, 32, model.embed.weight[ASK], decision="binary")
+            assert {k.split(".")[0] for k, _ in h.named_parameters()} == want[arm]
+            r = ex.forward(model, h, prep, n, iso, False, outcome=forced)
+            assert r["alpha"] is None and r["logits2"].shape == (8, 2)
+            assert torch.equal(r["decision"], torch.where(r["logits2"].argmax(-1) == 1, prep["other"], prep["c"]))
+            want_loss = torch.nn.functional.cross_entropy(r["logits2"][:6], (forced[:6] == 1).long())
+            loss = ex.decision_loss(r, prep)
+            assert torch.allclose(loss, want_loss, atol=1e-6)
+            loss.backward()
+            assert all(p_.grad is None for p_ in model.parameters())
+            for name, p_ in h.named_parameters():
+                assert p_.grad is not None and float(p_.grad.abs().sum()) > 0, (arm, name)
+            opt = torch.optim.Adam(h.parameters(), lr=1e-2)
+            for _ in range(150):
+                opt.zero_grad()
+                ex.decision_loss(ex.forward(model, h, prep, n, iso, False, outcome=forced), prep).backward()
+                opt.step()
+            r = ex.forward(model, h, prep, n, iso, False, outcome=forced)
+            assert torch.equal(r["decision"][:6], r["label"][:6]), arm
+        for bad in (dict(decision="x"), dict(decision="binary", hops=2)):
+            try:
+                ex.Heads("main", 32, model.embed.weight[ASK], **bad)
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+    sm = {"n_failure": 10, "switching": 0.6, "neither_after_failure": 0.4000001, "x_mass": None}
+    f = ex.failures(sm)
+    assert f["decision"]["c"] == 0.0 and f["mass"] is None
+
+
 def test_exclusion_training_and_report():
     """A stage B run on a tiny walker: interrupted and resumed, completed with the score (a seed the checks
     never read) and the run's case; the three arms of one seed in the report; the bench; refused configs."""
@@ -3361,6 +3408,21 @@ def test_exclusion_training_and_report():
             raise AssertionError("compared runs with different pointer_hops")
         except ValueError:
             pass
+        with contextlib.redirect_stdout(io.StringIO()):
+            r3 = ex.train(ex.ExclusionConfig(run_name="b3", decision="binary", score_seed=56789, **kw))
+        assert r3["decision"] == "binary" and r3["score"]["seed"] == 56789
+        p3 = r3["score"]["pooled"]
+        assert p3["x_mass"] is None and set(p3["p_switch"]) == {"success", "failure"} and "end_to_end" in p3
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ex.print_run(r3)
+            ex.main(["--report", os.path.join(d, "b3"), "--checks", os.path.join(d, "b3")])
+        assert "decision binary" in out.getvalue() and "failures at each check" in out.getvalue()
+        try:
+            ex.compare([res, r3])
+            raise AssertionError("compared runs with different decisions")
+        except ValueError:
+            pass
         for arm in ("flag", "control"):
             ex.train(ex.ExclusionConfig(run_name=arm, arm=arm, **kw))
         out = io.StringIO()
@@ -3385,7 +3447,8 @@ def test_exclusion_training_and_report():
             assert "step_ms" in ex.train(ex.ExclusionConfig(**dict(kw, bench_steps=2, bench_samples=4)))
         assert "bench check at step 0 (8 samples" in out.getvalue() and "bench check at step 2 " in out.getvalue()
         assert not os.path.exists(os.path.join(d, "bench"))
-        for bad in (dict(arm="x"), dict(score_seed=EVAL_SEED), dict(steps=3), dict(walker=""), dict(pointer_hops=3)):
+        for bad in (dict(arm="x"), dict(score_seed=EVAL_SEED), dict(steps=3), dict(walker=""), dict(pointer_hops=3),
+                    dict(decision="x"), dict(decision="binary", pointer_hops=2)):
             try:
                 ex.ExclusionConfig(run_name="bad", **dict(kw, **bad)).validate()
                 raise AssertionError(f"accepted {bad}")
