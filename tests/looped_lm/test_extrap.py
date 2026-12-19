@@ -3057,6 +3057,226 @@ def test_walker_gate_and_proposal_run():
     assert wk.overall(runs + [{"gate": {"case": "fail"}}])["verdict"] == "doesn't hold"
 
 
+
+def _tiny_walker(d, name="w", step=5):
+    """A random tiny proposal walker saved as a stage A run (stages 1,2: n_max 6)."""
+    import dataclasses
+    cfg = run_cfg(d, run_name=name, stages="1,2", edges=81, n_offset=2, edge_isolation=True, isolate_targets=True,
+                  walk_supervision=True, frozen_context=True, handoff="hard", **PROP)
+    torch.manual_seed(0)
+    m = LoopedLM(tiny_cfg(vocab_size=2070, n_loops=6))
+    rd = os.path.join(d, name)
+    os.makedirs(rd)
+    torch.save({"model": m.state_dict(), "model_config": m.config.to_dict(), "train_config": dataclasses.asdict(cfg),
+                "step": step, "state": {}}, os.path.join(rd, "ckpt_latest.pt"))
+    return rd
+
+
+def test_exclusion_parts():
+    """Stage B (docs/Bounded_Latent_Reasoning_plan.md): query 0 with queries 1-3 dropped gives the walker's
+    exact outputs; o equals a full pass with the outer slot appended; the decision reads o' (with g = 0 it
+    equals the decision from o, and W_f changes it); the walk after a switch, computed as query 0 with c',
+    equals the appended query isolated from query 0 and O with query 0's position ids; c' is the generator's
+    other child; the record, the outcomes and the pointer's decision; gradients reach every piece and
+    none the walker; the arms' pieces; end to end equals the rule when the decisions are the rule's; the
+    walker's step is checked."""
+    from torch import nn
+    from looped_lm.extrap import exclusion as ex
+    from looped_lm.extrap.data import EVAL_SEED
+    from looped_lm.extrap.frozen import frozen_readout, walk_ids
+    from looped_lm.dataset_generation.vocab import ASK, DEAD_END
+    with tempfile.TemporaryDirectory() as d:
+        rd = _tiny_walker(d)
+        model, t, data, n, step = ex.load_walker(rd, "cpu")
+        assert n == 6 and step == 5 and not any(p.requires_grad for p in model.parameters())
+        iso = isolation(t)
+        batch = eval_set(data, 2, 6)
+        prep = ex.prepare(batch, data.num_targets)
+        p0, B = prep["p0"], len(prep["tok"])
+        # 1. query 0 alone, against the full four-query walk
+        wids = walk_ids(2070, "cpu", True)
+        hs, dec = [], []
+
+        def readout(k, h):
+            hs.append(h[:, 0])
+            dec.append(wids[model.head(h[:, 0])[..., wids].argmax(-1)])
+        with torch.no_grad():
+            frozen_readout(model, batch["tokens"], batch["pos"], n, readout, attention_mask(batch["tokens"], iso),
+                           "hard", None, dead_end=True)
+        keep = {}
+        dec0, hs0 = ex.walk(model, prep["tok"], p0, n, iso, keep)
+        assert torch.equal(dec0, torch.stack(dec, 1)) and torch.allclose(hs0, torch.stack(hs, 1), atol=1e-5)
+        # 2. o: the outer slot appended to the sequence, embedding e_O
+        heads = ex.Heads("main", 32, model.embed.weight[ASK])
+        tok_ext = torch.cat([prep["tok"], torch.full((B, 1), ASK)], 1)
+        mask = attention_mask(tok_ext, iso)
+        assert bool(mask[:, 0, -1, :].all())
+        with torch.no_grad():
+            e, cos, sin = model.inputs(tok_ext)
+            e[:, -1] = heads.e_o
+            for blk in model.prelude:
+                e = blk(e, cos, sin, mask)
+            for blk in model.core:
+                e = blk(e, cos, sin, mask)
+            o = ex.outer_state(model, heads.e_o, keep, p0, B)
+        assert torch.allclose(o, e[:, -1], atol=1e-5)
+        # 3. the decision reads o'
+        forced = torch.tensor([0, 1, 0, 1, 0, 1])
+        r_off = ex.forward(model, heads, prep, n, iso, False, outcome=forced, gate_off=True)
+        keys = ex.edge_keys(model, prep["src"], prep["dst"])
+        assert torch.equal(r_off["o2"], r_off["o"])
+        assert torch.allclose(r_off["alpha"], heads.pointer(r_off["o"], keys))
+        r1 = ex.forward(model, heads, prep, n, iso, False, outcome=forced)
+        with torch.no_grad():
+            heads.w_f.weight.mul_(5.0)
+        r2 = ex.forward(model, heads, prep, n, iso, False, outcome=forced)
+        r2_off = ex.forward(model, heads, prep, n, iso, False, outcome=forced, gate_off=True)
+        assert not torch.allclose(r1["alpha"], r2["alpha"]) and not torch.allclose(r1["o2"], r1["o"])
+        assert torch.allclose(r2_off["alpha"], r_off["alpha"])
+        # 4. the walk after a switch: query 0 with c', against the appended query (isolated, query 0's ids)
+        tok2 = prep["tok"].clone()
+        tok2[:, p0 - 1] = prep["other"]
+        dec2, hs2 = ex.walk(model, tok2, p0, n, iso)
+        q2 = tok2[:, p0 - 4:p0 + 1]
+        app = torch.cat([prep["tok"], torch.full((B, 2), ASK), q2], 1)
+        S = app.shape[1]
+        ids = torch.cat([torch.arange(p0 + 3), torch.arange(p0 - 4, p0 + 1)])
+        m2 = attention_mask(app, iso).clone()
+        m2[:, :, p0 + 3:, :] = False
+        m2[:, :, p0 + 3:, :p0 - 4] = True
+        m2[:, :, p0 + 3:, p0 + 3:] = torch.tril(torch.ones(5, 5, dtype=torch.bool))
+
+        class Rot(nn.Module):
+            def __init__(self, rot):
+                super().__init__()
+                self.rot = rot
+
+            def forward(self, L):
+                c, s_ = self.rot(int(ids.max()) + 1)
+                return c[ids[:L]], s_[ids[:L]]
+        rot = model.rotary
+        model.rotary = Rot(rot)
+        hs_app = []
+        try:
+            with torch.no_grad():
+                frozen_readout(model, app, torch.full((B, 1), S - 1), n, lambda k, h: hs_app.append(h[:, 0]), m2,
+                               "hard", None, dead_end=True)
+        finally:
+            model.rotary = rot
+        assert torch.allclose(torch.stack(hs_app, 1), hs2, atol=1e-5)
+        # 5. c' is the generator's other child of x
+        task = data.task(2)
+        for i in range(B):
+            q = make_sample(task, EVAL_SEED, i, "eval", stream=2).queries[0]
+            assert {int(prep["c"][i]), int(prep["other"][i])} == set(q["branch_order"])
+        # 6. the record, the outcomes, the pointer's decision
+        assert ex.record_mask(torch.tensor([0, 2]), 3).tolist() == [[True] * 3, [True, True, False]]
+        tg = torch.tensor([[7, 8]] * 4)
+        o3, _, _ = ex.outcome_of(torch.tensor([[5, 7, 7], [5, DEAD_END, DEAD_END], [5, 6, 6], [5, 6, 5]]), tg)
+        assert o3.tolist() == [ex.O_SUCCESS, ex.O_FAILURE, ex.O_UNRESOLVED, ex.O_UNRESOLVED]
+        assert ex.decide(torch.tensor([[0.3, 0.3, 0.4]]), torch.tensor([[9, 9, 4]])).tolist() == [9]
+        # 7. gradients: every piece, never the walker
+        before = {k: v.clone() for k, v in model.state_dict().items()}
+        r = ex.forward(model, heads, prep, n, iso, False, outcome=forced)
+        loss = ex.decision_loss(r, prep)
+        loss.backward()
+        assert all(p.grad is None for p in model.parameters())
+        for name, p_ in heads.named_parameters():
+            assert p_.grad is not None and float(p_.grad.abs().sum()) > 0, name
+        opt = torch.optim.AdamW(heads.parameters(), lr=1e-2)
+        opt.step()
+        assert all(torch.equal(before[k], v) for k, v in model.state_dict().items())
+        r_unr = ex.forward(model, heads, prep, n, iso, False, outcome=torch.full((B,), ex.O_UNRESOLVED))
+        assert float(ex.decision_loss(r_unr, prep).detach()) == 0.0
+        # 8. the arms' pieces
+        names = lambda arm: {k.split(".")[0] for k, _ in ex.Heads(arm, 32, model.embed.weight[ASK]).named_parameters()}  # noqa: E731
+        assert names("main") == {"u", "e_o", "gate", "w_f", "fb_norm", "fb_q", "fb_k", "fb_v", "q_norm", "q", "k"}
+        assert names("flag") == {"u", "e_o", "gate", "w_f", "q_norm", "q", "k"}
+        assert names("control") == {"u", "q_norm", "q", "k"}
+        for arm in ("flag", "control"):
+            h_ = ex.Heads(arm, 32, model.embed.weight[ASK])
+            ex.decision_loss(ex.forward(model, h_, prep, n, iso, False, outcome=forced), prep).backward()
+            assert all(p_.grad is not None for p_ in h_.parameters())
+        # 9. end to end with the rule's decisions equals the rule
+        oc = torch.tensor([0, 0, 1, 1, 2, 2])
+        c, other = torch.arange(6), torch.arange(6) + 10
+        fake = {"outcome": oc, "decision": torch.where(oc == 0, c, torch.where(oc == 1, other, 99)), "c": c, "other": other,
+                "true_success": torch.tensor([1, 0, 0, 1, 1, 0]).bool(), "depth": torch.ones(6),
+                "x_mass": torch.ones(6), "x_other_mass": torch.ones(6), "x_c_mass": torch.zeros(6),
+                "first_ok": torch.tensor([1, 0, 0, 1, 1, 0]).bool(), "second_ok": torch.tensor([0, 1, 1, 0, 1, 1]).bool(),
+                "loss": torch.zeros(6)}
+        sm = ex.summarize(fake)
+        assert abs(sm["end_to_end"] - 1 / 3) < 1e-6 and sm["end_to_end"] == sm["rule"]
+        assert sm["keeping"] == sm["switching"] == 1.0
+        assert sm["single_walk"] == 1.0 and sm["n_unresolved"] == 2
+        assert ex.run_case(sm)["case"] == "pass"
+        assert ex.run_case(dict(sm, keeping=0.979))["failing"] == ["keeping"]
+        assert ex.run_case(dict(sm, end_to_end=sm["rule"] - 0.021))["failing"] == ["end_to_end"]
+        # 10. the walker's step
+        for bad in (dict(expected_step=6),):
+            try:
+                ex.load_walker(rd, "cpu", **bad)
+                raise AssertionError("accepted a walker at another step")
+            except ValueError:
+                pass
+        gated = _tiny_walker(d, name="blrA_s0", step=7499)
+        try:
+            ex.load_walker(gated, "cpu")
+            raise AssertionError("accepted blrA_s0 at step 7499")
+        except ValueError:
+            pass
+
+
+def test_exclusion_training_and_report():
+    """A stage B run on a tiny walker: interrupted and resumed, completed with the score (a seed the checks
+    never read) and the run's case; the three arms of one seed in the report; the bench; refused configs."""
+    import contextlib
+    import io
+    from looped_lm.extrap import exclusion as ex
+    from looped_lm.extrap.data import EVAL_SEED
+    with tempfile.TemporaryDirectory() as d:
+        rd = _tiny_walker(d)
+        kw = dict(walker=rd, out_dir=d, steps=4, check_interval=2, check_samples=8, score_samples=8, depths="1,2",
+                  batch_size=8, num_workers=0, device="cpu", log_interval=1, ckpt_interval=100, eval_bs=4)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert ex.train(ex.ExclusionConfig(run_name="m", **kw), stop_after=2) == {"interrupted_at": 2}
+            res = ex.train(ex.ExclusionConfig(run_name="m", **kw))
+        assert "resumed" in out.getvalue() and res["status"] == "completed" and res["end_step"] == 4
+        assert res["score"]["seed"] == ex.SCORE_SEED != EVAL_SEED and set(res["score"]["depths"]) == {"1", "2"}
+        p = res["score"]["pooled"]
+        assert p["n"] == 16 and {"end_to_end", "rule", "single_walk", "keeping", "x_mass"} <= set(p)
+        assert res["case"] in ("pass", "fail")
+        rows = [json.loads(x) for x in open(os.path.join(d, "m", "metrics.jsonl"))]
+        assert [r["step"] for r in rows if "check" in r] == [2, 4]
+        assert ex.train(ex.ExclusionConfig(run_name="m", **kw)) == res
+        for arm in ("flag", "control"):
+            ex.train(ex.ExclusionConfig(run_name=arm, arm=arm, **kw))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            c = ex.report([os.path.join(d, x) for x in ("control", "m", "flag")])
+        assert c["complete"] and set(c["seeds"][0]) == {"main", "flag", "control"}
+        assert "Test 1:" in out.getvalue() and "| all |" in out.getvalue()
+        fake = [{"seed": 0, "arm": a, "case": "pass", "score": {"pooled": {"keeping": 0.99, "switching": 0.99 - dk,
+                                                                         "end_to_end": 0.97}}}
+                for a, dk in (("main", 0.0), ("flag", 0.01), ("control", 0.05))]
+        cc = ex.compare(fake)
+        assert cc["verdict"] == "holds" and not cc["seeds"][0]["control"]["within"]
+        assert ex.compare([fake[0], dict(fake[1], score={"pooled": dict(keeping=0.99, switching=0.97, end_to_end=0.97)})])[
+            "verdict"] == "doesn't hold"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert "step_ms" in ex.train(ex.ExclusionConfig(**dict(kw, bench_steps=2, bench_samples=4)))
+        assert "bench check at step 0 (8 samples" in out.getvalue() and "bench check at step 2 " in out.getvalue()
+        assert not os.path.exists(os.path.join(d, "bench"))
+        for bad in (dict(arm="x"), dict(score_seed=EVAL_SEED), dict(steps=3), dict(walker="")):
+            try:
+                ex.ExclusionConfig(run_name="bad", **dict(kw, **bad)).validate()
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        assert ex.parse_args(["--walker", rd, "--run_name", "r", "--steps", "10"]).steps == 10
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
