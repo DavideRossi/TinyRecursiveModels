@@ -106,8 +106,10 @@ four nodes; S-TF snapped and chain of thought):
   - **The thread is closed:** a single blended state did not learn to keep the alternatives while
     committing to a line.
 - **Bounded latent reasoning, stage A** (`docs/Bounded_Latent_Reasoning_plan.md`): the walker, a
-  hard-handoff loop walking the branch a proposal names to the target or to an absorbing ⊥. Planned,
-  not run.
+  hard-handoff loop walking the branch a proposal names to the target or to an absorbing ⊥. First
+  attempt, by the rule: the gate doesn't hold, 2 of 3 seeds (seed 0 at 0.978 in one halting cell).
+  Every hop ≥ 0.993; the runs stopped at the first check at the gate's own line. Second attempt
+  (5,000 more steps, a fresh held-out set) planned.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -126,7 +128,7 @@ extrap/halt_diag.py     halting by fixed point (b = 1 H, b = 2 snapped S), the p
 extrap/alpha_sweep.py   single-fork S-TF: the blend handed over after the fork swept, three feedbacks after it; graded runs' prediction and trend: python -m looped_lm.extrap.alpha_sweep
 extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas; monotonicity, the offset's stability, what explains it (linear and boosted trees), the reading; --interventions (swap, scale, restrict); --lookup (the lookup asymmetry, the position swap): python -m looped_lm.extrap.offset_diag
 extrap/head_slots.py    fork-tree S runs: per head of the lookup layer, which candidate it commits to, the coverage by width; --verdict (heads as slots): python -m looped_lm.extrap.head_slots
-extrap/walker.py        proposal runs (stage A of docs/Bounded_Latent_Reasoning_plan.md): per-hop accuracy, halting outcome, the gate: python -m looped_lm.extrap.walker
+extrap/walker.py        proposal runs (stage A of docs/Bounded_Latent_Reasoning_plan.md): per-hop accuracy, halting outcome, the gate (--eval_seed: a held-out set the checks never read): python -m looped_lm.extrap.walker
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -3948,7 +3950,7 @@ pushes the forking parent's children toward zero, and the snap then drops them.
 **The thread is closed here.** A single blended state did not learn to keep the alternatives while
 committing to a line. No further diagnostics on it.
 
-## Bounded latent reasoning, stage A: the walker (planned, not run)
+## Bounded latent reasoning, stage A: the walker (first attempt: the gate not held, 2 of 3; second attempt planned)
 
 The first stage of the plan in `docs/Bounded_Latent_Reasoning_plan.md` (the reference: the stages,
 the criteria). Stage A trains the walker that stages B and C freeze: a hard-handoff loop that walks
@@ -4023,6 +4025,79 @@ sbatch -p "${PART:-l40s}" -J extrap_blrA_gate --time=01:00:00 slurm/extrap.sbatc
     --runs checkpoints/extrap/blrA_s0 checkpoints/extrap/blrA_s1 checkpoints/extrap/blrA_s2 \
     --out checkpoints/extrap/walker_gate.json
 python -m looped_lm.extrap.walker --out checkpoints/extrap/walker_gate.json --report
+```
+
+### Result: the first attempt
+
+**Bench (L40S, the last stage):** 123.6 ms per step. All three runs passed every stage, in 6–7
+minutes each (seeds 1 and 2 were resubmitted after a compile-cache error on one node, before their
+first step):
+
+| run | h ≤ 2 passed | h ≤ 3 passed | h ≤ 4 passed (end) |
+|---|---|---|---|
+| s0 | step 1,500 | 2,000 | 2,500 |
+| s1 | 1,500 | 2,000 | 2,500 |
+| s2 | 2,000 | 2,500 | 3,000 |
+
+**The gate, as the rule produced it: doesn't hold, 2 of 3 runs pass.** Seed 0 fails one entry:
+halting at h = 4 on the success side, 0.978 (962 of 984; the line is 965). Seeds 1 and 2 pass,
+their lowest halting 0.984 and 0.982.
+
+| run | lowest hop cell | lowest halting | the case |
+|---|---|---|---|
+| s0 | 0.993 | 0.978 (h4, success) | fail |
+| s1 | 0.993 | 0.984 (h2, success) | pass |
+| s2 | 0.993 | 0.982 (h3 and h4, success) | pass |
+
+- **Every hop cell passes in every run** (lowest 0.993). The confirmation hops, t > t and ⊥ > ⊥, are
+  0.999–1.000, so the fallback (⊥ terminal by rule) isn't needed; halting under it is the same.
+- **Halting is the binding part:** the hops' errors (up to 0.7% each) compound over the walk.
+- **The success side is the weaker one:** 0.978–0.998 against 0.989–0.999 on the failure side. Path
+  walks fail mostly by ending in ⊥ (0.2–1.2% of them), then on another node (up to 0.8%); a wrong
+  target is rare (at most 0.6%).
+- **Stopping is on time:** the mean stop is h + 2 (3.00–6.00), and 40 iterations give the same
+  correct rates as 10.
+- **All queries** (reported, not gated) agree: lowest cell 0.994, success side 0.980–0.997.
+
+**The setup's flaw:** the stage threshold (0.98) was the gate's own line, and a stage ended at its
+first check at or above it. So every run stopped training right at the line, with no margin; seed
+0's miss is three samples.
+
+**The held-out set:** the gate read split eval, seed 12345, 2,000 samples per depth. The stage checks
+read the first 1,000 of the same set, so half the gate's samples were ones the checks had seen
+(the checks select when a stage ends, not the weights).
+
+### Second attempt: a fixed extension (planned, not run)
+
+The gate unchanged. Set before running:
+- **Each run resumes from its final checkpoint** (steps 2,500 / 2,500 / 3,000) and trains a fixed
+  5,000 steps at the last stage (h ≤ 4, counts 6–10), with no early stop (`--extend_steps 5000`, now
+  also for runs that ended at the threshold: the stage ends with reason "extended"; the earlier
+  result, grid and stage checkpoint are kept under their step).
+- **The gate is read on the final checkpoint** (`ckpt_latest`, steps 7,500 / 7,500 / 8,000), not the
+  best.
+- **On a held-out set the stage checks never read:** split eval, seed 23456, the same sizes (2,000
+  per depth, h = 1 … 4; `walker.py --eval_seed`).
+- **The prediction: 3 of 3 pass.** If a seed still fails, no further extension: its failures are
+  reported by depth, as path walks ending in ⊥, on another node, or on a wrong target.
+- **Cost:** 5,000 steps at 124 ms, about 10 minutes per run, with the checks and the grid about 15.
+- **Output:** `checkpoints/extrap/halt_diag_walker_gate2.json` (fetched with the halt_diag files).
+
+```bash
+A="--stages 2,3,4 --edges 160 --num_targets 8 --num_queries 4 --branching 2 --proposal true \
+   --absorbing_dead_end true --dead_end_terminals true --self_loops true --edge_isolation true \
+   --isolate_targets true --frozen_context true --handoff hard --walk_supervision true \
+   --n_offset 2 --threshold 0.98"
+J=""
+for s in 0 1 2; do
+    j=$(sbatch --parsable -p "${PART:-l40s}" -J extrap_blrA_ext_s$s --time=02:00:00 slurm/extrap.sbatch \
+        train_extrap $A --run_name blrA_s$s --seed $s --extend_steps 5000)
+    J="$J:$j"
+done
+sbatch -p "${PART:-l40s}" -J extrap_blrA_gate2 --time=01:00:00 --dependency=afterok$J slurm/extrap.sbatch walker \
+    --runs checkpoints/extrap/blrA_s0 checkpoints/extrap/blrA_s1 checkpoints/extrap/blrA_s2 \
+    --eval_seed 23456 --out checkpoints/extrap/halt_diag_walker_gate2.json
+python -m looped_lm.extrap.walker --out checkpoints/extrap/halt_diag_walker_gate2.json --report
 ```
 
 ## Open directions
@@ -4488,4 +4563,8 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
   - a tiny proposal run from a branching-1 checkpoint (11 new embedding rows) trains and writes its
     grid; its own walk reproduced exactly with its own decoded nodes handed over as the teacher;
     `walker.py`'s summaries, CLI and report; the gate at 0.98, the fallback and the fail cases;
-    refused configs and runs.
+    `--eval_seed` (another seed, another set; the report says the checks never read it); refused
+    configs and runs;
+  - `--extend_steps` on a run that ended at the threshold: a fixed number of steps from the step it
+    completed at, no early stop, reason "extended", the earlier result and stage checkpoint kept,
+    once per total; refused with stage_budget or off the check interval.

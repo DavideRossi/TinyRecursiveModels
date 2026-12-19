@@ -246,10 +246,11 @@ def walk_nodes(samples) -> np.ndarray:
     return np.asarray([[p + [p[-1]] * (P - len(p)) for p in ps] for ps in paths], dtype=np.int64)
 
 
-def eval_set(data: ExtrapData, depth: int, size: int) -> dict:
-    """The held-out set of one depth: the same for every run (split eval, EVAL_SEED, stream = depth)."""
+def eval_set(data: ExtrapData, depth: int, size: int, seed: int = EVAL_SEED) -> dict:
+    """The held-out set of one depth: the same for every run (split eval, EVAL_SEED, stream = depth).
+    Another seed gives a set of the same split that the checks (EVAL_SEED) never read."""
     task = data.task(depth)
-    return encode([make_sample(task, EVAL_SEED, i, "eval", stream=depth) for i in range(size)])
+    return encode([make_sample(task, seed, i, "eval", stream=depth) for i in range(size)])
 
 
 def train_batch(data: ExtrapData, max_depth: int, seed: int, stage: int, j: int, batch_size: int) -> dict:

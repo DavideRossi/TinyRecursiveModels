@@ -344,7 +344,10 @@ def test_training_runs_resumes_and_writes_the_grid():
     stage_budget runs every stage to stage_steps whatever the checks (logged at every interval),
     and refuses a budget that isn't a positive multiple of check_interval; extend_steps resumes a
     completed budget run with its last stage longer (the finished result and stage checkpoint kept
-    under their step), once per total (a larger total extends it again), and needs stage_budget."""
+    under their step), once per total (a larger total extends it again), and needs stage_budget for a
+    budget run; a run completed at the threshold runs a fixed extend_steps from the step it completed
+    at, no early stop (reason "extended"), only without stage_budget and in multiples of
+    check_interval."""
     with tempfile.TemporaryDirectory() as d:
         mc = tiny_cfg()
         res = train(run_cfg(d), mc)
@@ -425,6 +428,28 @@ def test_training_runs_resumes_and_writes_the_grid():
             raise AssertionError("accepted extend_steps without stage_budget")
         except ValueError:
             pass
+        # a run completed at the threshold (step 4), then a fixed 4 steps at its last stage
+        thr = dict(run_name="thr", threshold=0.0, grid=False)
+        assert train(run_cfg(d, **thr), mc)["end_step"] == 4
+        w4 = torch.load(os.path.join(d, "thr", "ckpt_stage1.pt"), weights_only=False)["model"]
+        res = train(run_cfg(d, **thr, extend_steps=4), mc)
+        assert res["status"] == "completed" and res["end_step"] == 8 and res["stages_passed"] == 2, res
+        assert [(e["start_step"], e["end_step"], e["reason"]) for e in res["stages"]] == \
+            [(0, 2, "passed"), (2, 8, "extended")] and res["stages"][1]["extended_from"] == 4
+        assert res["stages"][1]["check_passed"] and json.load(open(os.path.join(d, "thr", "result_step4.json")))[
+            "end_step"] == 4
+        w = torch.load(os.path.join(d, "thr", "ckpt_step4.pt"), weights_only=False)["model"]
+        assert all(torch.equal(w[k], w4[k]) for k in w4)
+        checks = [json.loads(l)["step"] for l in open(os.path.join(d, "thr", "metrics.jsonl")) if "check/value" in l]
+        assert checks == [2, 4, 6, 8]
+        assert train(run_cfg(d, **thr, extend_steps=4), mc)["end_step"] == 8  # done: not extended twice
+        assert train(run_cfg(d, **thr, extend_steps=6), mc)["end_step"] == 10  # the total, from step 4
+        for bad in (dict(extend_steps=7), dict(extend_steps=8, stage_budget=True)):
+            try:
+                train(run_cfg(d, **thr, **bad), mc)
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
 
         # counts D_s + 1 ... 2 D_s + 1 (check and training), self-loops and reverse order in the data
         res = train(run_cfg(d, run_name="off", n_offset=1, self_loops=True, edge_order="reverse", grid_n_max=6), mc)
@@ -2991,7 +3016,15 @@ def test_walker_gate_and_proposal_run():
         q = r["depths"]["2"]["q0"]
         assert set(q["cells"]) == {"k1", "k2", "k3", "t > t", "⊥ > ⊥"} and len(q["hop"]["pooled"]) == 6
         assert q["halt"]["success"]["n"] + q["halt"]["failure"]["n"] == 8 and r["depths"]["2"]["all"]["n"] == 32
-        assert r["gate"]["case"] in ("pass", "fallback", "fail")
+        assert r["gate"]["case"] in ("pass", "fallback", "fail") and r["eval_seed"] == 12345
+        from looped_lm.extrap.data import EVAL_SEED
+        assert torch.equal(eval_set(data, 1, 4)["tokens"], eval_set(data, 1, 4, EVAL_SEED)["tokens"])
+        assert not torch.equal(eval_set(data, 1, 4)["tokens"], eval_set(data, 1, 4, 23456)["tokens"])
+        r2 = wk.walker_run(rd, "cpu", depths=(1,), samples=8, bs=4, eval_seed=23456)
+        assert r2["eval_seed"] == 23456
+        with contextlib.redirect_stdout(io.StringIO()) as rep2:
+            wk.print_run(r2)
+        assert "seed 23456 (never read by the stage checks)" in rep2.getvalue()
         jp = os.path.join(d, "walker.json")
         with contextlib.redirect_stdout(io.StringIO()):
             wk.main(["--runs", rd, "--out", jp, "--depths", "1,2", "--samples", "8", "--device", "cpu", "--bs", "4"])

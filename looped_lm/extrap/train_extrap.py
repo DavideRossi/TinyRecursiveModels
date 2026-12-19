@@ -38,7 +38,11 @@ after the last. --extend_steps N (with stage_budget): a completed run resumed fr
 (weights, optimizer, step, data stream) with its last stage's budget extended by N steps in all
 (N is the total: a run extended by 12000 is extended again by 24000, not 12000); its
 result.json and grid.json are kept as result_step<S>.json and grid_step<S>.json (S: the step it
-had completed at), and the last stage's checkpoint ckpt_stage<K>.pt copied to ckpt_step<S>.pt. The model is the
+had completed at), and the last stage's checkpoint ckpt_stage<K>.pt copied to ckpt_step<S>.pt. A run whose
+last stage passed at the threshold (no stage_budget) is extended the same way by a fixed N steps from
+the step it completed at (a multiple of check_interval; no early stop; the stage then ends with reason
+"extended" and whether its last check reached the threshold); a run of either kind is extended only
+under the setting it was trained with. The model is the
 looped LM with linear injection (prelude 1, core 2, coda 1 by default), its n_loops set to the
 largest training count. --bptt full: gradients through every iteration; truncated:k: through the
 last k only. --edge_isolation true: every attention layer (prelude, core at every iteration, coda)
@@ -143,7 +147,7 @@ class ExtrapTrainConfig:
     grad_clip: float = 1.0
     stage_steps: int = 30000             # a stage still short of the threshold after this many steps fails the run
     stage_budget: bool = False           # every stage runs exactly stage_steps steps; checks logged, not gating
-    extend_steps: int = 0                # stage_budget: resume a completed run, its last stage extended by this many in all
+    extend_steps: int = 0                # resume a completed run, its last stage extended by this many in all
     check_interval: int = 500
     check_samples: int = 1000
     threshold: float = 0.9
@@ -437,6 +441,12 @@ def after_check(state: dict, value: float, step: int, cfg: ExtrapTrainConfig, nu
     entry = state["log"][-1]
     entry["check"] = value
     k = state["stage"]
+    if state.get("extend_base") is not None and k + 1 == num_stages:  # a threshold run extended: fixed steps
+        if step < state["extend_base"] + state["extended"]:
+            return None
+        entry.update(end_step=step, reason="extended", check_passed=value >= cfg.threshold)
+        state["status"] = "completed"
+        return "completed"
     if cfg.stage_budget:
         budget = cfg.stage_steps + (state.get("extended", 0) if k + 1 == num_stages else 0)
         if step - state["stage_start"] < budget:
@@ -505,15 +515,23 @@ def compile_blocks(model: LoopedLM) -> None:
 def reopen_completed(cfg: ExtrapTrainConfig) -> None:
     """--extend_steps on a run with result.json: if its checkpoint's last stage hasn't had this extension,
     reopen it (status running, the last stage's budget extended) and keep the finished run's result,
-    grid and last-stage checkpoint under their step; otherwise leave it (done)."""
+    grid and last-stage checkpoint under their step; otherwise leave it (done). A run completed at the
+    threshold (no stage_budget) runs a fixed extend_steps from the step it first completed at
+    (extend_base). A stage_budget run is extended only with stage_budget, a threshold run only without."""
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state, step = ck["state"], ck["step"]
+    reason = state["log"][-1]["reason"]
+    if reason not in ("budget", "completed", "extended", "running"):
+        raise ValueError(f"{cfg.run_dir}: extend_steps resumes a completed run (its last stage: {reason})")
+    if (reason == "budget") != cfg.stage_budget and reason != "running":
+        raise ValueError(f"{cfg.run_dir}: a run completed under stage_budget is extended with stage_budget true, "
+                         f"one completed at the threshold without it (its last stage: {reason})")
     if state.get("extended", 0) >= cfg.extend_steps or state["status"] != "completed":
         return
-    if state["log"][-1]["reason"] != "budget":
-        raise ValueError(f"{cfg.run_dir}: extend_steps resumes a run completed under stage_budget")
     k = state["stage"]
+    if reason != "budget":
+        state.setdefault("extend_base", step)
     state["log"][-1].update(end_step=None, reason="running", extended_from=step)
     state.update(status="running", extended=cfg.extend_steps)
     for a, b in (("result.json", f"result_step{step}.json"), ("grid.json", f"grid_step{step}.json")):
@@ -546,8 +564,9 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
     bench = cfg.bench_steps > 0
     result_path = os.path.join(cfg.run_dir, "result.json")
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
-    if cfg.extend_steps and not cfg.stage_budget:
-        raise ValueError("extend_steps needs stage_budget true")
+    if cfg.extend_steps < 0 or (cfg.extend_steps and not cfg.stage_budget and cfg.extend_steps % cfg.check_interval):
+        raise ValueError(f"extend_steps must be >= 0, and without stage_budget a multiple of check_interval "
+                         f"({cfg.extend_steps}, {cfg.check_interval})")
     if not bench and os.path.exists(result_path) and cfg.extend_steps:
         reopen_completed(cfg)
     if not bench and os.path.exists(result_path):
@@ -702,7 +721,7 @@ def train(cfg: ExtrapTrainConfig, model_cfg: ModelConfig, stop_after: int = None
         rows = [json.loads(line) for line in f]
     checks = [r for r in rows if "check/value" in r]
     res = {"run": cfg.run_name, "status": state["status"], "end_step": step, "stages": state["log"],
-           "stages_passed": sum(e["reason"] in ("passed", "completed") or bool(e.get("check_passed"))
+           "stages_passed": sum(e["reason"] in ("passed", "completed", "extended") or bool(e.get("check_passed"))
                                 for e in state["log"]),
            "num_stages": len(depths), "d_train": depths[-1], "bptt": cfg.bptt,
            "last_check": checks[-1] if checks else None}

@@ -2,12 +2,14 @@
 stage A; README.md, "Bounded latent reasoning, stage A: the walker"). No training.
 
     python -m looped_lm.extrap.walker --runs RUN_DIR [RUN_DIR ...] --out PATH [--depths 1,2,3,4]
-        [--samples 2000] [--n_max 0] [--ckpt latest] [--device cuda] [--bs 256]
+        [--samples 2000] [--n_max 0] [--ckpt latest] [--eval_seed 12345] [--device cuda] [--bs 256]
     python -m looped_lm.extrap.walker --out PATH --report
 
 The runs: proposal runs (train_extrap --proposal: "Q: x try c ?", the walk from the named child c to
 the target t or to ⊥, which "⊥ > ⊥" holds) with the hard handoff. The held-out sets: data.eval_set
-per walk depth h (split eval, EVAL_SEED, stream h), each side drawn with probability 1/2 per query.
+per walk depth h (split eval, stream h; --eval_seed, by default EVAL_SEED, the stage checks' seed,
+whose first check_samples samples they read; another seed gives a set they never saw), each side
+drawn with probability 1/2 per query.
 Query 0 makes the gate; all queries are reported alongside. The decoded node at iteration k: the
 argmax of head(h_k) over the node tokens and ⊥ (frozen.walk_ids), the token the hard handoff hands on.
 
@@ -43,7 +45,7 @@ import torch
 
 from ..dataset_generation.vocab import DEAD_END
 from .cot import listed_targets
-from .data import attention_mask, eval_set, isolation, n_range
+from .data import EVAL_SEED, attention_mask, eval_set, isolation, n_range
 from .frozen import frozen_readout, walk_ids
 from .grid import frozen_handoff, load_run
 
@@ -195,22 +197,24 @@ def curriculum(run_dir: str):
     with open(path) as f:
         res = json.load(f)
     return {"status": res["status"], "end_step": res["end_step"], "stages_passed": res["stages_passed"],
-            "stages": [{k: e.get(k) for k in ("stage", "max_depth", "start_step", "end_step", "reason")}
+            "stages": [{k: e.get(k) for k in ("stage", "max_depth", "start_step", "end_step", "reason", "check",
+                                              "extended_from", "check_passed")}
                        for e in res["stages"]]}
 
 
 def walker_run(run_dir: str, device, depths=DEPTHS, samples: int = 2000, n_max: int = 0, ckpt: str = "latest",
-               bs: int = 256) -> dict:
+               bs: int = 256, eval_seed: int = EVAL_SEED) -> dict:
     model, t, data, ck = load_run(run_dir, ckpt, device)
     if not t.get("proposal") or frozen_handoff(t) != "hard" or not t.get("absorbing_dead_end"):
         raise ValueError(f"{run_dir}: walker reads proposal runs with the hard handoff and absorbing_dead_end")
     d_train = max(int(x) for x in t["stages"].split(","))
     n_max = n_max or n_range(d_train, t["n_ratio"], t.get("n_offset", 0))[1]
     amp = torch.device(device).type == "cuda"
-    out = {"run": run_dir, "step": ck.get("step"), "ckpt": ckpt, "samples": samples, "n_max": n_max,
+    out = {"run": run_dir, "step": ck.get("step"), "ckpt": ckpt, "samples": samples, "eval_seed": eval_seed,
+           "n_max": n_max,
            "n_long": 4 * n_max, "curriculum": curriculum(run_dir), "depths": {}}
     for h in depths:
-        batch = eval_set(data, h, samples)
+        batch = eval_set(data, h, samples, eval_seed)
         out["depths"][str(h)] = walker_set(model, batch, h, n_max, 4 * n_max, device, amp, isolation(t),
                                            data.num_targets, bs)
     out["gate"] = run_gate(out)
@@ -223,8 +227,10 @@ def _f(x, nd=3):
 
 def print_run(r: dict) -> None:
     name = os.path.basename(r["run"].rstrip("/"))
-    print(f"## {name} (step {r['step']}, {r['ckpt']}; {r['samples']} samples per depth; n_max {r['n_max']}, "
-          f"long {r['n_long']})\n")
+    seed = r.get("eval_seed", EVAL_SEED)
+    print(f"## {name} (step {r['step']}, {r['ckpt']}; {r['samples']} samples per depth, split eval seed {seed}"
+          f"{' (the stage checks read its first samples)' if seed == EVAL_SEED else ' (never read by the stage checks)'}"
+          f"; n_max {r['n_max']}, long {r['n_long']})\n")
     c = r.get("curriculum")
     if c is None:
         print("curriculum: no result.json\n")
@@ -232,8 +238,10 @@ def print_run(r: dict) -> None:
         print(f"curriculum: {c['status']} at step {c['end_step']}, {c['stages_passed']} of {len(c['stages'])} "
               f"stages passed")
         for e in c["stages"]:
+            ext = (f" (passed at step {e['extended_from']}, then a fixed extension; last check {_f(e.get('check'))})"
+                   if e.get("extended_from") is not None else "")
             print(f"- stage {e['stage']} (h <= {e['max_depth']}): steps {e['start_step']} – {e['end_step']}, "
-                  f"{e['reason']}")
+                  f"{e['reason']}{ext}")
         print()
     print("per-hop accuracy, query 0 (the true node handed over): k = 1 ... h + 1 pooled over the sides, "
           "then the confirmation hops\n")
@@ -287,6 +295,7 @@ def main(argv=None):
     p.add_argument("--samples", type=int, default=2000)
     p.add_argument("--n_max", type=int, default=0)
     p.add_argument("--ckpt", default="latest")
+    p.add_argument("--eval_seed", type=int, default=EVAL_SEED)
     p.add_argument("--device", default="cuda")
     p.add_argument("--bs", type=int, default=256)
     p.add_argument("--report", action="store_true")
@@ -304,7 +313,7 @@ def main(argv=None):
     depths = tuple(int(x) for x in a.depths.split(","))
     res = {"complete": False, "runs": []}
     for run in a.runs:
-        r = walker_run(run, device, depths, a.samples, a.n_max, a.ckpt, a.bs)
+        r = walker_run(run, device, depths, a.samples, a.n_max, a.ckpt, a.bs, a.eval_seed)
         res["runs"].append(r)
         res["complete"] = len(res["runs"]) == len(a.runs)
         if res["complete"]:

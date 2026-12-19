@@ -35,6 +35,7 @@
 - **Data:** single-fork graphs. Walks start at the child of x named by the proposal, either branch, and run to the target (self-loop) or to `⊥` (absorbing).
 - **Depth is counted from the proposed child,** so the curriculum includes genuine two-hop walks from the start. The existing generator has no fork at depth 1.
 - **Training:** teacher-forced handoff with supervision at every hop, `⊥` and its self-loop included. Depths 1 and 2 are mixed from the start, with a curriculum to depth 4.
+- **After the last stage passes, training continues for a fixed 5,000 steps.** The gate is read on the final checkpoint, on a held-out set the stage checks never used. The first attempt stopped at the first check at or above 0.98, the gate's own line, and passed in 2 of 3 seeds.
 - **Gate:** per-hop accuracy ≥ 0.98, and halting outcome (success or failure) ≥ 0.98, at the trained depths, in 3 of 3 seeds.
 - **Then freeze the walker.** This plays the role of the frozen backbone.
 
