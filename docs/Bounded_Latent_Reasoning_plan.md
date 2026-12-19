@@ -57,7 +57,10 @@
   - end to end: the final answer is the true target (keep: the first walk's halting node; switch: Q′'s; any output other than c or the other child is wrong);
   - the walker's own accuracy is the rule pipeline: the same frozen walks, with the decision made by rule (keep on success, switch on failure, unresolved wrong);
   - every criterion per seed, in 3 of 3 seeds.
-- **Reading set before results:** keeping needs only c (one edge ends at c); switching needs x. If keeping is ≥ 0.98 and switching fails, we read it as o′ lacking x, and the fallback is a second layer. On failure samples, the pointer's attention mass on the edges leaving x is logged.
+- **Reading set before results:** keeping needs only c (one edge ends at c); switching needs x. On failure samples, the pointer's mass on x > c′, on x > c and on every other edge, and the decision's distribution over c, c′ and neither, are reported for each run's final checkpoint and at each check of main_s0. At 5,000 steps (set after a 1,000-step bench kept on every success and switched on no failure):
+  - switching ≥ 0.98: test 1 is scored as planned;
+  - failures stay on c: the outcome isn't changing the decision; the flag arm against main locates where;
+  - failures mostly "neither": o′ lacks x. The fallback is a second pointer hop: the first finds the edge ending at c and reads its source; the second, with that source in the query, finds x's other edge. Not built yet.
 - **Predictions:** the main arm passes in 3 of 3 seeds (keeping and switching ≥ 0.98 per seed, end to end within 0.02 of the rule pipeline); the outcome-flag arm is within 0.01 of the main arm; the control is within 0.01 too (reported, not gated).
 - **Loss:** the decision only. The final answer is scored, not trained: the walker is frozen and receives a discrete node, so no gradient reaches the trainable parts from it.
 - **Control without the protected state:** the decision reads the prompt and the outcome directly: its query is formed from the walker's iteration-1 readout at the `?` and the outcome. The proposal is written in the prompt, so we expect this control to match. Test 1 is therefore a plumbing test: it checks that the outcome reaches the decision, not that the protected state is needed.

@@ -6,7 +6,7 @@ the pieces, the scoring and the criteria). The stage A walker stays frozen; only
     python -m looped_lm.extrap.exclusion --walker ... --arm main --bench_steps 200   (the step time, and the
         decision loss, keeping and switching on bench_samples per depth of seed 12345 at step 0 and at the
         last step; nothing written)
-    python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB_*
+    python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB_* [--checks checkpoints/extrap/blrB_main_s0]
 
 One sample: stage A's prompt (4 queries generated) cut after query 0's "?" (slot p0), so the graphs
 are stage A's and the other queried components are distractors.
@@ -37,7 +37,9 @@ keeping (decision c, over observed successes), switching (decision c', over obse
 unresolved, end to end (the final answer the true target: keep, the first walk's halting node; c',
 the walk from c'; any other output, wrong), the rule pipeline (the same walks, keep on success,
 switch on failure, unresolved wrong), the single walk from the right child, and the pointer's mass on
-the edges leaving x. The run passes if keeping and switching are >= 0.98 and end to end is within 0.02
+the edges leaving x. On failures, the report also gives the mass on x > c', on x > c and on every
+other edge, and the decision's distribution over c, c' and neither, at the final checkpoint and
+(--checks) at each check. The run passes if keeping and switching are >= 0.98 and end to end is within 0.02
 of the rule pipeline. --report: per run, then per seed the flag arm against main (within 0.01 on each
 of keeping, switching, end to end) and the control (reported), and the verdict of test 1: main passes
 in every seed and the flag arm is within 0.01 in every seed.
@@ -552,6 +554,41 @@ def _f(x, nd=3):
     return "–" if x is None else f"{x:.{nd}f}"
 
 
+def failures(d: dict) -> dict:
+    """On a summary's failure samples: the pointer's mass on x > c', on x > c and on every other edge, and
+    the decision's distribution over c, c' and neither (None without failures)."""
+    xm, sw, ne = d["x_mass"]["failure"], d["switching"], d["neither_after_failure"]
+    if not d["n_failure"] or sw is None:
+        return {"n": d["n_failure"], "mass": None, "decision": None}
+    return {"n": d["n_failure"], "mass": {"x > c'": xm["x_other"], "x > c": xm["x_c"], "else": 1 - xm["from_x"]},
+            "decision": {"c": 1 - sw - ne, "c'": sw, "neither": ne}}
+
+
+def print_failures(rows: list, label: str) -> None:
+    """rows: (label value, summary) pairs; one line each (failures)."""
+    print(f"| {label} | failures | mass: x > c' / x > c / else | decision: c / c' / neither |")
+    print("|---|---|---|---|")
+    for key, d in rows:
+        f = failures(d)
+        m = " / ".join(_f(v) for v in f["mass"].values()) if f["mass"] else "–"
+        c = " / ".join(_f(v) for v in f["decision"].values()) if f["decision"] else "–"
+        print(f"| {key} | {f['n']} | {m} | {c} |")
+
+
+def print_checks(run_dir: str) -> None:
+    """The failure breakdown at every check of a run (metrics.jsonl: split eval seed EVAL_SEED)."""
+    path = os.path.join(run_dir, "metrics.jsonl")
+    if not os.path.exists(path):
+        print(f"{run_dir}: no metrics.jsonl\n")
+        return
+    with open(path) as f:
+        checks = [json.loads(line) for line in f if '"check"' in line]
+    print(f"### {os.path.basename(run_dir.rstrip('/'))}: failures at each check (split eval seed {EVAL_SEED}, "
+          f"pooled over the depths)\n")
+    print_failures([(c["step"], c["check"]["pooled"]) for c in checks], "step")
+    print()
+
+
 def print_run(r: dict) -> None:
     s = r["score"]
     print(f"## {r['run']} (arm {r['arm']}, seed {r['seed']}; walker {os.path.basename(r['walker'].rstrip('/'))} "
@@ -571,6 +608,9 @@ def print_run(r: dict) -> None:
           f"{_f(p['unresolved_switch'])})")
     print(f"- the run (keeping and switching >= {LINE}, end to end within {E2E_TOL} of the rule): **{r['case']}**"
           + (f" ({', '.join(r['failing'])})" if r["failing"] else "") + "\n")
+    print("failures, the final checkpoint:\n")
+    print_failures(list(s["depths"].items()) + [("all", s["pooled"])], "h")
+    print()
 
 
 def compare(runs: list) -> dict:
@@ -631,6 +671,8 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="python -m looped_lm.extrap.exclusion", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", metavar="RUN_DIR")
+    p.add_argument("--checks", nargs="*", default=[], metavar="RUN_DIR",
+                   help="with --report: also the failure breakdown at each check of these runs")
     for f in dataclasses.fields(ExclusionConfig):
         p.add_argument(f"--{f.name}", type=f.type if f.type in (int, float) else str, default=f.default)
     return p.parse_args(argv)
@@ -640,6 +682,9 @@ def main(argv=None):
     a = parse_args(argv)
     if a.report:
         report(a.report)
+        for d in a.checks:
+            print()
+            print_checks(d)
         return 0
     cfg = ExclusionConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(ExclusionConfig)})
     train(cfg)

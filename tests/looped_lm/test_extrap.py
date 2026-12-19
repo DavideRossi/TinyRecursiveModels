@@ -3212,6 +3212,10 @@ def test_exclusion_parts():
         assert ex.run_case(sm)["case"] == "pass"
         assert ex.run_case(dict(sm, keeping=0.979))["failing"] == ["keeping"]
         assert ex.run_case(dict(sm, end_to_end=sm["rule"] - 0.021))["failing"] == ["end_to_end"]
+        fd = ex.failures(sm)
+        assert fd["n"] == 2 and fd["decision"] == {"c": 0.0, "c'": 1.0, "neither": 0.0}
+        assert fd["mass"] == {"x > c'": 1.0, "x > c": 0.0, "else": 0.0}
+        assert ex.failures(dict(sm, n_failure=0, switching=None))["mass"] is None
         # 10. the walker's step
         for bad in (dict(expected_step=6),):
             try:
@@ -3257,6 +3261,11 @@ def test_exclusion_training_and_report():
             c = ex.report([os.path.join(d, x) for x in ("control", "m", "flag")])
         assert c["complete"] and set(c["seeds"][0]) == {"main", "flag", "control"}
         assert "Test 1:" in out.getvalue() and "| all |" in out.getvalue()
+        assert "failures, the final checkpoint" in out.getvalue()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ex.main(["--report", os.path.join(d, "m"), "--checks", os.path.join(d, "m")])
+        assert "failures at each check" in out.getvalue() and "| 2 | " in out.getvalue() and "| 4 | " in out.getvalue()
         fake = [{"seed": 0, "arm": a, "case": "pass", "score": {"pooled": {"keeping": 0.99, "switching": 0.99 - dk,
                                                                          "end_to_end": 0.97}}}
                 for a, dk in (("main", 0.0), ("flag", 0.01), ("control", 0.05))]

@@ -4186,8 +4186,13 @@ outer state, revised by the walk's outcome, decides: keep c, or switch to x's ot
 - **Test 1 holds** if, in each of the 3 seeds, the main arm keeps and switches at ≥ 0.98 and its end to
   end is within 0.02 of the rule pipeline, and the flag arm is within 0.01 of main on each of keeping,
   switching and end to end. The control is reported against the same 0.01, not gated.
-- **Reading:** keeping needs only c (one edge ends at c); switching needs x. Keeping ≥ 0.98 with
-  switching below reads as o′ lacking x; the fallback is a second layer.
+- **Readings at 5,000 steps** (set after a 1,000-step bench that kept on every success and switched
+  on no failure; on failures the report gives the mass on x > c′, on x > c and elsewhere, and the
+  decision's split over c, c′ and neither, at the end and at each check of main_s0):
+  - switching ≥ 0.98: test 1 is scored as planned;
+  - failures stay on c: the outcome isn't changing the decision; the flag arm against main locates where;
+  - failures mostly "neither": o′ lacks x; the fallback is a second pointer hop (the edge ending at c
+    gives its source, which then finds x's other edge). Not built.
 - **Predictions:** main passes in 3 of 3; the flag arm within 0.01 of main; the control within 0.01 too.
 
 ### Commands
@@ -4205,7 +4210,7 @@ for s in 0 1 2; do
     done
 done
 # 2. the report, from the fetched result.json files
-python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB_*
+python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB_* --checks checkpoints/extrap/blrB_main_s0
 ```
 
 ## Open directions
