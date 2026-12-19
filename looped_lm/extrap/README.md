@@ -112,8 +112,10 @@ four nodes; S-TF snapped and chain of thought):
   (a fixed 5,000 more steps, the final checkpoint, a held-out set the checks never read), by the
   rule: **the gate holds, 3 of 3** (lowest hop cell 0.996, lowest halting 0.987), as predicted.
 - **Bounded latent reasoning, stage B** (exclusion, test 1): a protected outer state, revised by the
-  frozen walker's outcome, decides keep or switch through a pointer over the edges; 3 arms × 3 seeds,
-  planned, not run.
+  frozen walker's outcome, decides keep or switch through a pointer over the edges. First attempt, by
+  the rule: test 1 doesn't hold, the main arm passes in 0 of 3 seeds. Every run keeps (0.957–1.000)
+  and none switches (0.000); on failures the main and flag arms' pointer goes flat, read as o′ lacking
+  x. Second attempt (the decision's pointer in two hops) planned.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4146,7 +4148,7 @@ only on the new set.
 **Then the walkers are frozen:** `blrA_s{0,1,2}`, `ckpt_latest`, play the frozen backbone in stages
 B and C.
 
-## Bounded latent reasoning, stage B: exclusion (planned, not run)
+## Bounded latent reasoning, stage B: exclusion (first attempt: test 1 doesn't hold, main 0 of 3; second attempt, two pointer hops, planned)
 
 Test 1 of `docs/Bounded_Latent_Reasoning_plan.md`, the reference copy for the setup, the scoring and
 the criteria; here the runs. The three stage A walkers (`blrA_s{0,1,2}`, `ckpt_latest`, steps 7,500 /
@@ -4195,11 +4197,11 @@ outer state, revised by the walk's outcome, decides: keep c, or switch to x's ot
     gives its source, which then finds x's other edge). Not built.
 - **Predictions:** main passes in 3 of 3; the flag arm within 0.01 of main; the control within 0.01 too.
 
-### Commands
+### Commands (the first attempt)
 
 ```bash
 # 0. bench (writes nothing): the step time, and the decision loss, keeping and switching on 64 per depth
-#    of seed 12345 at step 0 and at step 200 (is the decision learning?)
+#    of seed 12345 at step 0 and at the last step (is the decision learning?)
 sbatch -p "${PART:-l40s}" -J extrap_blrB_bench --time=00:30:00 slurm/extrap.sbatch exclusion \
     --walker checkpoints/extrap/blrA_s0 --arm main --bench_steps 200
 # 1. 3 arms x 3 seeds, seed s on walker s
@@ -4211,6 +4213,79 @@ for s in 0 1 2; do
 done
 # 2. the report, from the fetched result.json files
 python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB_* --checks checkpoints/extrap/blrB_main_s0
+```
+
+### Result: the first attempt
+
+**Benches (L40S):** 59–63 ms per step. At 200 steps (all warm-up) the pointer was still flat (decision
+loss 5.07 → 4.71; ln 160 = 5.08). At 1,000 steps it kept on every success and switched on no failure
+(loss 2.35).
+
+**Test 1, as the rule produced it: doesn't hold.** The main arm passes in 0 of 3 seeds; the flag arm
+is within 0.01 of main in 2 of 3. All 9 runs completed their 5,000 steps (about 6 minutes each), scored
+on split eval seed 34567, 2,000 per depth.
+
+| run | keeping | switching | failures: c / c′ / neither | failures, the pointer's mass: x > c′ / x > c / else | unresolved |
+|---|---|---|---|---|---|
+| main s0 | 0.999 | 0.000 | 0.000 / 0.000 / 1.000 | 0.008 / 0.008 / 0.984 | 19 |
+| main s1 | 1.000 | 0.000 | 0.000 / 0.000 / 1.000 | 0.008 / 0.008 / 0.984 | 7 |
+| main s2 | 0.999 | 0.000 | 0.000 / 0.000 / 1.000 | 0.008 / 0.009 / 0.983 | 3 |
+| flag s0 | 0.957 | 0.000 | 0.000 / 0.000 / 1.000 | 0.008 / 0.009 / 0.983 | 19 |
+| flag s1 | 1.000 | 0.000 | 0.000 / 0.000 / 1.000 | 0.008 / 0.010 / 0.982 | 7 |
+| flag s2 | 1.000 | 0.000 | 0.000 / 0.000 / 1.000 | 0.008 / 0.009 / 0.983 | 3 |
+| control s0 | 1.000 | 0.000 | 1.000 / 0.000 / 0.000 | 0.008 / 0.103 / 0.890 | 19 |
+| control s1 | 1.000 | 0.000 | 1.000 / 0.000 / 0.000 | 0.007 / 0.098 / 0.894 | 7 |
+| control s2 | 1.000 | 0.000 | 0.999 / 0.000 / 0.001 | 0.007 / 0.112 / 0.881 | 3 |
+
+- **The main and flag arms:** the outcome reaches the decision, but only as on or off. After a success
+  the pointer finds c (keeping 0.999–1.000; flag s0 0.957); after a failure it goes flat, 0.008 on each
+  of x's two edges against 1/160 = 0.006 for an even pointer, and the decision falls on ⊥ (the
+  destination of the most edges): "neither" in every failure.
+- **main s0's checks:** the failure breakdown is the same at every check from step 500 to 5,000 (0.008
+  / 0.008 / 0.984, all "neither"): nothing on failures was learned after the first 500 steps.
+- **The control:** its query holds the outcome directly, yet it keeps on failures too (c in
+  99.9–100%), with 0.10–0.11 of the mass on x > c.
+- **By the reading set before results:** failures mostly "neither", so **o′ lacks x**; the fallback is
+  a second pointer hop.
+- **End to end, pending a rescore.** The scoring compared each final answer with the proposed walk's
+  own terminal, ⊥ on the failure side, instead of the graph's target, so the end-to-end, rule-pipeline
+  and single-walk columns of the runs' result.json are wrong (the rule pipeline about 0.50, the
+  control's end to end 0.995 though it never switches). Keeping, switching, the decisions and the
+  masses are right, and the verdict doesn't depend on those columns (switching is 0.000 everywhere;
+  flag s0 also misses on keeping). The fix follows the path child's chain to its target (`follow`); the
+  runs are rescored from their final weights (`--rescore`), and these columns will be filled in then.
+
+### Second attempt: two pointer hops (planned, not run)
+
+The fallback set before results, as a readout option (`--pointer_hops 2`) for all three arms:
+- **Hop 1:** a query from o′ (the control: its own query input) over the edges, reading the attended
+  edges' source embeddings. Intended: the edge ending at c, so it reads x.
+- **Hop 2:** a query from [o′; hop 1's output] over the edges, as the first attempt's pointer; the
+  decision is hop 2's.
+- **Trainable parameters:** main 919,808, flag 657,408, control 591,872.
+- **Unchanged:** the walkers, the data, the fixed 5,000 steps, the checks, the criteria. **Scored on a
+  fresh seed:** split eval seed 45678 (2,000 per depth), not 34567.
+- **Reported in addition,** on successes and failures separately: hop 1's mass on the edge ending at
+  c; hop 2's on x > c′, x > c and everything else.
+- **Predictions, set before results:** the main and flag arms pass test 1 (keeping and switching ≥ 0.98
+  per seed, end to end within 0.02 of the rule pipeline); the control is reported.
+
+```bash
+# 1. the rescore of the first attempt (end to end against the true target; result.json rewritten, the
+#    earlier one kept as result_scoring1.json)
+sbatch -p "${PART:-l40s}" -J extrap_blrB_rescore --time=01:00:00 slurm/extrap.sbatch exclusion \
+    --rescore checkpoints/extrap/blrB_{main,flag,control}_s{0,1,2}
+# 2. the second attempt: 3 arms x 3 seeds, two pointer hops, scored on seed 45678
+for s in 0 1 2; do
+    for arm in main flag control; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrB2_${arm}_s$s --time=01:00:00 slurm/extrap.sbatch exclusion \
+            --walker checkpoints/extrap/blrA_s$s --arm $arm --seed $s --run_name blrB2_${arm}_s$s \
+            --pointer_hops 2 --score_seed 45678
+    done
+done
+# 3. the reports
+python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB_*
+python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB2_* --checks checkpoints/extrap/blrB2_main_s0
 ```
 
 ## Open directions
@@ -4693,4 +4768,11 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
   - end to end equals the rule pipeline when the decisions are the rule's; the run's case at its
     lines; the walker's gated step enforced;
   - a run interrupted and resumed, scored on a seed the checks never read, the three arms in the
-    report and the per-seed comparison; the bench; refused configs.
+    report and the per-seed comparison; the bench; refused configs;
+  - end to end on real targets: the true target (`follow`) is the generator's; with an oracle walker
+    (the graph's own walks) the rule pipeline and the single walk are 1.0 and end to end counts the
+    right decisions;
+  - two pointer hops: hop 1 attending fully to x > c returns E(x), which hop 2's query reads;
+    gradients reach both hops in every arm; with one hop the first attempt's pieces and readout;
+  - `--rescore` from the final weights (also of a run saved before `pointer_hops`), the earlier result
+    kept once; a two-hop run's report; no comparison across hop counts.

@@ -3169,6 +3169,38 @@ def test_exclusion_parts():
         for i in range(B):
             q = make_sample(task, EVAL_SEED, i, "eval", stream=2).queries[0]
             assert {int(prep["c"][i]), int(prep["other"][i])} == set(q["branch_order"])
+            assert int(prep["true_target"][i]) == q["target"]
+        ok = prep["true_success"]
+        assert bool(ok.any()) and bool((~ok).any())
+        assert torch.equal(prep["true_target"][ok], prep["terminal"][ok]) and bool((prep["terminal"][~ok] == DEAD_END).all())
+        # 5b. end to end on real targets: with the walks replaced by the graph's own (an oracle walker), the
+        # rule pipeline and the single walk are exact, and end to end counts the right decisions
+        from looped_lm.dataset_generation.vocab import TARGETS as _T
+
+        def oracle(tok, p0_, n_):
+            t0 = int((tok[0] == _T).int().argmax())
+            src, dst = tok[:, 1:t0:3], tok[:, 3:t0:3]
+            node, out_ = tok[:, p0_ - 1], []
+            for _ in range(n_):
+                out_.append(node)
+                node = (dst * (src == node[:, None])).sum(1)
+            return torch.stack(out_, 1)
+        real_walk = ex.walk
+
+        def fake_walk(model_, tok, p0_, n_, isolate, keep=None):
+            return oracle(tok, p0_, n_), real_walk(model_, tok, p0_, n_, isolate, keep)[1]
+        ex.walk = fake_walk
+        try:
+            big = eval_set(data, 2, 24)
+            arr = ex.evaluate_set(model, heads, big, n, iso, data.num_targets, False, 8, True)
+        finally:
+            ex.walk = real_walk
+        sm = ex.summarize(arr)
+        assert sm["n_unresolved"] == 0 and sm["rule"] == 1.0 and sm["single_walk"] == 1.0
+        right = ((arr["outcome"] == ex.O_SUCCESS) & (arr["decision"] == arr["c"])) | \
+                ((arr["outcome"] == ex.O_FAILURE) & (arr["decision"] == arr["other"]))
+        assert torch.equal(arr["outcome"] == ex.O_SUCCESS, arr["true_success"])
+        assert abs(sm["end_to_end"] - right.float().mean().item()) < 1e-9
         # 6. the record, the outcomes, the pointer's decision
         assert ex.record_mask(torch.tensor([0, 2]), 3).tolist() == [[True] * 3, [True, True, False]]
         tg = torch.tensor([[7, 8]] * 4)
@@ -3231,6 +3263,56 @@ def test_exclusion_parts():
             pass
 
 
+def test_exclusion_pointer_hops():
+    """The fallback readout (pointer_hops 2): hop 1 attending fully to x > c returns E(x), and that is what
+    hop 2's query reads; gradients reach both hops in every arm; with one hop the pieces and the readout are
+    the first attempt's."""
+    from looped_lm.extrap import exclusion as ex
+    from looped_lm.dataset_generation.vocab import ASK
+    torch.manual_seed(0)
+    E = torch.randn(12, 8)
+    src, dst = torch.tensor([[1, 1, 2, 3]]), torch.tensor([[4, 5, 6, 7]])     # x = 1 > c = 4, x > c' = 5, ...
+    onehot = torch.tensor([[1.0, 0, 0, 0]])
+    assert torch.equal(ex.read_sources(onehot, src, E), E[1][None])
+    assert torch.allclose(ex.read_sources(torch.tensor([[0.5, 0, 0.5, 0]]), src, E), (E[1] + E[2])[None] / 2)
+    with tempfile.TemporaryDirectory() as d:
+        rd = _tiny_walker(d)
+        model, t, data, n, _ = ex.load_walker(rd, "cpu")
+        iso = isolation(t)
+        prep = ex.prepare(eval_set(data, 2, 6), data.num_targets)
+        forced = torch.tensor([0, 1, 0, 1, 0, 1])
+        Em = model.embed.weight.detach().float()
+        for arm in ex.ARMS:
+            h2 = ex.Heads(arm, 32, model.embed.weight[ASK], hops=2)
+            names = {k.split(".")[0] for k, _ in h2.named_parameters()}
+            assert {"h1_norm", "h1_q", "h1_k", "r_norm"} <= names
+            r = ex.forward(model, h2, prep, n, iso, False, outcome=forced)
+            assert r["alpha1"] is not None and torch.allclose(r["alpha1"].sum(1), torch.ones(6))
+            ex.decision_loss(r, prep).backward()
+            for name, p_ in h2.named_parameters():
+                assert p_.grad is not None and float(p_.grad.abs().sum()) > 0, (arm, name)
+            # hop 1 forced onto x > c: hop 2's query reads E(x)
+            xc = (prep["src"] == prep["x"][:, None]) & (prep["dst"] == prep["c"][:, None])
+            h2.hop1 = lambda qin, keys, m=xc: m.float()
+            r = ex.forward(model, h2, prep, n, iso, False, outcome=forced)
+            assert torch.allclose(ex.read_sources(r["alpha1"], prep["src"], Em), Em[prep["x"]])
+            qin = r["o2"] if arm != "control" else None
+            if qin is not None:
+                keys = ex.edge_keys(model, prep["src"], prep["dst"])
+                assert torch.allclose(r["alpha"], h2.pointer(qin, keys, Em[prep["x"]]))
+        h1 = ex.Heads("main", 32, model.embed.weight[ASK], hops=1)
+        assert not any(k.startswith(("h1_", "r_norm")) for k in h1.state_dict()) and h1.q.in_features == 32
+        r = ex.forward(model, h1, prep, n, iso, False, outcome=forced)
+        assert r["alpha1"] is None
+        assert torch.allclose(r["alpha"], h1.pointer(r["o2"], ex.edge_keys(model, prep["src"], prep["dst"])))
+        for bad in (0, 3):
+            try:
+                ex.Heads("main", 32, model.embed.weight[ASK], hops=bad)
+                raise AssertionError(f"accepted hops {bad}")
+            except ValueError:
+                pass
+
+
 def test_exclusion_training_and_report():
     """A stage B run on a tiny walker: interrupted and resumed, completed with the score (a seed the checks
     never read) and the run's case; the three arms of one seed in the report; the bench; refused configs."""
@@ -3254,6 +3336,31 @@ def test_exclusion_training_and_report():
         rows = [json.loads(x) for x in open(os.path.join(d, "m", "metrics.jsonl"))]
         assert [r["step"] for r in rows if "check" in r] == [2, 4]
         assert ex.train(ex.ExclusionConfig(run_name="m", **kw)) == res
+        # rescore from the final weights, also a run saved before pointer_hops existed
+        ckp = os.path.join(d, "m", "ckpt_latest.pt")
+        ck = torch.load(ckp, weights_only=False)
+        del ck["config"]["pointer_hops"]
+        torch.save(ck, ckp)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rs = ex.rescore(os.path.join(d, "m"), "cpu", 4)
+        assert rs["rescored"] == "true targets" and rs["score"]["seed"] == ex.SCORE_SEED and rs["end_step"] == 4
+        assert json.load(open(os.path.join(d, "m", "result_scoring1.json")))["score"] == res["score"]
+        assert json.load(open(os.path.join(d, "m", "result.json")))["rescored"] == "true targets"
+        with contextlib.redirect_stdout(io.StringIO()):
+            ex.rescore(os.path.join(d, "m"), "cpu", 4)
+        assert json.load(open(os.path.join(d, "m", "result_scoring1.json")))["score"] == res["score"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            r2 = ex.train(ex.ExclusionConfig(run_name="h2", pointer_hops=2, score_seed=45678, **kw))
+        assert r2["pointer_hops"] == 2 and r2["score"]["seed"] == 45678 and "hop1" in r2["score"]["pooled"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ex.print_run(r2)
+        assert "the two hops" in out.getvalue() and "pointer hops 2" in out.getvalue()
+        try:
+            ex.compare([res, r2])
+            raise AssertionError("compared runs with different pointer_hops")
+        except ValueError:
+            pass
         for arm in ("flag", "control"):
             ex.train(ex.ExclusionConfig(run_name=arm, arm=arm, **kw))
         out = io.StringIO()
@@ -3278,7 +3385,7 @@ def test_exclusion_training_and_report():
             assert "step_ms" in ex.train(ex.ExclusionConfig(**dict(kw, bench_steps=2, bench_samples=4)))
         assert "bench check at step 0 (8 samples" in out.getvalue() and "bench check at step 2 " in out.getvalue()
         assert not os.path.exists(os.path.join(d, "bench"))
-        for bad in (dict(arm="x"), dict(score_seed=EVAL_SEED), dict(steps=3), dict(walker="")):
+        for bad in (dict(arm="x"), dict(score_seed=EVAL_SEED), dict(steps=3), dict(walker=""), dict(pointer_hops=3)):
             try:
                 ex.ExclusionConfig(run_name="bad", **dict(kw, **bad)).validate()
                 raise AssertionError(f"accepted {bad}")
