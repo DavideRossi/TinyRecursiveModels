@@ -22,6 +22,12 @@ One sample:
   marked edge on every other dead end (the distractors', the padding's, the filler), drawn the same way,
   with a decoy key uniform over all four.
 
+Stage D, selection (select=True): w uniform over 2 ... 4; every dead-end step keyed, from the key stream
+after the candidate order: kappa (the first w of a random permutation of the four key symbols; kappa[i - 1]
+the key of step b_i, padded with -1), the cued step m uniform over 1 ... w, the mapping sigma uniform over
+all 24; cue = b_m, kstar = kappa[m - 1] and istar the candidate with sigma[istar] = kstar. j and the marks are
+still drawn (unused), so the marks stream is the same as stage C's.
+
 Eval sets: split "eval", stream w (the dead end's walk depth fixed), d random; the precondition's sets
 (lock_set with same_depth): w = d = h.
 """
@@ -51,10 +57,10 @@ def _chain_edges(nodes: list) -> list:
 
 
 def lock_sample(split: str, seed: int, index: int, edges: int = 160, num_targets: int = 8, stream: int = 0,
-                w: int = None, d: int = None, key_seed: int = None) -> dict:
+                w: int = None, d: int = None, key_seed: int = None, select: bool = False) -> dict:
     """Sample `index` of (split, seed, stream): a pure function of its arguments (module docstring).
     w, d: fixed walk depths (else drawn); key_seed: the key's stream from this seed instead (tests: the
-    tokens don't depend on it)."""
+    tokens don't depend on it); select: stage D's keys and cue (module docstring)."""
     if num_targets < EXITS:
         raise ValueError(f"num_targets must be >= {EXITS}, got {num_targets}")
     ss = np.random.SeedSequence([NAMESPACE, SPLITS[split], int(seed), int(stream), int(index)])
@@ -62,7 +68,7 @@ def lock_sample(split: str, seed: int, index: int, edges: int = 160, num_targets
     if key_seed is not None:
         g_key = np.random.default_rng([NAMESPACE, int(key_seed)])
     draw = lambda r: int(r.integers(1, 5))  # noqa: E731
-    w = w or draw(g_shape)
+    w = w or (int(g_shape.integers(2, 5)) if select else draw(g_shape))
     d = d or draw(g_shape)
     j = int(g_marks.integers(1, w + 1))
     dist = [(draw(g_shape), draw(g_shape)) for _ in range(num_targets - EXITS)]
@@ -115,8 +121,15 @@ def lock_sample(split: str, seed: int, index: int, edges: int = 160, num_targets
     perm = g_key.permutation(EXITS)
     exits = [ex[i] for i in perm]
     walk2 = [chains[i] + [chains[i][-1]] * (4 - d) for i in perm]        # [4, 5]: e_i ... t_i, padded
-    istar = int(g_key.integers(EXITS))
-    sigma = g_key.permutation(EXITS)
+    if select:
+        kappa = g_key.permutation(EXITS)[:w]
+        m = int(g_key.integers(1, w + 1))
+        sigma = g_key.permutation(EXITS)
+        kstar = int(kappa[m - 1])
+        istar = int(np.flatnonzero(sigma == kstar)[0])
+    else:
+        istar = int(g_key.integers(EXITS))
+        sigma = g_key.permutation(EXITS)
     marks = []
     for de in dead_ends:
         k = int(g_marks.integers(len(de)))
@@ -125,7 +138,10 @@ def lock_sample(split: str, seed: int, index: int, edges: int = 160, num_targets
         raise ValueError(f"{len(marks)} distractor marks, more than {MAX_MARKS}")
     marks += [(-1, -1, -1)] * (MAX_MARKS - len(marks))
     bb = b + [DEAD_END]
-    return {"tok": np.asarray(tok, dtype=np.int64), "x": x, "a1": a1, "w": w, "d": d, "j": j,
+    extra = {}
+    if select:
+        extra = {"kappa": np.asarray(kappa.tolist() + [-1] * (EXITS - w), dtype=np.int64), "m": m, "cue": b[m - 1]}
+    return {**extra, "tok": np.asarray(tok, dtype=np.int64), "x": x, "a1": a1, "w": w, "d": d, "j": j,
             "b": np.asarray(b + [-1] * (4 - w), dtype=np.int64), "mark_src": bb[j - 1], "mark_dst": bb[j],
             "walk1": np.asarray(bb + [DEAD_END] * (4 - w), dtype=np.int64),
             "exits": np.asarray(exits, dtype=np.int64), "exit_targets": np.asarray([c[-1] for c in walk2]),
@@ -143,22 +159,26 @@ def lock_batch(split: str, seed: int, start: int, size: int, edges: int, num_tar
     return collate([lock_sample(split, seed, i, edges, num_targets, stream, **kw) for i in range(start, start + size)])
 
 
-def lock_set(seed: int, w: int, size: int, edges: int, num_targets: int, same_depth: bool = False) -> dict:
+def lock_set(seed: int, w: int, size: int, edges: int, num_targets: int, same_depth: bool = False,
+             select: bool = False) -> dict:
     """A held-out set: split eval, stream w, the dead end's walk depth w (same_depth: the exits' too)."""
-    return lock_batch("eval", seed, 0, size, edges, num_targets, stream=w, w=w, d=w if same_depth else None)
+    return lock_batch("eval", seed, 0, size, edges, num_targets, stream=w, w=w, d=w if same_depth else None,
+                      select=select)
 
 
 class LockStream(IterableDataset):
     """Training batches start, start + 1, ... (split train, stream 0, w and d drawn); worker k of K makes
     batches k, k + K, ..., so the stream is the same for any number of workers."""
 
-    def __init__(self, seed: int, batch_size: int, start: int, edges: int, num_targets: int):
+    def __init__(self, seed: int, batch_size: int, start: int, edges: int, num_targets: int, select: bool = False):
         self.seed, self.batch_size, self.start, self.edges, self.num_targets = seed, batch_size, start, edges, num_targets
+        self.select = select
 
     def __iter__(self):
         info = get_worker_info()
         k, nk = (info.id, info.num_workers) if info is not None else (0, 1)
         j = self.start + k
         while True:
-            yield lock_batch("train", self.seed, j * self.batch_size, self.batch_size, self.edges, self.num_targets)
+            yield lock_batch("train", self.seed, j * self.batch_size, self.batch_size, self.edges, self.num_targets,
+                             select=self.select)
             j += nk

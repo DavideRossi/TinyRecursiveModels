@@ -160,9 +160,11 @@ class Heads(nn.Module):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
 
-    def feedback(self, o: torch.Tensor, u: torch.Tensor, hs: torch.Tensor, rmask: torch.Tensor) -> torch.Tensor:
+    def feedback(self, o: torch.Tensor, u: torch.Tensor, hs: torch.Tensor, rmask: torch.Tensor,
+                 return_attn: bool = False):
         """f [B, W] over the record [h_1 ... h_n, u] (rmask: the valid hop entries): main, one attention with
-        its query from [rms(o); u]; pooling, W_v of the mean of the normed valid entries."""
+        its query from [rms(o); u]; pooling, W_v of the mean of the normed valid entries. return_attn: (f, the
+        weights [B, n + 1], the outcome entry last)."""
         rec = torch.cat([self.fb_norm(hs.float()), u[:, None]], 1)                    # [B, n + 1, W]
         valid = torch.cat([rmask, torch.ones_like(rmask[:, :1])], 1)
         if self.arm == "pooling":
@@ -171,7 +173,8 @@ class Heads(nn.Module):
             q = self.fb_q(torch.cat([_unit(o), u], -1))
             s = (self.fb_k(rec) @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])
             a = s.masked_fill(~valid, float("-inf")).softmax(-1)
-        return (a[..., None] * self.fb_v(rec)).sum(1)
+        f = (a[..., None] * self.fb_v(rec)).sum(1)
+        return (f, a) if return_attn else f
 
     def merge(self, o: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
         """o' = o + g * W_f f, g = sigmoid(W_g [rms(o); f] + b_g)."""

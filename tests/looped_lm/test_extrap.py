@@ -3715,6 +3715,205 @@ def test_retention_training_and_report():
         assert a.precondition and a.variant == "c2" and a.steps == 10000
 
 
+
+def _sample_hash(s):
+    import hashlib
+    import numpy as np
+    h = hashlib.sha256()
+    for k in sorted(s):
+        h.update(k.encode())
+        h.update(np.ascontiguousarray(np.asarray(s[k], dtype=np.int64)).tobytes())
+    return h.hexdigest()[:16]
+
+
+def test_selection_generator():
+    """Stage D's graphs (retention_data.py, select=True): stage C's samples unchanged; w over 2 ... 4; every
+    dead-end step keyed, the keys distinct (an injection of the four), padded; the cued step m uniform over
+    1 ... w; the cue b_m; the label the candidate the mapping pairs with the cued step's key; the tokens the
+    same for every key stream; the eval sets and the training stream."""
+    import numpy as np
+    from looped_lm.extrap import retention_data as rd
+    # stage C's samples, pinned before stage D's mode was added
+    assert _sample_hash(rd.lock_sample("train", 0, 0, 160, 8)) == "1be277246b061312"
+    assert _sample_hash(rd.lock_sample("train", 3, 7, 160, 8)) == "0ac8f0f36aae815a"
+    assert _sample_hash(rd.lock_sample("eval", 78901, 5, 160, 8, stream=2, w=2)) == "b7499405fcc6b302"
+    for i in range(40):
+        s = rd.lock_sample("train", 3, i, 160, 8, select=True)
+        w, kap = s["w"], s["kappa"].tolist()
+        assert 2 <= w <= 4 and len(set(kap[:w])) == w and all(0 <= k < 4 for k in kap[:w]) and kap[w:] == [-1] * (4 - w)
+        assert 1 <= s["m"] <= w and s["cue"] == s["b"][s["m"] - 1] and s["kstar"] == kap[s["m"] - 1]
+        assert s["sigma"][s["istar"]] == s["kstar"] and sorted(s["sigma"].tolist()) == [0, 1, 2, 3]
+        assert s["b"][:w].tolist() == s["walk1"][:w].tolist()
+    base = rd.lock_sample("train", 5, 0, select=True)
+    keys = [rd.lock_sample("train", 5, 0, key_seed=k, select=True) for k in range(8)]
+    assert all(np.array_equal(k["tok"], base["tok"]) and k["w"] == base["w"] for k in keys)
+    assert len({(k["m"], tuple(k["kappa"].tolist()), tuple(k["sigma"].tolist())) for k in keys}) > 1
+    tr = rd.lock_batch("train", 0, 0, 300, 160, 8, select=True)
+    assert set(tr["w"].tolist()) == {2, 3, 4}
+    b = rd.lock_set(777, 3, 1500, 160, 8, select=True)
+    assert (b["w"] == 3).all() and set(b["m"].tolist()) == {1, 2, 3}
+    for x, k_, lo, hi in ((b["m"] - 1, 3, 420, 580), (b["istar"], 4, 300, 450), (b["kstar"], 4, 300, 450)):
+        counts = torch.bincount(x, minlength=k_)
+        assert counts.min() >= lo and counts.max() <= hi, counts
+    stream = iter(rd.LockStream(0, 4, 2, 160, 8, select=True))
+    assert torch.equal(next(stream)["kappa"], rd.lock_batch("train", 0, 8, 4, 160, 8, select=True)["kappa"])
+
+
+def test_selection_parts():
+    """Stage D (docs/Bounded_Latent_Reasoning_plan.md): a step reached (iterations 1 ... i decoded b_1 ... b_i,
+    within the stop) and visited (every keyed step); each key on its step's entry only where reached, at the
+    entry's RMS; the cue added to u at u's RMS, in the query and the record's last entry; without the cue the
+    scores are the same for every cued step (the 1/w cap); pooling forgets the entries' order; the attention
+    statistics, the error offsets and the walker's own match on hand-set inputs; stage C's feedback unchanged;
+    gradients reach every piece of each arm and never the walker; main learns a fixed batch."""
+    from looped_lm.extrap import exclusion as ex
+    from looped_lm.extrap import retention as rt
+    from looped_lm.extrap import retention_data as rd
+    from looped_lm.extrap import selection as sl
+    from looped_lm.extrap.frozen import rms
+    from looped_lm.dataset_generation.vocab import DEAD_END
+    for arm, want in (("main", 592640), ("pooling", 396032)):
+        assert sum(p.numel() for p in rt.Heads("c2", arm, 256, torch.zeros(256)).parameters()) == want
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = ex.load_walker(wd, "cpu")
+        iso, nt, E = isolation(t), data.num_targets, t["edges"]
+        bt = rd.lock_set(4242, 3, 6, E, nt, select=True)
+        B = len(bt["tok"])
+        # reached and visited
+        dec = torch.full((B, n), DEAD_END)
+        dec[:, :3] = bt["b"][:, :3]
+        none = torch.zeros(B, dtype=torch.long)
+        assert sl.reached_of(dec, bt, none)[:, :3].all() and not sl.reached_of(dec, bt, none)[:, 3].any()
+        assert sl.reached_of(dec, bt, torch.full_like(none, 4))[:, :3].all()
+        early = sl.reached_of(dec, bt, torch.full_like(none, 2))
+        assert early[:, :2].all() and not early[:, 2:].any()
+        dec[0, 1] = DEAD_END
+        r0 = sl.reached_of(dec, bt, none)
+        assert r0[0].tolist() == [True, False, False, False] and r0[1:, :3].all()
+        # the keys
+        hs = torch.randn(B, n, 32)
+        K = torch.randn(B, 4, 32)
+        reach = torch.rand(B, 4) < 0.5
+        rec = sl.attach_keys(hs, reach, K)
+        diff = (rec - hs).abs().sum(-1) > 0
+        assert torch.equal(diff[:, :4], reach) and not diff[:, 4:].any()
+        assert torch.allclose(rms(rec[:, :4][reach] - hs[:, :4][reach]), rms(hs[:, :4][reach]), rtol=1e-4)
+        # the cue
+        u, c = torch.randn(B, 32), torch.randn(B, 32)
+        add = sl.add_cue(u, c) - u
+        assert torch.allclose(rms(add), rms(u), rtol=1e-4)
+        assert torch.allclose(torch.nn.functional.cosine_similarity(add, c), torch.ones(B), atol=1e-5)
+        # attention statistics, error offsets, the walker's own match
+        a = torch.tensor([[0.1, 0.6, 0.1, 0.1, 0.0, 0.1], [0.5, 0.1, 0.1, 0.0, 0.0, 0.3]])
+        st = sl.attention_stats(a, torch.tensor([2, 2]), torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]]).bool(),
+                                torch.ones(2, 5, dtype=torch.bool))
+        for k, want in (("attn_cued", [0.6, 0.1]), ("attn_other_keyed", [0.2, 0.5]), ("attn_unkeyed", [0.1, 0.1]),
+                        ("attn_outcome", [0.1, 0.3])):
+            assert torch.allclose(st[k], torch.tensor(want)), k
+        assert st["attn_argmax"].tolist() == [True, False]
+        eb = {"sigma": torch.tensor([[2, 1, 3, 0]] * 3), "kappa": torch.tensor([[0, 2, -1, -1]] * 3),
+              "m": torch.tensor([2, 2, 2])}
+        assert sl.error_offset(torch.tensor([0, 3, 2]), eb).tolist() == [0, -1, sl.ABSENT]
+        hs2 = torch.zeros(2, 5, 3)
+        hs2[0, 2, 0] = 1.0
+        hs2[1, 4, 1] = 1.0
+        mask = torch.ones(2, 5, dtype=torch.bool)
+        mask[1, 4] = False
+        hs2[1, 1, 1] = 0.5
+        assert sl.own_match(hs2, torch.tensor([[1.0, 0, 0], [0, 1.0, 0]]), mask).tolist() == [2, 1]
+        for arm in sl.ARMS:
+            torch.manual_seed(0)
+            h = rt.Heads("c2", arm, 32, model.embed.weight[ASK])
+            r = sl.forward(model, h, bt, n, iso, nt, False, force_visit=True)
+            assert r["labelled"].all() and r["scores"].shape == (B, 4) and r["attn"].shape == (B, n + 1)
+            cue = model.embed.weight.detach().float()[bt["cue"]]
+            assert torch.allclose(r["u2"], sl.add_cue(h.u(r["outcome"]), cue))
+            rec = sl.attach_keys(ex.walk(model, bt["tok"], bt["tok"].shape[1] - 1, n, iso)[1], r["reached"],
+                                 h.keys(bt["kappa"].clamp(min=0)))
+            f, a_ = h.feedback(r["o"], r["u2"], rec, r["rmask"], return_attn=True)
+            assert torch.allclose(f, r["f"]) and torch.allclose(a_, r["attn"])
+            assert torch.allclose(h.feedback(r["o"], r["u2"], rec, r["rmask"]), f)     # stage C's call unchanged
+            # without the cue, the scores are the same whichever step is cued
+            recue = [dict(bt, m=torch.full_like(bt["m"], mm), cue=bt["b"][:, mm - 1]) for mm in (1, 2, 3)]
+            nc = [sl.forward(model, h, x, n, iso, nt, False, cue=False, force_visit=True)["scores"] for x in recue]
+            assert all(torch.equal(x, nc[0]) for x in nc)
+            wc = [sl.forward(model, h, x, n, iso, nt, False, force_visit=True)["scores"] for x in recue]
+            assert any(not torch.allclose(x, wc[0]) for x in wc[1:])
+            if arm == "pooling":
+                pi = torch.randperm(n)
+                full = torch.ones(B, n, dtype=torch.bool)
+                assert torch.allclose(h.feedback(r["o"], r["u2"], rec, full), h.feedback(r["o"], r["u2"], rec[:, pi], full),
+                                      atol=1e-5)
+            h.zero_grad()
+            rt.decision_loss(sl.forward(model, h, bt, n, iso, nt, False, force_visit=True), bt).backward()
+            assert all(p.grad is None for p in model.parameters())
+            for nm, p in h.named_parameters():
+                assert p.grad is not None and float(p.grad.abs().sum()) > 0, (arm, nm)
+        h = rt.Heads("c2", "main", 32, model.embed.weight[ASK])
+        opt = torch.optim.Adam(h.parameters(), lr=1e-2)
+        for _ in range(300):
+            opt.zero_grad()
+            rt.decision_loss(sl.forward(model, h, bt, n, iso, nt, False, force_visit=True), bt).backward()
+            opt.step()
+        assert torch.equal(sl.forward(model, h, bt, n, iso, nt, False, force_visit=True)["choice"], bt["istar"])
+        r = sl.forward(model, h, bt, n, iso, nt, False)
+        assert torch.equal(r["visited"], sl.reached_of(r["dec"], bt, r["stop"]).sum(1) == bt["w"])
+
+
+def test_selection_training_and_report():
+    """Stage D's runs: training writes the config, the metrics, the checkpoint and the result (per w, per
+    (w, m), the loss split, the attention, the errors, the walker's own match); resume after an interruption;
+    the bench; the report with test 3's verdict, pooling against 0.90 and the prediction, and the reading
+    rule; the checks; refusals."""
+    import contextlib
+    import io
+    from looped_lm.extrap import selection as sl
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, check_samples=3, score_samples=3, log_interval=1,
+                  ckpt_interval=100, num_workers=0, device="cpu", batch_size=4, warmup_steps=2, eval_bs=8)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r1 = sl.train(sl.SelectionConfig(run_name="m0", arm="main", **kw))
+            assert sl.train(sl.SelectionConfig(run_name="p0", arm="pooling", **kw), stop_after=2) == {"interrupted_at": 2}
+            r2 = sl.train(sl.SelectionConfig(run_name="p0", arm="pooling", **kw))
+            bench = sl.train(sl.SelectionConfig(run_name="", bench_steps=2, arm="main", **kw))
+        assert "resumed" in out.getvalue() and bench["step_ms"] > 0 and r2["end_step"] == 4
+        for r in (r1, r2):
+            s = r["score"]
+            p = s["pooled"]
+            assert r["case"] in ("pass", "fail") and r["criterion"] == "conditional >= 0.9" and "near_chance" in r
+            assert s["seed"] == 89012 and p["n"] == 9 and set(s["by_w"]) == {"2", "3", "4"} and len(s["by_wm"]) == 9
+            assert {"visit_rate", "conditional", "overall", "end_to_end", "ceiling", "loss_visited", "loss_unvisited",
+                    "n_unvisited", "own_match", "own_next", "errors", *sl.ATTN} <= set(p)
+            assert {"conditional", "attn_cued", "attn_argmax", "own_match"} <= set(s["by_wm"]["4,4"])
+        with open(os.path.join(d, "m0", "metrics.jsonl")) as f:
+            assert sum('"check"' in line for line in f) == 2
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.report([os.path.join(d, x) for x in ("m0", "p0", "nothing")])
+            sl.main(["--checks", os.path.join(d, "m0")])
+        s = out.getvalue()
+        for want in ("Test 3:", "Uniform pooling:", "the walker's own match", "mass on the cued entry",
+                     "loss, unvisited (n)", "no result.json", "each check"):
+            assert want in s, want
+        fake = lambda a, seed, case, near=False: {"arm": a, "seed": seed, "case": case, "near_chance": near}  # noqa: E731
+        main3 = [fake("main", 0, "pass"), fake("main", 1, "pass"), fake("main", 2, "fail")]
+        c = sl.compare(main3 + [fake("pooling", k, "fail", k < 2) for k in range(3)])
+        assert c["verdict"] == "holds" and c["reading"] == "shown" and c["pooling_near"] == 2
+        assert sl.compare(main3 + [fake("pooling", 0, "fail"), fake("pooling", 1, "pass")])["reading"] == "not shown"
+        assert sl.compare(main3 + [fake("pooling", 0, "fail")])["reading"] == "pending"
+        assert sl.compare([fake("main", k, "fail") for k in range(3)])["reading"] is None
+        for bad in (dict(arm="oracle"), dict(score_seed=12345), dict(steps=5), dict(walker="")):
+            try:
+                sl.SelectionConfig(**dict(kw, run_name="x", **bad)).validate()
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        a = sl.parse_args(["--walker", wd, "--run_name", "r", "--arm", "pooling"])
+        assert a.arm == "pooling" and a.steps == 10000 and a.score_seed == 89012
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

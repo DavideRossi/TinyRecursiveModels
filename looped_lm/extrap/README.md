@@ -125,6 +125,8 @@ four nodes; S-TF snapped and chain of thought):
   into the record's copy of one step, only one step carries a key (selection isn't tested), and the
   harness matches the key against the candidates. Uniform pooling also holds for both, 3 of 3 each, as
   predicted: with one keyed step, carrying the key doesn't need selection.
+- **Bounded latent reasoning, stage D** (selection, test 3): every step of the dead end carries a key,
+  and the step that matters is named only at the end. Built; main and uniform pooling planned, not run.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -145,8 +147,9 @@ extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas
 extrap/head_slots.py    fork-tree S runs: per head of the lookup layer, which candidate it commits to, the coverage by width; --verdict (heads as slots): python -m looped_lm.extrap.head_slots
 extrap/walker.py        proposal runs (stage A of docs/Bounded_Latent_Reasoning_plan.md): per-hop accuracy, halting outcome, the gate (--eval_seed: a held-out set the checks never read): python -m looped_lm.extrap.walker
 extrap/exclusion.py     stage B of docs/Bounded_Latent_Reasoning_plan.md (exclusion, test 1): the outer position, the feedback head, the gate and the pointer readout on a frozen walker; training, scoring, the report: python -m looped_lm.extrap.exclusion
-extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the key, the mapping
+extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the key, the mapping; stage D's (select=True): every dead-end step keyed, the cued step
 extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retention, test 2): the precondition, the key in the record, the 4-way decision, the oracle and pooling arms; training, scoring and the report: python -m looped_lm.extrap.retention
+extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -4566,6 +4569,57 @@ C1's conditional accuracy by w, pooling against main (s0 / s1 / s2):
 - **What this leaves untested:** which of several observations matters. Stage C's single keyed step
   can be carried by any summary of the record, so the feedback head's attention isn't shown to select.
 
+## Bounded latent reasoning, stage D: selection (built; main and uniform pooling planned, not run)
+
+Test 3 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the graph, the pieces, the
+scoring, the criteria and the reading rule). Stage C's single keyed step was carried as well by uniform
+pooling; here every step of the dead end carries a key, and which step matters is revealed only at the
+end: can the feedback head select it?
+
+- **The graph** (`retention_data.py`, `select=True`): stage C's lock with w uniform over 2–4.
+- **The keys:** every dead-end step carries one of C2's four trainable symbols, distinct within the
+  sample (the first w of a random permutation). Step b_i is the iteration that decodes b_i; its record
+  entry gets h_i + rms(h_i)·unit(K), only if the walk reached it. No key on the ⊥ step.
+- **The cue:** m uniform over 1 … w; E(b_m), the walker's frozen embedding of that step's node, added
+  RMS-matched to the outcome entry: u′ = u(outcome) + rms(u)·unit(E(b_m)). u′ is the record's outcome
+  entry and the outcome part of the feedback head's query, which is otherwise unchanged. The label is
+  the exit the mapping pairs with the key at step m. The keys, the cue and the mapping come from the key
+  stream, so the prompt and the walk are the same whatever they are.
+- **Visited:** the walk reached every keyed step; the loss is on the visited samples.
+- **Arms:** main and uniform pooling, 3 seeds each. No-cue is capped at 1/w by construction (the label
+  is then uniform over the w keys present), so a unit test replaces the run. Pooling keeps which keys are
+  present but nearly forgets which step held which; run as the contrast. No oracle: the decision is
+  stage C's C2 decision exactly (its oracle 1.000 in 3 of 3).
+- **Trainable parameters:** C2's: main 592,640, pooling 396,032.
+- **Training and scoring:** a fixed 10,000 steps (batch 128, AdamW, lr 1e-3, warm-up 200); checks every
+  500 steps on split eval seed 12345, logged only; the final weights scored on a fresh split eval seed,
+  89012, 2,000 per w = 2, 3, 4: the visit rate, the conditional accuracy (the criterion), the overall
+  accuracy, 1/w, end to end and its ceiling, per w and per (w, m); the loss split by visited and
+  unvisited samples; the feedback head's mass on the cued entry and how often it is the argmax, per w
+  and m (with the mass on the other keyed entries, the unkeyed hop entries and the outcome entry); the
+  errors by the chosen key's step; **the walker's own match in every report:** how often the entry with
+  the highest E(b_m)·h_i (the walker's own logit for b_m, the head being tied) is entry m, and how often
+  m + 1.
+- **Criteria, set before results:** a main run passes with conditional accuracy ≥ 0.90; test 3 holds if
+  main passes in ≥ 2 of 3 seeds. **The reading rule:** main's pass counts as evidence that the head
+  selects only if every pooling seed stays below 0.90; if pooling reaches 0.90, main's pass is reported
+  as not showing selection.
+- **Predictions, set before results:** main passes; pooling within 0.05 of 1/w at each w (0.50, 0.33,
+  0.25), failing the 0.90 line.
+- **If main fails,** in order: the walker's own match; attention near uniform with accuracy near 1/w;
+  the argmax on entry m + 1 (the step's input node matched, not the decoded one); the argmax right but
+  the answer wrong (the value path); accuracy falling with w.
+
+```bash
+for s in 0 1 2; do
+    for arm in main pooling; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrD_${arm}_s$s --time=01:00:00 slurm/extrap.sbatch selection \
+            --arm $arm --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrD_${arm}_s$s
+    done
+done
+python -m looped_lm.extrap.selection --report checkpoints/extrap/blrD_* --checks checkpoints/extrap/blrD_main_s0 checkpoints/extrap/blrD_pooling_s0
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -5073,3 +5127,15 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
   - a run interrupted and resumed, the oracle and pooling arms, the precondition (stage A's gate on
     stage C graphs), the bench, the report with the verdicts per variant (and for pooling) and the
     checks, the loss split by visited and unvisited samples, refusals.
+- **Selection (stage D):**
+  - the generator: stage C's samples unchanged (pinned hashes); w over 2–4; the keys an injection of
+    the four, padded; m uniform over 1 … w; the cue b_m; the label the candidate the mapping pairs with
+    the cued step's key; the tokens the same for every key stream; the eval sets and the training stream;
+  - on a tiny random walker: a step reached (a prefix of the dead end, within the stop) and visited;
+    each key on its step's entry only where reached, at the entry's RMS; the cue at u's RMS, in the
+    query and the record's last entry; without the cue the scores are the same for every cued step (the
+    1/w cap); pooling forgets the entries' order; the attention statistics, the error offsets and the
+    walker's own match on hand-set inputs; stage C's feedback call unchanged; gradients reach every
+    piece of each arm and never the walker; the sizes at width 256; main learns a fixed batch;
+  - a run interrupted and resumed, the bench, the report (test 3's verdict, pooling against 0.90 and
+    the prediction, the reading rule) and the checks, refusals.

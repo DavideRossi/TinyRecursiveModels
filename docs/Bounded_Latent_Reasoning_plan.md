@@ -6,8 +6,9 @@
 
 1. **Exclusion.** After a tentative branch reaches `⊥`, can the model recover from a protected outer state and still reach the target?
 2. **Retention.** Can a fact met only inside a failed attempt survive the merge and decide a later choice? A second arm asks whether it survives as a fact, kept before its use is known.
+3. **Selection** (stage D, added after stage C). When several steps of a failed walk carry keys, and which one matters is revealed only at the end, can the feedback head select the right step?
 
-**Out of scope for now:** learning when to start an exploration; inferring what to try next from *how* a branch failed; selecting which of several observations to keep (see "Later"); the retrofit at LLM scale.
+**Out of scope for now:** learning when to start an exploration; inferring what to try next from *how* a branch failed; a feedback head that has to find the cue in the record itself (see "Later"); the retrofit at LLM scale.
 
 ## Setting (reused)
 
@@ -25,8 +26,8 @@
 | Proposal in the prompt (`Q: x try b1 ?`) | names the tentative branch; it comes before the `?` because attention is causal | stages A–B |
 | Outer state: a dedicated position after the query | holds the question and the tentative choice; frozen during the walk. o is its core output, from a trainable embedding | stage B |
 | Step record | each hop's vector before decoding, plus the outcome; discarded after the merge | – |
-| Feedback head | attention from the outer state and the outcome over the step record | stages B–C |
-| Gated update | o′ = o + g ⊙ W h. The decision's query is formed from o′ directly; no later position reads O, so its keys and values aren't recomputed (see "Later") | stages B–C |
+| Feedback head | attention from the outer state and the outcome over the step record | stages B–D |
+| Gated update | o′ = o + g ⊙ W h. The decision's query is formed from o′ directly; no later position reads O, so its keys and values aren't recomputed (see "Later") | stages B–D |
 | Decision readout | asked after the merge, whatever the outcome: test 1, keep or switch: a 2-way readout from o′; test 2, the exit: a 4-way choice among the locked fork's exits, supplied by the harness: o′ matched against the four exits' embeddings in C1, against the four mapping entries in C2 | stages B–C |
 
 ## Stages
@@ -107,7 +108,36 @@
   - **Caveats:** the key is injected into the record's copy of one step (the walker never carries it); only one step carries a key, so selection isn't tested; the harness matches the key against the candidates, so C2 shows the key survives the merge, not that it is used for a purpose revealed later.
 - **Uniform pooling:** for both variants (both main arms passed), 3 seeds each, as the main runs; the checks and the score log the loss split by visited and unvisited samples. **Prediction, set before results:** pooling passes for both variants (conditional accuracy ≥ 0.90 in ≥ 2 of 3 seeds), since only one step carries a key.
 - **Uniform pooling, as produced: holds for both variants, 3 of 3 seeds each,** as predicted. Conditional accuracy C1 0.995 / 0.996 / 0.995, C2 1.000 each. The loss on visited samples C1 0.014–0.016, C2 0.000; on the unvisited samples (18–34 per run) C1 4.1–7.1 and C2 9.7–31.3 nats a sample, confident and arbitrary. C2 pooling s0's check loss jumps too (0.272 at step 5,000), from the unvisited samples alone (visited 0.000).
-  - **Reading:** with one keyed step, carrying the key doesn't need selection. C2 pooling equals main (1.000 in every cell); C1 pooling dilutes slightly with w (0.987–0.989 at w = 4, against main's 0.997–0.999). Selection is the next question (see "Later": retrospective selection).
+  - **Reading:** with one keyed step, carrying the key doesn't need selection. C2 pooling equals main (1.000 in every cell); C1 pooling dilutes slightly with w (0.987–0.989 at w = 4, against main's 0.997–0.999). Selection is the next question (stage D).
+
+**Stage D: selection (test 3)**
+- **The question:** with every step of the dead end keyed and the step that matters named only at the end, does the feedback head select the right step? Stage C's single keyed step was carried as well by uniform pooling, so it didn't test this.
+- **What is reused, unchanged:** the frozen stage A walkers (`blrA_s{0,1,2}`), stage C's graph and prompt (`retention_data.py`), C2's key form (four trainable symbols K1–K4) and its readout (o′ scored against the four mapping entries' key symbols, the mapping σ uniform over all 24 permutations, revealed after the merge), O, the step record, the feedback head (its query from [unit(o); u]), the gated update, walk 2.
+- **The graph:** stage C's, with w uniform over 2–4 (w = 1 would key a single step). The rest of the lock (x > a1, the four exits at depth d uniform over 1–4) as in stage C.
+- **Every dead-end step carries a key, distinct within the sample:** κ, a random injection of the steps 1 … w into K1–K4 (the first w of a random permutation). **Step b_i is the iteration that decodes b_i** (iteration i; stage C's convention: the key on the entry that decodes the node). Its entry is h_i + rms(h_i)·unit(K_{κ_i}), only if the walk reached it: iterations 1 … i decoded b_1 … b_i, at or before the stop. No key on the ⊥ step or later.
+- **The cue:** m uniform over 1 … w; the cue is E(b_m), the walker's frozen embedding of the cued step's node, added RMS-matched to the outcome entry: u′ = u(outcome) + rms(u)·unit(E(b_m)). u′ is both the record's outcome entry and the outcome part of the feedback head's query, so the cue is in the record and in the query. **The label** is the exit the mapping pairs with κ_m: candidate i with σ_i = κ_m. The keys, the cue and the mapping come from the key stream, so the prompt and the walk are the same whatever they are.
+- **Visited:** the walk reached every keyed step (iterations 1 … w decoded b_1 … b_w, and no stop or stop ≥ w). The loss is cross-entropy on the correct candidate over the visited samples; the others are scored, not trained.
+- **The feedback head is unchanged:** the cue reaches it through u′. A head that has to find the cue in the record itself is a "Later" item.
+- **Arms:** main and uniform pooling (stage C's: W_v of the mean of the record's normed entries, the cue included in the mean as part of u′), 3 seeds each, one per frozen walker.
+  - **No-cue arm: no run, capped at 1/w by construction.** m is independent of everything else the model sees, so without the cue the label is uniform over the w keys present: at most 1/w (pooled over w = 2–4, about 0.36). A unit test checks that without the cue the scores are the same for every m.
+  - **Pooling is near 1/w almost by construction:** the mean keeps which keys are present (so 1/w, not 1/4) but nearly forgets which key sat on which step; only the normalization of each entry and the gate's nonlinearity couple a key to its step. Run as the contrast.
+  - **No oracle arm:** the decision is stage C's C2 decision exactly (a key in o′ matched against the four mapping entries), whose oracle scored 1.000 in 3 of 3.
+- **Trained:** C2's pieces, from a fresh start: e_O, the outcome embeddings, the feedback head, the gate, the readout and K1–K4. The cue uses the walker's frozen embedding and adds nothing. Main 592,640 parameters, pooling 396,032 (as C2).
+- **Training:** a fixed 10,000 steps, no early stop (batch 128, AdamW, lr 1e-3, warm-up 200). Checks every 500 steps on split eval seed 12345 (1,000 per w), logged only. The final weights are scored on a fresh split eval seed, 89012 (2,000 per w = 2, 3, 4; stage C's 78901 would give stage C's graphs again). If main is still rising at 10,000 steps, it is reported as still learning, and not extended unless decided then.
+- **Scoring, per run:**
+  - the visit rate; **the conditional accuracy** (the correct exit chosen, over the visited samples: the criterion); the overall accuracy; 1/w alongside; end to end and its ceiling (reported, not gated); each per w and per (w, m);
+  - the loss split by visited and unvisited samples, at the checks and the score;
+  - **the feedback head's attention (main):** the mass on the cued entry and how often it is the argmax of the record, per w and m; the mass on the other keyed entries, on the unkeyed hop entries and on the outcome entry. Reported, no line;
+  - the errors: the chosen key read as the step it sits on (offset from m) or as a key absent from the walk;
+  - **the walker's own match, in every report:** per visited sample, the record entry with the highest E(b_m)·h_i over the walk's entries (the head is tied to the embedding, so this is the walker's own logit for b_m at each step), how often it is entry m, and how often m + 1, per (w, m). It doesn't depend on the trained pieces.
+- **Criteria, set before results:** a main run passes with conditional accuracy ≥ 0.90; test 3 holds if main passes in ≥ 2 of 3 seeds. **The reading rule:** main's pass counts as evidence that the head selects only if pooling stays below 0.90 (every pooling seed's conditional accuracy below 0.90); if pooling reaches 0.90, main's pass is reported as not showing selection.
+- **Predictions, set before results:** main passes; pooling within 0.05 of 1/w at each w (0.50, 0.33, 0.25), failing the 0.90 line.
+- **If main fails, in order:**
+  1. the walker's own match: if E(b_m)·h_i isn't highest at entry m, the cue doesn't name the step on the walker's side, and the failure says nothing about the head;
+  2. attention near uniform with accuracy near 1/w (a plateau like pooling's): the head never moved from its start; the check curves show it;
+  3. the argmax on entry m + 1: the head matches the step's input node (b_m enters iteration m + 1), not the decoded one;
+  4. the argmax right but the answer wrong: the value path blurs the key; the mass on the other keyed entries, and whether the errors go to keys present or absent. A run with the attention forced onto entry m would decide it, planned only then;
+  5. accuracy falling with w: w = 2 against w = 4.
 
 ## Evaluation
 
@@ -126,6 +156,7 @@
 | Stage A | the gate above |
 | Test 1 | keeping after success ≥ 0.98 and switching after failure ≥ 0.98, scored separately (success and failure as observed); end-to-end accuracy within 0.02 of the walker's own (the rule pipeline); the outcome-flag arm within 0.01 (absolute, on each of keeping, switching and end to end); each per seed, in 3 of 3 seeds. The control without the protected state is expected within 0.01 too, reported, not gated |
 | Test 2, each variant | the main arm's exit accuracy ≥ 0.90, conditional on the marked edge being visited, in ≥ 2 of 3 seeds; overall accuracy, the visit rate, end to end and its ceiling reported; the oracle arm ≥ 0.98, or a failure of that variant says nothing about retention |
+| Test 3 (stage D) | the main arm's exit accuracy ≥ 0.90, conditional on every keyed step being visited, in ≥ 2 of 3 seeds. Main's pass counts as evidence of selection only if every pooling seed stays below 0.90; otherwise it is reported as not showing selection |
 
 **Readings if test 2 fails:**
 - **C1 fails:** first the oracle arm. If it holds, the gated update or the readout can't carry the fact. One check: attach the exit as a separate record entry instead of adding it to the hop's vector. If that passes, the problem was telling the key apart from the walker's current node.
@@ -153,12 +184,14 @@
 1. **Stage A:** 3 runs, about 10–30 minutes each. Continue only if the gate holds.
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
+4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 
 ## Later
 
-- **Retrospective selection:** several visited steps carry candidate keys, and which observation matters is revealed only near the end of the walk. This tests a separate ability from using a retained key once the lock appears.
+- **Retrospective selection:** now stage D.
+- **A feedback head that finds the cue in the record itself:** stage D puts the cue in the head's query (through u′); here the query would come from o alone, so the head has to find the cue among the record's entries before it can select.
 - **A two-layer readout at a later position,** reading o′ through attention as a retrofit's later positions would. With it, C2's 24-mapping test becomes informative: save each merged state once, evaluate it under all 24 mappings, and invert each choice to the key it implies; a state that kept the key implies it every time, one that kept a fixed exit implies each key equally often. It needs O's keys and values recomputed from o′ (in the coda: O's prelude and core keys and values precede o and don't depend on it), and a unit test that later positions read o′, not o: a later position's output equals that of a full pass in which O's core output is replaced by o′.
 - **Feeding the key into the walker's input:** the walk must stay stable while it carries the key.
 
@@ -166,6 +199,6 @@ A few GPU-hours in total; CC's plan check should firm this up.
 
 - **Generator:** proposal tokens, absorbing `⊥`, depth counted from the proposed child, marks and keys, the locked fork, the mapping entries (C2), and the chain-of-thought trace variant.
 - **Model:** `⊥` in the hard decoder, the outer position, the step record (the key attached only when the marked edge is crossed), the feedback head, the gate, and the decision readout (stage B: a 2-way readout from o′; stage C: a 4-way choice, o′ matched against the four exits' embeddings in C1, against the four mapping entries in C2).
-- **Training:** flags for stages A–C, the precondition, and the oracle arms.
+- **Training:** flags for stages A–C, the precondition, and the oracle arms; stage D (`selection.py`).
 - **Evaluation:** a harness for the comparisons, uniform pooling and the probes (the 24-mapping sweep: a unit test, with this readout).
 - **Tests:** for all of the above.
