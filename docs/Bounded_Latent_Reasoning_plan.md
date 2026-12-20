@@ -69,6 +69,7 @@
 - **Second attempt: the fallback, two pointer hops** (`pointer_hops 2`, all three arms). Hop 1: a query from o′ (the control: its own query input) over the edges, reading the attended edge's source embedding; intended: the edge ending at c, so it reads x. Hop 2: a query from [o′ ; hop 1's output] over the edges, as the first pointer; the decision is hop 2's. Everything else unchanged (a fixed 5,000 steps, the criteria), scored on a fresh seed, 45678. Reported in addition, on successes and failures separately: hop 1's mass on the edge ending at c; hop 2's on x > c′, x > c and everything else. **Predictions:** the main and flag arms pass test 1; the control is reported.
 - **Second attempt, as produced:** test 1 doesn't hold, the main arm 0 of 3; the flag arm within 0.01 in 2 of 3. Hop 1 never found the edge ending at c (its mass there at most 0.006, an even spread's 1/160); hop 2 behaved as the first attempt's pointer: c after success, flat after failure.
 - **Third attempt: the binary decision** (`decision binary`, all three arms), a fixed 5,000 steps, the criteria and scoring rules unchanged, scored on a fresh seed, 56789. **Prediction:** all three arms pass test 1.
+- **Third attempt, as produced: test 1 holds; stage B is done.** The main arm passes in 3 of 3 seeds (keeping and switching 1.000, end to end within 0.001 of the rule pipeline), the flag arm within 0.01 in 3 of 3, the control within 0.01 too, as predicted. Every arm learned it by the first check (step 500). The control passing doesn't separate it from main: with a binary decision it reads u(outcome) straight from its query. Main's outcome reaches the decision through the record, the feedback head and the gated update; the record includes an explicit outcome entry, so this doesn't show the walk's states carry the outcome on their own.
 - **End to end compares the final answer with the graph's target** (the end of the path child's chain), not the proposed walk's terminal.
 - **Loss:** the decision only. The final answer is scored, not trained: the walker is frozen and receives a discrete node, so no gradient reaches the trainable parts from it.
 - **Control without the protected state:** the decision reads the prompt and the outcome directly: its query is formed from the walker's iteration-1 readout at the `?` and the outcome. The proposal is written in the prompt, so we expect this control to match. Test 1 is therefore a plumbing test: it checks that the outcome reaches the decision, not that the protected state is needed.
@@ -147,7 +148,7 @@
 ## Order, decision points and cost
 
 1. **Stage A:** 3 runs, about 10–30 minutes each. Continue only if the gate holds.
-2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 10 minutes. Continue only if test 1 holds.
+2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** C1 and C2 independently, 3 runs each, plus the oracle-key check, the arms and the evaluations.
 
 A few GPU-hours in total; CC's plan check should firm this up.

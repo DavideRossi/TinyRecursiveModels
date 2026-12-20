@@ -660,7 +660,11 @@ def train(cfg: ExclusionConfig, stop_after: int = None) -> dict:
 # ---------------------------------------------------------------- the report
 
 def _f(x, nd=3):
-    return "–" if x is None else f"{x:.{nd}f}"
+    """x to nd decimals, "–" for None; a value that rounds to zero prints unsigned (never "-0.000")."""
+    if x is None:
+        return "–"
+    x = round(x, nd)
+    return f"{0.0 if x == 0 else x:.{nd}f}"
 
 
 def failures(d: dict) -> dict:

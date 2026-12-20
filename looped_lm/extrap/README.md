@@ -116,7 +116,8 @@ four nodes; S-TF snapped and chain of thought):
   the rule: test 1 doesn't hold, the main arm passes in 0 of 3 seeds. Every run keeps (0.957–1.000)
   and none switches (0.000); on failures the main and flag arms' pointer goes flat, read as o′ lacking
   x. Second attempt (the pointer in two hops), by the rule: doesn't hold, main 0 of 3; hop 1 never
-  found the edge ending at c. Third attempt (the decision binary, keep or switch) planned.
+  found the edge ending at c. Third attempt (the decision binary, keep or switch), by the rule:
+  **test 1 holds**, main 3 of 3 and the flag arm within 0.01 in 3 of 3, as predicted. Stage B done.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4149,7 +4150,7 @@ only on the new set.
 **Then the walkers are frozen:** `blrA_s{0,1,2}`, `ckpt_latest`, play the frozen backbone in stages
 B and C.
 
-## Bounded latent reasoning, stage B: exclusion (two attempts: test 1 doesn't hold, main 0 of 3 each; third attempt, a binary decision, planned)
+## Bounded latent reasoning, stage B: exclusion (test 1 holds on the third attempt, a binary decision: main 3 of 3; the first two, a node decision, 0 of 3)
 
 Test 1 of `docs/Bounded_Latent_Reasoning_plan.md`, the reference copy for the setup, the scoring and
 the criteria; here the runs. The three stage A walkers (`blrA_s{0,1,2}`, `ckpt_latest`, steps 7,500 /
@@ -4331,7 +4332,7 @@ The two hops, pooled per run:
 - **And a reading:** on failures the decision acts as if c were drowned out of o′ (hop 2's mass on
   x > c is flat), so hop 1, which queries o′, had no c to look up when it was needed.
 
-### Third attempt: the binary decision (planned, not run)
+### Third attempt: the binary decision
 
 Stage B's decision made binary, which is exactly the plumbing question test 1 asks. A node output also
 needs x's other child, a graph lookup unrelated to the claim, and both attempts failed on it.
@@ -4355,6 +4356,34 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.exclusion --report checkpoints/extrap/blrB3_* --checks checkpoints/extrap/blrB3_main_s0
 ```
+
+### Result: the third attempt
+
+**Test 1, as the rule produced it: holds.** The main arm passes in 3 of 3 seeds and the flag arm is
+within 0.01 of main in 3 of 3, as predicted; the control is within 0.01 too (reported). All 9 runs
+completed their 5,000 steps (on H100 PCIe nodes, about 5 minutes each), scored on split eval seed
+56789, 2,000 per depth.
+
+| seed | keeping (every arm) | switching (every arm) | end to end: main / flag / control | rule | single walk |
+|---|---|---|---|---|---|
+| 0 | 1.000 | 1.000 | 0.993 / 0.992 / 0.992 | 0.992 | 0.993 |
+| 1 | 1.000 | 1.000 | 0.998 / 0.998 / 0.998 | 0.998 | 0.998 |
+| 2 | 1.000 | 1.000 | 0.997 / 0.997 / 0.997 | 0.997 | 0.997 |
+
+- **Every arm decides by the outcome:** the mean probability of switching is 0.000 after success and
+  1.000 after failure; on failures the decision is c′ in 1.000 ("neither" 0.000).
+- **Learned at once:** main_s0's checks are at c′ 1.000 on failures from the first check (step 500)
+  to step 5,000.
+- **End to end matches the rule pipeline** within 0.001: the decision reproduces the rule on every
+  labelled sample.
+- **The unresolved samples** (15 for seed 0, 1 each for seeds 1 and 2) are outside the criteria: main
+  switches on them, the flag and control arms keep, in every seed. End to end counts them, hence main
+  s0's 0.001 above the other two.
+- **What it shows:** the control passing doesn't separate it from main: its query contains u(outcome),
+  so a binary decision reads the outcome straight from its input (2,306 parameters). Main is the
+  informative arm: its outcome reaches o′ through the record, the feedback head and the gated update,
+  and drives the decision; that is test 1's plumbing claim. The record includes an explicit outcome
+  entry, so this doesn't show whether the walk's states h_k carry the outcome on their own.
 
 ## Open directions
 

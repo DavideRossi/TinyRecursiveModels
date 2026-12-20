@@ -3355,6 +3355,7 @@ def test_exclusion_binary_decision():
                 raise AssertionError(f"accepted {bad}")
             except ValueError:
                 pass
+    assert ex._f(-0.0004) == "0.000" and ex._f(-0.0006) == "-0.001" and ex._f(None) == "–"
     sm = {"n_failure": 10, "switching": 0.6, "neither_after_failure": 0.4000001, "x_mass": None}
     f = ex.failures(sm)
     assert f["decision"]["c"] == 0.0 and f["mass"] is None
