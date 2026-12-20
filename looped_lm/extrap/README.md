@@ -4654,9 +4654,11 @@ seed 89012, 2,000 per w.
   embedding), so E(b_m)·h_i picks the step before any training, as the own match shows. The head used
   that working address to pick one entry among several keyed ones; it didn't have to find one. A head
   that has to find the cue in the record itself stays a "Later" item.
-- **A display flaw, not fixed:** `--checks` prints a mass on the cued entry (0.170) and its argmax
-  (0.362) for pooling. Pooling's weights are uniform by definition, so these mean nothing (the
-  "argmax" is the first entry, and 0.362 is the share of m = 1). The per-run report hides them.
+- **A display flaw, fixed after the runs:** `--checks` printed a mass on the cued entry (0.170) and
+  its argmax (0.362) for pooling. Pooling's weights are uniform by definition, so these meant nothing
+  (the "argmax" is the first entry, and 0.362 is the share of m = 1). The per-run report already hid
+  them; `--checks` now prints "–" in both columns for pooling. Only the display changed, and the
+  metrics files are as produced.
 
 ## Open directions
 

@@ -436,6 +436,8 @@ def print_run(r: dict) -> None:
 def print_checks(run_dir: str) -> None:
     with open(os.path.join(run_dir, "metrics.jsonl")) as f:
         rows = [json.loads(line) for line in f if '"check"' in line]
+    with open(os.path.join(run_dir, "config.json")) as f:
+        main_arm = json.load(f)["selection"]["arm"] == "main"   # pooling's head has no attention to report
     print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED})\n")
     print("| step | visit rate | conditional | overall | loss | loss, visited | loss, unvisited (n) | mass on the cued "
           "entry | its argmax |")
@@ -443,8 +445,8 @@ def print_checks(run_dir: str) -> None:
     for row in rows:
         p = row["check"]["pooled"]
         print(f"| {row['step']} | {_f(p['visit_rate'])} | {_f(p['conditional'])} | {_f(p['overall'])} | {_f(p['loss'])} | "
-              f"{_f(p['loss_visited'])} | {_f(p['loss_unvisited'])} ({p['n_unvisited']}) | {_f(p['attn_cued'])} | "
-              f"{_f(p['attn_argmax'])} |")
+              f"{_f(p['loss_visited'])} | {_f(p['loss_unvisited'])} ({p['n_unvisited']}) | "
+              + (f"{_f(p['attn_cued'])} | {_f(p['attn_argmax'])} |" if main_arm else "– | – |"))
     print()
 
 

@@ -3895,6 +3895,21 @@ def test_selection_training_and_report():
             sl.report([os.path.join(d, x) for x in ("m0", "p0", "nothing")])
             sl.main(["--checks", os.path.join(d, "m0")])
         s = out.getvalue()
+        pooled = {"visit_rate": 0.9, "conditional": 0.36, "overall": 0.33, "loss": 1.0, "loss_visited": 1.0,
+                  "loss_unvisited": 2.0, "n_unvisited": 5, "attn_cued": 0.17, "attn_argmax": 0.362}
+        rows = {}
+        for arm in ("main", "pooling"):   # a check row with attention values: only main's are shown
+            os.makedirs(os.path.join(d, "fake_" + arm))
+            with open(os.path.join(d, "fake_" + arm, "config.json"), "w") as f:
+                json.dump({"selection": {"arm": arm}}, f)
+            with open(os.path.join(d, "fake_" + arm, "metrics.jsonl"), "w") as f:
+                f.write(json.dumps({"step": 7, "check": {"pooled": pooled}}) + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sl.main(["--checks", os.path.join(d, "fake_" + arm)])
+            rows[arm] = [x for x in out.getvalue().splitlines() if x.startswith("| 7 |")]
+        assert rows["main"] == ["| 7 | 0.900 | 0.360 | 0.330 | 1.000 | 1.000 | 2.000 (5) | 0.170 | 0.362 |"]
+        assert rows["pooling"] == ["| 7 | 0.900 | 0.360 | 0.330 | 1.000 | 1.000 | 2.000 (5) | – | – |"]
         for want in ("Test 3:", "Uniform pooling:", "the walker's own match", "mass on the cued entry",
                      "loss, unvisited (n)", "no result.json", "each check"):
             assert want in s, want
