@@ -126,7 +126,11 @@ four nodes; S-TF snapped and chain of thought):
   harness matches the key against the candidates. Uniform pooling also holds for both, 3 of 3 each, as
   predicted: with one keyed step, carrying the key doesn't need selection.
 - **Bounded latent reasoning, stage D** (selection, test 3): every step of the dead end carries a key,
-  and the step that matters is named only at the end. Built; main and uniform pooling planned, not run.
+  and the step that matters is named only at the end. By the rule, **test 3 holds**, main 3 of 3
+  (conditional accuracy 0.997–0.999, 0.996–0.999 of the attention on the cued step); uniform pooling
+  at chance (0.354–0.360, against 1/w pooled at 0.361), so by the reading rule main's pass counts as
+  selection. Both predictions met. Caveat: the cue is in the walker's own output code, so the step it
+  names already scores highest before any training; the head used a working address, it didn't find one.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4569,7 +4573,7 @@ C1's conditional accuracy by w, pooling against main (s0 / s1 / s2):
 - **What this leaves untested:** which of several observations matters. Stage C's single keyed step
   can be carried by any summary of the record, so the feedback head's attention isn't shown to select.
 
-## Bounded latent reasoning, stage D: selection (built; main and uniform pooling planned, not run)
+## Bounded latent reasoning, stage D: selection (test 3 holds: main 3 of 3; uniform pooling at chance)
 
 Test 3 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the graph, the pieces, the
 scoring, the criteria and the reading rule). Stage C's single keyed step was carried as well by uniform
@@ -4619,6 +4623,40 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.selection --report checkpoints/extrap/blrD_* --checks checkpoints/extrap/blrD_main_s0 checkpoints/extrap/blrD_pooling_s0
 ```
+
+### Result: selection
+
+**Test 3, as the rule produced it: holds,** main 3 of 3 seeds; uniform pooling below 0.90 in 3 of 3,
+so by the reading rule main's pass counts as evidence that the head selects. Both predictions are met:
+main passes, and pooling is within 0.05 of 1/w at every w in 3 of 3 seeds. All 6 runs completed their
+10,000 steps (13–15 minutes each, four on the A100 node, two on an L40S node), scored on split eval
+seed 89012, 2,000 per w.
+
+| run, s0 / s1 / s2 | conditional (≥ 0.90) | w = 2 | w = 3 | w = 4 | mass on the cued entry | the cued entry the argmax | end to end / ceiling |
+|---|---|---|---|---|---|---|---|
+| main | 0.997 / 0.999 / 0.999 | 0.999 / 0.998 / 0.998 | 0.996 / 0.999 / 0.999 | 0.996 / 0.999 / 0.998 | 0.996 / 0.999 / 0.999 | 0.997 / 0.999 / 0.999 | 0.988 / 0.996 / 0.993; 0.992 / 0.997 / 0.996 |
+| pooling | 0.354 / 0.360 / 0.355 | 0.487 / 0.503 / 0.487 | 0.324 / 0.326 / 0.333 | 0.252 / 0.252 / 0.244 | – | – | 0.353 / 0.359 / 0.353; 0.992 / 0.997 / 0.996 |
+
+1/w: 0.500 / 0.333 / 0.250, pooled over w = 2–4 0.361. Visit rate 0.996–0.998 per run.
+
+- **The walker's own match: 1.000 in every (w, m) cell, for every walker; entry m + 1 never.** On
+  every visited sample, the entry with the highest E(b_m)·h_i is the step that decoded b_m, never the
+  step whose input was b_m.
+- **Main selects, and learns it fast:** at main_s0's first check (step 500) the cued entry is the
+  argmax 0.996 of the time (mass 0.884). At the score the other keyed entries get 0.001 of the mass
+  and the outcome entry 0.000–0.003. No trend in w or m (the lowest cell 0.994: s0, w = 3, m = 3).
+- **Main's few errors show no off-by-one:** 16 / 6 / 8 (s0 / s1 / s2), spread over offsets −3 … +3, and 2 keys
+  absent from the walk (s0).
+- **Pooling is exactly the no-cue optimum:** its loss on the visited samples is ln w (0.70 / 1.10 /
+  1.39, against 0.693 / 1.099 / 1.386), a uniform guess among the keys present; nothing tied a key to
+  its step. Its errors spread over the other keyed steps as uniform guessing predicts.
+- **Caveat, on what this shows:** the cue is in the walker's own output code (the head is tied to the
+  embedding), so E(b_m)·h_i picks the step before any training, as the own match shows. The head used
+  that working address to pick one entry among several keyed ones; it didn't have to find one. A head
+  that has to find the cue in the record itself stays a "Later" item.
+- **A display flaw, not fixed:** `--checks` prints a mass on the cued entry (0.170) and its argmax
+  (0.362) for pooling. Pooling's weights are uniform by definition, so these mean nothing (the
+  "argmax" is the first entry, and 0.362 is the share of m = 1). The per-run report hides them.
 
 ## Open directions
 

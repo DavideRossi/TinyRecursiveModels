@@ -1,6 +1,6 @@
 # Plan proposal: recovery from a failed branch
 
-*Companion to discussion draft 4. 17 December 2026, revised 18 December after review. For a plan check before any code.*
+*Companion to discussion draft 5. 17 December 2026, revised 18 December after review. For a plan check before any code.*
 
 ## Questions
 
@@ -138,6 +138,8 @@
   3. the argmax on entry m + 1: the head matches the step's input node (b_m enters iteration m + 1), not the decoded one;
   4. the argmax right but the answer wrong: the value path blurs the key; the mass on the other keyed entries, and whether the errors go to keys present or absent. A run with the attention forced onto entry m would decide it, planned only then;
   5. accuracy falling with w: w = 2 against w = 4.
+- **As produced: test 3 holds,** main 3 of 3 seeds (conditional accuracy 0.997 / 0.999 / 0.999; 0.996–0.999 of the attention on the cued entry, the argmax 0.997–0.999, no trend in w or m); pooling below 0.90 in 3 of 3 (0.354 / 0.360 / 0.355), so by the reading rule main's pass counts as evidence that the head selects. Both predictions met: pooling within 0.05 of 1/w at every w in 3 of 3, its loss on visited samples ln w (a uniform guess among the keys present). The walker's own match is 1.000 in every (w, m) cell, never m + 1. Main's errors (16 / 6 / 8) show no off-by-one.
+  - **Caveat:** the cue is in the walker's own output code, so the step it names already scores highest before any training; the head used a working address, it didn't have to find one (a head that finds the cue in the record itself: "Later").
 
 ## Evaluation
 
@@ -184,7 +186,7 @@
 1. **Stage A:** 3 runs, about 10–30 minutes each. Continue only if the gate holds.
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
-4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each.
+4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 
