@@ -102,6 +102,10 @@
 - **Scoring, per run:** the visit rate; **the conditional accuracy** (the correct exit chosen, over the visited samples: the criterion); the overall accuracy; end to end (walk 2 from the chosen exit halts on the correct exit's target) and its ceiling (walk 2 from the correct exit); each per w, per (w, j) and per the distance from the keyed entry to the stop. A walk-1 error (success or unresolved) is scored by whether the marked edge was visited, whatever the outcome. End to end and its ceiling are reported, not gated.
 - **First batch:** the 3 precondition jobs; only if they hold, C1 and C2, main and oracle × 3 seeds (12 runs). Uniform pooling only for a variant whose main arm passes.
 - **Predictions, set before results:** the precondition holds for all 3 walkers; both oracles ≥ 0.98; C2 main passes (conditional accuracy ≥ 0.90 in ≥ 2 of 3 seeds); C1 main is uncertain, because the exit embedding is mixed into a step that also holds the walker's node. C1 is reported per w and j either way.
+- **The precondition, as produced: holds, 3 of 3 walkers.** Lowest hop cell 0.996 / 0.999 / 0.998, lowest halting 0.989 / 0.997 / 0.995 (s0 / s1 / s2; the lowest halting on walk 2, s0 at h = 4).
+- **C1 and C2, as produced: test 2 holds for both.** Main passes in 3 of 3 seeds for each variant (conditional accuracy C1 0.998–0.999, C2 1.000), both oracles in 3 of 3 (1.000); every prediction met, C1 included. Visit rate 0.996–0.998; the unvisited samples score about chance; end to end within 0.005 of its ceiling. No trend with w, j or the distance to the stop; C2 main_s0 at 1.000 from the first check. C2 main_s0's check loss jumps at step 6,000 (0.009 to 0.200, then down to 0.082) while its accuracy stays 1.000; a guess, untested: confident, arbitrary outputs on the key-less samples, which the loss averages in.
+  - **Caveats:** the key is injected into the record's copy of one step (the walker never carries it); only one step carries a key, so selection isn't tested; the harness matches the key against the candidates, so C2 shows the key survives the merge, not that it is used for a purpose revealed later.
+- **Uniform pooling, next:** for both variants (both main arms passed), 3 seeds each, as the main runs; the checks and the score log the loss split by visited and unvisited samples. **Prediction, set before results:** pooling passes for both variants (conditional accuracy ≥ 0.90 in ≥ 2 of 3 seeds), since only one step carries a key.
 
 ## Evaluation
 
@@ -146,7 +150,7 @@
 
 1. **Stage A:** 3 runs, about 10–30 minutes each. Continue only if the gate holds.
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
-3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
+3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); pooling next. The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

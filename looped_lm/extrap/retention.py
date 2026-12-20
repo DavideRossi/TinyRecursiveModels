@@ -33,7 +33,8 @@ eval seed EVAL_SEED (check_samples per w), logged only. The final weights are sc
 seed score_seed (78901), score_samples per w = 1 ... 4: the visit rate, the conditional accuracy (the
 correct exit chosen, over the visited samples), the overall accuracy, end to end (walk 2 from the
 chosen exit halts on the correct exit's target) and its ceiling (walk 2 from the correct exit), per w,
-per j and per the distance from the keyed entry to the stop. A main or pooling run passes if its
+per j and per the distance from the keyed entry to the stop; the loss also split by visited and unvisited
+samples (at the checks too). A main or pooling run passes if its
 conditional accuracy is >= 0.90; an oracle run if its accuracy is >= 0.98. --report: per run, then
 per variant: test 2 holds if main passes in >= 2 of 3 seeds.
 
@@ -318,6 +319,7 @@ def summarize(s: dict) -> dict:
     dist = s["stop"] - (s["j"] + 1)
     r = {"n": len(vis), "visit_rate": _rate(vis), "conditional": _rate(ok[vis]), "overall": _rate(ok),
          "unvisited": _rate(ok[~vis]), "failure_rate": _rate(s["outcome"] == O_FAILURE), "loss": _rate(s["loss"]),
+         "loss_visited": _rate(s["loss"][vis]), "loss_unvisited": _rate(s["loss"][~vis]), "n_unvisited": int((~vis).sum()),
          "by_j": {str(j): {"n": int((vis & (s["j"] == j)).sum()), "conditional": _rate(ok[vis & (s["j"] == j)])}
                   for j in DEPTHS if bool((s["j"] == j).any())},
          "by_distance": {str(k): {"n": int((vis & (dist == k)).sum()), "conditional": _rate(ok[vis & (dist == k)])}
@@ -489,7 +491,8 @@ def train(cfg: RetentionConfig, stop_after: int = None) -> dict:
             p = c["pooled"]
             log({"step": step, "check": c})
             print(f"step {step}: check conditional {_f(p['conditional'])} overall {_f(p['overall'])} (visit rate "
-                  f"{_f(p['visit_rate'])}, loss {_f(p['loss'])}) ["
+                  f"{_f(p['visit_rate'])}, loss {_f(p['loss'])}: visited {_f(p.get('loss_visited'))}, unvisited "
+                  f"{_f(p.get('loss_unvisited'))} over {p.get('n_unvisited', '–')}) ["
                   + " ".join(f"w{w} {_f(d['conditional'], 2)}" for w, d in c["by_w"].items()) + "]", flush=True)
         if step % cfg.ckpt_interval == 0:
             save()
@@ -560,34 +563,41 @@ def print_checks(run_dir: str) -> None:
     with open(os.path.join(run_dir, "metrics.jsonl")) as f:
         rows = [json.loads(line) for line in f if '"check"' in line]
     print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED})\n")
-    print("| step | visit rate | conditional | overall | loss |")
-    print("|---|---|---|---|---|")
+    print("| step | visit rate | conditional | overall | loss | loss, visited | loss, unvisited (n) |")
+    print("|---|---|---|---|---|---|---|")
     for row in rows:
         p = row["check"]["pooled"]
-        print(f"| {row['step']} | {_f(p['visit_rate'])} | {_f(p['conditional'])} | {_f(p['overall'])} | {_f(p['loss'])} |")
+        print(f"| {row['step']} | {_f(p['visit_rate'])} | {_f(p['conditional'])} | {_f(p['overall'])} | {_f(p['loss'])} | "
+              f"{_f(p.get('loss_visited'))} | {_f(p.get('loss_unvisited'))} ({p.get('n_unvisited', '–')}) |")
     print()
 
 
+def _verdict(cases: dict) -> tuple:
+    """(passed, verdict) of one arm's cases per seed: holds with >= SEEDS_NEEDED passes of 3."""
+    passed = sum(c == "pass" for c in cases.values())
+    if passed >= SEEDS_NEEDED:
+        return passed, "holds"
+    if len(cases) >= 3 or len(cases) - passed > 3 - SEEDS_NEEDED:
+        return passed, "doesn't hold"
+    return passed, "incomplete"
+
+
 def compare(runs: list) -> dict:
-    """Per variant: main's and the oracle's cases per seed; test 2 holds for a variant if main passes in
-    >= SEEDS_NEEDED seeds (the oracle's result says whether a failure is informative)."""
+    """Per variant: each arm's cases per seed; test 2 holds for a variant if main passes in >= SEEDS_NEEDED
+    seeds (the oracle's result says whether a failure is informative); the same rule for uniform pooling."""
     out = {}
     for v in VARIANTS:
         rs = [r for r in runs if r["variant"] == v]
         if not rs:
             continue
         arms = {a: {r["seed"]: r["case"] for r in rs if r["arm"] == a} for a in ARMS}
-        main = arms["main"]
-        passed = sum(c == "pass" for c in main.values())
-        if passed >= SEEDS_NEEDED:
-            verdict = "holds"
-        elif len(main) >= 3 or len(main) - passed > 3 - SEEDS_NEEDED:
-            verdict = "doesn't hold"
-        else:
-            verdict = "incomplete"
-        out[v] = {"arms": arms, "main_passed": passed, "main_runs": len(main), "verdict": verdict,
+        passed, verdict = _verdict(arms["main"])
+        pp, pv = _verdict(arms["pooling"])
+        out[v] = {"arms": arms, "main_passed": passed, "main_runs": len(arms["main"]), "verdict": verdict,
                   "oracle_passed": sum(c == "pass" for c in arms["oracle"].values()),
-                  "oracle_runs": len(arms["oracle"])}
+                  "oracle_runs": len(arms["oracle"]),
+                  "pooling_passed": pp, "pooling_runs": len(arms["pooling"]),
+                  "pooling_verdict": pv if arms["pooling"] else None}
     return out
 
 
@@ -611,8 +621,12 @@ def report(run_dirs: list) -> dict:
         print_run(r)
     c = compare(runs)
     for v, x in c.items():
-        print(f"**Test 2, {v.upper()}: {x['verdict']}** (main passes in {x['main_passed']} of {x['main_runs']} seeds; "
-              f"the oracle in {x['oracle_passed']} of {x['oracle_runs']})")
+        if x["main_runs"]:
+            print(f"**Test 2, {v.upper()}: {x['verdict']}** (main passes in {x['main_passed']} of {x['main_runs']} "
+                  f"seeds; the oracle in {x['oracle_passed']} of {x['oracle_runs']})")
+        if x["pooling_runs"]:
+            print(f"**Uniform pooling, {v.upper()}: {x['pooling_verdict']}** (passes in {x['pooling_passed']} of "
+                  f"{x['pooling_runs']} seeds)")
     return {"precondition": walker_gate.overall(pre) if pre else None, "test2": c}
 
 

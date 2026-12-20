@@ -119,9 +119,11 @@ four nodes; S-TF snapped and chain of thought):
   found the edge ending at c. Third attempt (the decision binary, keep or switch), by the rule:
   **test 1 holds**, main 3 of 3 and the flag arm within 0.01 in 3 of 3, as predicted. Stage B done.
 - **Bounded latent reasoning, stage C** (retention, test 2): a key met only on the failed branch, kept
-  through the merge, decides which of a locked fork's four exits to take. Built; the precondition
-  (the frozen walkers on a four-child fork) first, then C1 and C2 with the main and oracle arms.
-  Planned, not run.
+  through the merge, decides which of a locked fork's four exits to take. The precondition holds (3 of
+  3 walkers on a four-child fork); by the rule, **test 2 holds for C1 and C2**, main 3 of 3 each
+  (conditional accuracy 0.998–1.000), the oracles 3 of 3, as predicted. Caveats: the key is injected
+  into the record's copy of one step, only one step carries a key (selection isn't tested), and the
+  harness matches the key against the candidates. Uniform pooling planned.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4391,7 +4393,7 @@ completed their 5,000 steps (on H100 PCIe nodes, about 5 minutes each), scored o
   and drives the decision; that is test 1's plumbing claim. The record includes an explicit outcome
   entry, so this doesn't show whether the walk's states h_k carry the outcome on their own.
 
-## Bounded latent reasoning, stage C: retention (built; planned, not run)
+## Bounded latent reasoning, stage C: retention (test 2 holds: C1 and C2, main 3 of 3 each; uniform pooling planned)
 
 Test 2 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the graph, the pieces, the
 scoring and the criteria). The frozen stage A walkers walk into a dead end that names nothing; a key
@@ -4454,6 +4456,79 @@ for s in 0 1 2; do
     done
 done
 python -m looped_lm.extrap.retention --report checkpoints/extrap/blrC_* --checks checkpoints/extrap/blrC_c1_main_s0 checkpoints/extrap/blrC_c2_main_s0
+```
+
+### Result: the precondition
+
+**The precondition, as the rule produced it: holds, 3 of 3 walkers,** as predicted. Split eval seed
+67890, 2,000 graphs per h (w = d = h); walk 2 from each of the four exits (8,000 walks per h) and walk
+1 into the dead end (2,000), to stage A's gate (every hop cell, teacher-forced, and halting on each side
+≥ 0.98, at each h). All three jobs ran on the A100 node, about a minute each.
+
+| walker | lowest hop cell | lowest halting: walk 2 / walk 1 | case |
+|---|---|---|---|
+| blrA_s0 (step 7,500) | 0.996 | 0.989 (h = 4) / 0.996 | pass |
+| blrA_s1 (step 7,500) | 0.999 | 0.997 / 0.999 | pass |
+| blrA_s2 (step 8,000) | 0.998 | 0.995 / 0.997 | pass |
+
+- The four-child fork, never seen in stage A, costs the walkers nothing measurable: every hop of
+  walk 2 is ≥ 0.996. Walk 2's halting is at or a little below walk 1's at every depth, lowest for s0
+  at h = 4.
+
+### Result: C1 and C2
+
+**Test 2, as the rule produced it: holds for C1 and for C2.** The main arm passes in 3 of 3 seeds for
+each variant and both oracles in 3 of 3; all four predictions are met (C1 main, marked uncertain,
+passes). All 12 runs completed their 10,000 steps (about 10–15 minutes each, on A100 and L40S nodes),
+scored on split eval seed 78901, 2,000 per w.
+
+| run | visit rate | conditional (≥ 0.90) | overall | end to end / ceiling |
+|---|---|---|---|---|
+| C1 main s0 / s1 / s2 | 0.996 / 0.998 / 0.998 | 0.999 / 0.998 / 0.998 | 0.996 / 0.997 / 0.997 | 0.989 / 0.995 / 0.993; 0.994 / 0.998 / 0.996 |
+| C2 main s0 / s1 / s2 | 0.996 / 0.998 / 0.998 | 1.000 / 1.000 / 1.000 | 0.997 / 0.998 / 0.998 | 0.990 / 0.997 / 0.994; 0.994 / 0.998 / 0.996 |
+| C1 oracle s0 / s1 / s2 | – | 1.000 | 1.000 | equal to the ceiling |
+| C2 oracle s0 / s1 / s2 | – | 1.000 | 1.000 | equal to the ceiling |
+
+- **No dependence on where the key was:** C2 is 1.000 in every (w, j) cell and at every distance from
+  the keyed step to the stop; C1's few errors (lowest cell 0.995) are scattered, with no trend in w, j
+  or distance. The cost expected in C1, the exit embedding mixed into a step that also holds the
+  walker's node, is almost nothing.
+- **Learned quickly:** C2 main_s0's checks are at 1.000 from the first (step 500); C1 main_s0's start
+  at 0.988 and stay ≥ 0.997 from step 3,000.
+- **The unvisited samples** (18–34 per run, the walk missing the marked edge, so no key in the record)
+  score 0.11–0.32, about chance on so few: overall sits slightly below conditional, and without the
+  key no run does better than chance. End to end trails its ceiling by at most 0.005, from those
+  samples and C1's few errors.
+- **C2 main_s0's check loss jumps** from 0.009 to 0.200 at step 6,000 and decays to 0.082 by step
+  10,000, while its conditional accuracy stays 1.000. That loss is averaged over all samples, unvisited
+  included. **A guess, untested:** the model became confident, and arbitrary, on the few key-less
+  samples. The checks didn't log the loss split by visit, and the checkpoints aren't local; the pooling
+  runs log the split.
+- **Caveats, on what this shows:**
+  - the key is injected into the record's copy of one step: the walker never carries it;
+  - only one step carries a key, so selecting which observation matters isn't tested;
+  - the harness matches the key against the candidates: C1 and C2 differ only in the key's form, and C2
+    shows that the key survives the merge into o′, not that the model uses it for a purpose revealed
+    later (that needs the two-layer readout).
+
+### Uniform pooling (planned, not run)
+
+For each variant whose main arm passed, so both: the feedback head replaced by W_v of the mean of the
+record's normed entries (C1 395,008 trainable parameters, C2 396,032), everything else as the main runs
+(a fixed 10,000 steps, the same seeds, scored on seed 78901, criterion conditional accuracy ≥ 0.90 in
+≥ 2 of 3 seeds). The checks and the score now also log the loss split by visited and unvisited
+samples.
+- **Prediction, set before results:** pooling passes for both variants, since only one step carries a
+  key.
+
+```bash
+for s in 0 1 2; do
+    for v in c1 c2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrC_${v}_pooling_s$s --time=01:00:00 slurm/extrap.sbatch retention \
+            --variant $v --arm pooling --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrC_${v}_pooling_s$s
+    done
+done
+python -m looped_lm.extrap.retention --report checkpoints/extrap/blrC_* --checks checkpoints/extrap/blrC_c1_pooling_s0 checkpoints/extrap/blrC_c2_pooling_s0
 ```
 
 ## Open directions
@@ -4961,4 +5036,5 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     piece of each arm and never the walker; the pieces and their sizes at width 256; main and the
     oracle learn the lock on a fixed batch; walk 2 against an explicit walk; the precondition's sets;
   - a run interrupted and resumed, the oracle and pooling arms, the precondition (stage A's gate on
-    stage C graphs), the bench, the report with the verdicts per variant and the checks, refusals.
+    stage C graphs), the bench, the report with the verdicts per variant (and for pooling) and the
+    checks, the loss split by visited and unvisited samples, refusals.

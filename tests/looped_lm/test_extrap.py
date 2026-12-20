@@ -3676,7 +3676,12 @@ def test_retention_training_and_report():
         for r in (r1, r2, r3):
             p = r["score"]["pooled"]
             assert r["case"] in ("pass", "fail") and p["n"] == 12 and set(r["score"]["by_w"]) == {"1", "2", "3", "4"}
-            assert {"visit_rate", "conditional", "overall", "end_to_end", "ceiling", "by_j", "by_distance"} <= set(p)
+            assert {"visit_rate", "conditional", "overall", "end_to_end", "ceiling", "by_j", "by_distance",
+                    "loss_visited", "loss_unvisited", "n_unvisited"} <= set(p)
+            nv = p["n_unvisited"]
+            if 0 < nv < p["n"]:
+                mix = (p["loss_visited"] * (p["n"] - nv) + p["loss_unvisited"] * nv) / p["n"]
+                assert abs(mix - p["loss"]) < 1e-5
             assert len(r["score"]["by_wj"]) == 10
         assert pre["kind"] == "precondition" and pre["gate"]["case"] in ("pass", "fallback", "fail")
         assert set(pre["depths"]) == {"1", "2", "3", "4"}
@@ -3688,13 +3693,17 @@ def test_retention_training_and_report():
             rep = rt.report([os.path.join(d, x) for x in ("pre", "c1m", "c2o", "c1p", "nothing")])
             rt.main(["--checks", os.path.join(d, "c1m")])
         s = out.getvalue()
-        assert "The precondition:" in s and "Test 2, C1" in s and "Test 2, C2" in s and "each check" in s
+        assert "The precondition:" in s and "Test 2, C1" in s and "each check" in s
+        assert "Test 2, C2" not in s and "Uniform pooling, C1" in s   # C2 has only an oracle run here
+        assert "loss, unvisited (n)" in s
         assert "no result.json" in s and rep["test2"]["c1"]["main_runs"] == 1
         fake = lambda v, a, seed, case: {"variant": v, "arm": a, "seed": seed, "case": case}  # noqa: E731
         c = rt.compare([fake("c1", "main", 0, "pass"), fake("c1", "main", 1, "fail"), fake("c1", "main", 2, "pass"),
                         fake("c2", "main", 0, "fail"), fake("c2", "main", 1, "fail"), fake("c2", "oracle", 0, "pass")])
         assert c["c1"]["verdict"] == "holds" and c["c2"]["verdict"] == "doesn't hold" and c["c2"]["oracle_passed"] == 1
         assert rt.compare([fake("c1", "main", 0, "fail")])["c1"]["verdict"] == "incomplete"
+        pc = rt.compare([fake("c2", "pooling", s_, c_) for s_, c_ in ((0, "pass"), (1, "pass"), (2, "fail"))])["c2"]
+        assert pc["pooling_verdict"] == "holds" and pc["pooling_passed"] == 2 and pc["main_runs"] == 0
         for bad in (dict(variant="c3"), dict(arm="flag"), dict(score_seed=12345), dict(pre_seed=78901),
                     dict(steps=5), dict(walker="")):
             try:
