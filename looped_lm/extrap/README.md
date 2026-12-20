@@ -123,7 +123,8 @@ four nodes; S-TF snapped and chain of thought):
   3 walkers on a four-child fork); by the rule, **test 2 holds for C1 and C2**, main 3 of 3 each
   (conditional accuracy 0.998–1.000), the oracles 3 of 3, as predicted. Caveats: the key is injected
   into the record's copy of one step, only one step carries a key (selection isn't tested), and the
-  harness matches the key against the candidates. Uniform pooling planned.
+  harness matches the key against the candidates. Uniform pooling also holds for both, 3 of 3 each, as
+  predicted: with one keyed step, carrying the key doesn't need selection.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4393,7 +4394,7 @@ completed their 5,000 steps (on H100 PCIe nodes, about 5 minutes each), scored o
   and drives the decision; that is test 1's plumbing claim. The record includes an explicit outcome
   entry, so this doesn't show whether the walk's states h_k carry the outcome on their own.
 
-## Bounded latent reasoning, stage C: retention (test 2 holds: C1 and C2, main 3 of 3 each; uniform pooling planned)
+## Bounded latent reasoning, stage C: retention (test 2 holds: C1 and C2, main 3 of 3 each; uniform pooling holds too)
 
 Test 2 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the graph, the pieces, the
 scoring and the criteria). The frozen stage A walkers walk into a dead end that names nothing; a key
@@ -4501,9 +4502,10 @@ scored on split eval seed 78901, 2,000 per w.
   samples and C1's few errors.
 - **C2 main_s0's check loss jumps** from 0.009 to 0.200 at step 6,000 and decays to 0.082 by step
   10,000, while its conditional accuracy stays 1.000. That loss is averaged over all samples, unvisited
-  included. **A guess, untested:** the model became confident, and arbitrary, on the few key-less
-  samples. The checks didn't log the loss split by visit, and the checkpoints aren't local; the pooling
-  runs log the split.
+  included. **A guess:** the model became confident, and arbitrary, on the few key-less samples. It is
+  consistent with the pooling runs, which log the split: there, the same kind of jump comes entirely
+  from the unvisited samples (below). Not tested on main_s0 itself: its checks didn't log the split,
+  its weights aren't local, and it isn't rerun.
 - **Caveats, on what this shows:**
   - the key is injected into the record's copy of one step: the walker never carries it;
   - only one step carries a key, so selecting which observation matters isn't tested;
@@ -4511,7 +4513,7 @@ scored on split eval seed 78901, 2,000 per w.
     shows that the key survives the merge into o′, not that the model uses it for a purpose revealed
     later (that needs the two-layer readout).
 
-### Uniform pooling (planned, not run)
+### Uniform pooling
 
 For each variant whose main arm passed, so both: the feedback head replaced by W_v of the mean of the
 record's normed entries (C1 395,008 trainable parameters, C2 396,032), everything else as the main runs
@@ -4530,6 +4532,39 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.retention --report checkpoints/extrap/blrC_* --checks checkpoints/extrap/blrC_c1_pooling_s0 checkpoints/extrap/blrC_c2_pooling_s0
 ```
+
+### Result: uniform pooling
+
+**Uniform pooling, as the rule produced it: holds for C1 and for C2,** 3 of 3 seeds each, as
+predicted. All 6 runs completed their 10,000 steps (about 12–15 minutes each, five on an L40S node, one
+on the A100 node), scored on split eval seed 78901, 2,000 per w. The losses are means per sample, in
+nats, at the score.
+
+| run | conditional (≥ 0.90) | overall | end to end / ceiling | loss, visited | loss, unvisited (n) |
+|---|---|---|---|---|---|
+| C1 pooling s0 / s1 / s2 | 0.995 / 0.996 / 0.995 | 0.992 / 0.994 / 0.994 | 0.986 / 0.992 / 0.990; 0.994 / 0.998 / 0.996 | 0.014 / 0.014 / 0.016 | 4.05 (34) / 7.07 (18) / 4.26 (19) |
+| C2 pooling s0 / s1 / s2 | 1.000 / 1.000 / 1.000 | 0.997 / 0.998 / 0.998 | 0.990 / 0.997 / 0.994; 0.994 / 0.998 / 0.996 | 0.000 / 0.000 / 0.000 | 9.66 (34) / 21.76 (18) / 31.31 (19) |
+
+C1's conditional accuracy by w, pooling against main (s0 / s1 / s2):
+
+| w | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| pooling | 1.000 / 1.000 / 1.000 | 0.999 / 0.998 / 0.999 | 0.994 / 0.996 / 0.993 | 0.987 / 0.988 / 0.989 |
+| main | 1.000 / 0.999 / 0.999 | 1.000 / 0.999 / 0.997 | 0.999 / 0.998 / 0.998 | 0.998 / 0.997 / 0.999 |
+
+- **With one keyed step, carrying the key doesn't need selection.** C2 pooling equals main: 1.000 in
+  every (w, j) cell and at every distance to the stop. C1 pooling dilutes slightly with w, from 1.000
+  at w = 1 to 0.987–0.989 at w = 4, where main stays at 0.997–0.999: the key's share of a uniform
+  mean falls as the record grows, and C1's key is an ordinary node embedding among the walker's
+  nodes. C1 pooling also starts slower (0.80–0.88 at step 500, against main_s0's 0.988).
+- **The split losses:** on the visited samples C2's loss is 0.000 and C1's 0.014–0.016; on the
+  unvisited ones (no key in the record) both are confident and arbitrary, C2 more so (9.7–31.3 nats a
+  sample, against C1's 4.1–7.1). The total loss is dominated by those few samples.
+- **C2 pooling s0's check loss moves the way C2 main_s0's did:** it reaches 0.272 at step 5,000, then
+  falls to 0.045 at step 10,000, while its conditional accuracy stays 1.000; the visited loss is
+  at most 0.002 at every check from step 1,000 (0.000 at step 5,000), and the 15 unvisited samples average 72.6 nats at step 5,000.
+- **What this leaves untested:** which of several observations matters. Stage C's single keyed step
+  can be carried by any summary of the record, so the feedback head's attention isn't shown to select.
 
 ## Open directions
 
