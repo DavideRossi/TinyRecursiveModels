@@ -3457,6 +3457,255 @@ def test_exclusion_training_and_report():
                 pass
         assert ex.parse_args(["--walker", rd, "--run_name", "r", "--steps", "10"]).steps == 10
 
+
+def test_retention_generator():
+    """Stage C's graphs (retention_data.py): stage A's prompt layout with "Q: x try b1 ?"; x's children b1
+    and a1; a1's four children the exits, each reaching its own listed target in d hops; the dead end
+    reaching ⊥ in w hops; one "⊥ > ⊥"; the marked edge on the dead end, j uniform over 1 ... w (⊥'s edge
+    included); the distractor marks on other dead ends, never in the tokens; the tokens the same for every
+    key; the correct candidate uniform, the mapping uniform over all 24; deterministic; the eval sets."""
+    import numpy as np
+    from looped_lm.extrap import retention_data as rd
+    from looped_lm.dataset_generation.vocab import ARROW, CLOSE, DEAD_END, OPEN, PROPOSE, QUERY
+    for edges in (160, 81):
+        t0 = 1 + 3 * edges
+        for i in range(30):
+            s = rd.lock_sample("train", 3, i, edges, 8)
+            tok, w, d = s["tok"], s["w"], s["d"]
+            assert len(tok) == rd.prompt_len(edges, 8) and tok[t0] == TARGETS and (tok[2:t0:3] == ARROW).all()
+            assert tok[-5:].tolist() == [QUERY, s["x"], PROPOSE, s["b"][0], ASK]
+            assert not np.isin([OPEN, CLOSE], tok).any()
+            src, dst = tok[1:t0:3], tok[3:t0:3]
+            out = lambda u: sorted(dst[src == u].tolist())  # noqa: E731
+            assert out(s["x"]) == sorted([s["b"][0], s["a1"]]) and out(s["a1"]) == sorted(s["exits"].tolist())
+            assert ((src == DEAD_END) & (dst == DEAD_END)).sum() == 1
+            listed = tok[t0 + 1:t0 + 9].tolist()
+            node, walk1 = s["b"][0], [s["b"][0]]
+            for _ in range(w):
+                node = out(node)[0]
+                walk1.append(node)
+            assert node == DEAD_END and walk1 == s["walk1"][:w + 1].tolist() and s["b"][:w].tolist() == walk1[:w]
+            assert 1 <= s["j"] <= w and (s["mark_src"], s["mark_dst"]) == (walk1[s["j"] - 1], walk1[s["j"]])
+            for k in range(4):
+                node, chain = s["exits"][k], [s["exits"][k]]
+                for _ in range(d):
+                    node = out(node)[0]
+                    chain.append(node)
+                assert out(node) == [node] and node in listed and node == s["exit_targets"][k]
+                assert chain == s["walk2"][k][:d + 1].tolist()
+            assert len(set(s["exit_targets"].tolist())) == 4 and s["kstar"] == s["sigma"][s["istar"]]
+            lock = set(walk1) | {s["x"], s["a1"]} | set(s["walk2"].flatten().tolist())
+            for ms, md, decoy in s["marks"].tolist():
+                if ms < 0:
+                    continue
+                assert ((src == ms) & (dst == md)).any() and ms not in lock and 0 <= decoy < 4
+            again = rd.lock_sample("train", 3, i, edges, 8)
+            assert all(np.array_equal(np.asarray(again[k]), np.asarray(s[k])) for k in s)
+    base = rd.lock_sample("train", 5, 0)
+    keys = [rd.lock_sample("train", 5, 0, key_seed=k) for k in range(8)]
+    assert all(np.array_equal(k["tok"], base["tok"]) and np.array_equal(k["marks"], base["marks"]) for k in keys)
+    assert len({(k["istar"], tuple(k["sigma"].tolist())) for k in keys}) > 1
+    b = rd.lock_set(777, 4, 2000, 160, 8)
+    assert (b["w"] == 4).all() and set(b["d"].tolist()) == {1, 2, 3, 4}
+    for x, lo, hi in ((b["j"] - 1, 400, 600), (b["istar"], 400, 600)):
+        counts = torch.bincount(x, minlength=4)
+        assert counts.min() >= lo and counts.max() <= hi, counts
+    perms = {tuple(p) for p in b["sigma"].tolist()}
+    sig = torch.tensor([hash(tuple(p)) for p in b["sigma"].tolist()])
+    assert len(perms) == 24 and min(int((sig == hash(p)).sum()) for p in perms) >= 40
+    tr = rd.lock_batch("train", 0, 0, 200, 160, 8)
+    assert set(tr["w"].tolist()) == set(tr["d"].tolist()) == {1, 2, 3, 4}
+    pre = rd.lock_set(777, 3, 5, 160, 8, same_depth=True)
+    assert (pre["w"] == 3).all() and (pre["d"] == 3).all()
+    stream = iter(rd.LockStream(0, 4, 2, 160, 8))
+    assert torch.equal(next(stream)["tok"], rd.lock_batch("train", 0, 8, 4, 160, 8)["tok"])
+
+
+def test_retention_parts():
+    """Stage C (docs/Bounded_Latent_Reasoning_plan.md): the visit (iteration j decoded b_j, j + 1 b_{j+1});
+    the key added to entry j + 1 only where visited, at the entry's RMS; the walk the same for every key;
+    with the keyed entry masked, o' and the decision are the same for every key (so an arm that doesn't
+    read the keyed entry is at chance by construction); the decision reads o' (g = 0: the decision from o;
+    W_f changes it); the matched feedback swap; the candidates' order permutes the scores; C2's implied
+    key the same under all 24 mappings; gradients reach every piece of each arm and never the walker; the
+    pieces and their sizes; main and the oracle learn the lock on a fixed batch; the precondition's sets;
+    walk 2."""
+    from looped_lm.extrap import exclusion as ex
+    from looped_lm.extrap import retention as rt
+    from looped_lm.extrap import retention_data as rd
+    from looped_lm.extrap.frozen import rms
+    from looped_lm.dataset_generation.vocab import DEAD_END
+    W = 256
+    sizes = {("c1", "main"): 591616, ("c2", "main"): 592640, ("c1", "oracle"): 131328, ("c2", "oracle"): 132352,
+             ("c1", "pooling"): 395008, ("c2", "pooling"): 396032}
+    for (v, a), want in sizes.items():
+        assert sum(p.numel() for p in rt.Heads(v, a, W, torch.zeros(W)).parameters()) == want, (v, a)
+    names = {"main": {"e_o", "u", "gate", "w_f", "fb_norm", "fb_v", "fb_q", "fb_k", "r_norm", "r_q", "r_k"},
+             "pooling": {"e_o", "u", "gate", "w_f", "fb_norm", "fb_v", "r_norm", "r_q", "r_k"},
+             "oracle": {"r_norm", "r_q", "r_k"}}
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = ex.load_walker(wd, "cpu")
+        iso, nt, E = isolation(t), data.num_targets, t["edges"]
+        bt = rd.lock_set(4242, 2, 8, E, nt)
+        B = len(bt["tok"])
+        # the visit and the key
+        dec = torch.full((B, n), DEAD_END)
+        dec[torch.arange(B), bt["j"] - 1] = bt["mark_src"]
+        dec[torch.arange(B), bt["j"]] = bt["mark_dst"]
+        none = torch.zeros(B, dtype=torch.long)
+        assert rt.visited_of(dec, bt, none).all() and rt.visited_of(dec, bt, bt["j"] + 1).all()
+        assert not rt.visited_of(dec, bt, bt["j"]).any()          # stopped before the crossing
+        dec[0, bt["j"][0]] = bt["mark_src"][0]
+        assert not rt.visited_of(dec, bt, none)[0] and rt.visited_of(dec, bt, none)[1:].all()
+        hs = torch.randn(B, n, 32)
+        k = torch.randn(B, 32)
+        vis = torch.arange(B) % 2 == 0
+        rec = rt.attach_key(hs, bt["j"], vis, k)
+        diff = (rec - hs).abs().sum(-1) > 0
+        at = torch.zeros(B, n, dtype=torch.bool)
+        at[torch.arange(B), bt["j"]] = True
+        assert torch.equal(diff, at & vis[:, None])
+        added = (rec - hs)[at & vis[:, None]]
+        assert torch.allclose(rms(added), rms(hs[at & vis[:, None]]), rtol=1e-4)
+
+        def rekey(b, i):
+            """The same graph with candidate i correct."""
+            istar = torch.full_like(b["istar"], i)
+            return dict(b, istar=istar, kstar=b["sigma"].gather(1, istar[:, None])[:, 0])
+        for v in rt.VARIANTS:
+            for arm in rt.ARMS:
+                torch.manual_seed(0)
+                h = rt.Heads(v, arm, 32, model.embed.weight[ASK])
+                assert {nm.split(".")[0] for nm, _ in h.named_parameters()} == names[arm] | ({"keys"} if v == "c2" else set())
+                r = rt.forward(model, h, bt, n, iso, nt, False, force_visit=True)
+                assert r["scores"].shape == (B, 4) and r["labelled"].all()
+                rs = [rt.forward(model, h, rekey(bt, i), n, iso, nt, False, force_visit=True) for i in range(4)]
+                assert all(torch.equal(x["dec"], rs[0]["dec"]) and torch.equal(x["stop"], rs[0]["stop"]) for x in rs)
+                assert any(not torch.allclose(x["o2"], rs[0]["o2"]) for x in rs[1:])
+                if arm != "oracle":
+                    ms = [rt.forward(model, h, rekey(bt, i), n, iso, nt, False, force_visit=True, mask_keyed=True)
+                          for i in range(4)]
+                    assert all(torch.equal(x["o2"], ms[0]["o2"]) for x in ms)
+                    if v == "c1":   # C2's candidates are the keys, the same for every key too
+                        assert all(torch.equal(x["choice"], ms[0]["choice"]) for x in ms)
+                    r0 = rt.forward(model, h, bt, n, iso, nt, False, force_visit=True, gate_off=True)
+                    _, cand = rt.key_vectors(model, h, bt)
+                    assert torch.allclose(r0["scores"], h.readout(r0["o"], cand))
+                    swap = rt.forward(model, h, rekey(bt, 1), n, iso, nt, False, force_visit=True, f_override=rs[3]["f"])
+                    assert torch.allclose(swap["scores"], rs[3]["scores"]) and torch.equal(swap["choice"], rs[3]["choice"])
+                    with torch.no_grad():
+                        h.w_f.weight.add_(0.5)
+                    assert not torch.allclose(rt.forward(model, h, bt, n, iso, nt, False, force_visit=True)["scores"],
+                                              r["scores"])
+                    with torch.no_grad():
+                        h.w_f.weight.sub_(0.5)
+                pi = torch.tensor([2, 0, 3, 1])
+                inv = torch.argsort(pi)
+                bp = dict(bt, exits=bt["exits"][:, pi], sigma=bt["sigma"][:, pi], exit_targets=bt["exit_targets"][:, pi],
+                          walk2=bt["walk2"][:, pi], istar=inv[bt["istar"]])
+                rp = rt.forward(model, h, bp, n, iso, nt, False, force_visit=True)
+                assert torch.allclose(rp["scores"], r["scores"][:, pi], atol=1e-5)
+                if v == "c2":
+                    ik = rt.implied_keys(h, r["o2"])
+                    assert (ik == ik[:, :1]).all()
+                    best = h.readout(r["o2"], h.keys(torch.arange(4).expand(B, -1))).argmax(-1)
+                    assert torch.equal(ik[:, 0], best)
+                h.zero_grad()
+                rt.decision_loss(rt.forward(model, h, bt, n, iso, nt, False, force_visit=True), bt).backward()
+                assert all(p.grad is None for p in model.parameters())
+                for nm, p in h.named_parameters():
+                    assert p.grad is not None and float(p.grad.abs().sum()) > 0, (v, arm, nm)
+                if arm == "pooling":
+                    continue
+                opt = torch.optim.Adam(h.parameters(), lr=1e-2)
+                for _ in range(300):
+                    opt.zero_grad()
+                    rt.decision_loss(rt.forward(model, h, bt, n, iso, nt, False, force_visit=True), bt).backward()
+                    opt.step()
+                assert torch.equal(rt.forward(model, h, bt, n, iso, nt, False, force_visit=True)["choice"], bt["istar"]), (v, arm)
+        # without force_visit, the loss reads the visited samples only
+        h = rt.Heads("c1", "main", 32, model.embed.weight[ASK])
+        r = rt.forward(model, h, bt, n, iso, nt, False)
+        assert torch.equal(r["labelled"], r["visited"]) and torch.equal(r["visited"], rt.visited_of(r["dec"], bt, r["stop"]))
+        # walk 2: from the correct exit, as an explicit walk of "Q: a1 try e* ?"
+        tok2 = bt["tok"].clone()
+        p0 = tok2.shape[1] - 1
+        tok2[:, p0 - 3], tok2[:, p0 - 1] = bt["a1"], bt["exits"].gather(1, bt["istar"][:, None])[:, 0]
+        dec2, _ = ex.walk(model, tok2, p0, n, iso)
+        _, node2, stop2 = ex.outcome_of(dec2, rd_listed(tok2, nt))
+        want = (stop2 > 0) & (node2 == bt["exit_targets"].gather(1, bt["istar"][:, None])[:, 0])
+        assert torch.equal(rt.walk2_ok(model, bt, bt["istar"], n, iso, nt, False), want)
+        # the precondition's set
+        pb = rt.precondition_batch(4242, 3, 5, E, nt)
+        assert pb["tokens"].shape[0] == 25 and pb["walk"].shape == (25, 1, 4) and pb["outcome"][:5].sum() == 0
+        assert (pb["outcome"][5:] == 1).all() and (pb["target"][:5] == DEAD_END).all()
+        ps = rd.lock_set(4242, 3, 5, E, nt, same_depth=True)
+        assert torch.equal(pb["tokens"][5:10, p0 - 1], ps["exits"][:, 0]) and (pb["tokens"][5:, p0 - 3] == ps["a1"].repeat(4)).all()
+        assert torch.equal(pb["target"][5:10, 0], ps["exit_targets"][:, 0])
+
+
+def rd_listed(tok, nt):
+    from looped_lm.extrap.cot import listed_targets
+    return listed_targets(tok, nt)
+
+
+def test_retention_training_and_report():
+    """Stage C's runs: training writes the config, the metrics, the checkpoint and the result (the visit
+    rate, the conditional and overall accuracy, end to end and its ceiling, per w, per (w, j) and per
+    distance); resume after an interruption; the oracle and pooling arms; the precondition (stage A's gate
+    on stage C graphs); the bench; the report with the verdicts per variant and the checks; refusals."""
+    import contextlib
+    import io
+    from looped_lm.extrap import retention as rt
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, check_samples=3, score_samples=3, log_interval=1,
+                  ckpt_interval=100, num_workers=0, device="cpu", batch_size=4, warmup_steps=2, eval_bs=8)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r1 = rt.train(rt.RetentionConfig(run_name="c1m", variant="c1", arm="main", **kw))
+            assert rt.train(rt.RetentionConfig(run_name="c2o", variant="c2", arm="oracle", **kw),
+                            stop_after=2) == {"interrupted_at": 2}
+            r2 = rt.train(rt.RetentionConfig(run_name="c2o", variant="c2", arm="oracle", **kw))
+            r3 = rt.train(rt.RetentionConfig(run_name="c1p", variant="c1", arm="pooling", **kw))
+            pre = rt.train(rt.RetentionConfig(run_name="pre", precondition=True, pre_samples=3, **kw))
+            bench = rt.train(rt.RetentionConfig(run_name="", bench_steps=2, variant="c2", arm="main", **kw))
+        assert "resumed" in out.getvalue() and bench["step_ms"] > 0
+        assert r2["end_step"] == 4 and r2["criterion"] == "overall >= 0.98" and r1["criterion"] == "conditional >= 0.9"
+        for r in (r1, r2, r3):
+            p = r["score"]["pooled"]
+            assert r["case"] in ("pass", "fail") and p["n"] == 12 and set(r["score"]["by_w"]) == {"1", "2", "3", "4"}
+            assert {"visit_rate", "conditional", "overall", "end_to_end", "ceiling", "by_j", "by_distance"} <= set(p)
+            assert len(r["score"]["by_wj"]) == 10
+        assert pre["kind"] == "precondition" and pre["gate"]["case"] in ("pass", "fallback", "fail")
+        assert set(pre["depths"]) == {"1", "2", "3", "4"}
+        assert os.path.exists(os.path.join(d, "c1m", "ckpt_latest.pt"))
+        with open(os.path.join(d, "c1m", "metrics.jsonl")) as f:
+            assert sum('"check"' in line for line in f) == 2
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rep = rt.report([os.path.join(d, x) for x in ("pre", "c1m", "c2o", "c1p", "nothing")])
+            rt.main(["--checks", os.path.join(d, "c1m")])
+        s = out.getvalue()
+        assert "The precondition:" in s and "Test 2, C1" in s and "Test 2, C2" in s and "each check" in s
+        assert "no result.json" in s and rep["test2"]["c1"]["main_runs"] == 1
+        fake = lambda v, a, seed, case: {"variant": v, "arm": a, "seed": seed, "case": case}  # noqa: E731
+        c = rt.compare([fake("c1", "main", 0, "pass"), fake("c1", "main", 1, "fail"), fake("c1", "main", 2, "pass"),
+                        fake("c2", "main", 0, "fail"), fake("c2", "main", 1, "fail"), fake("c2", "oracle", 0, "pass")])
+        assert c["c1"]["verdict"] == "holds" and c["c2"]["verdict"] == "doesn't hold" and c["c2"]["oracle_passed"] == 1
+        assert rt.compare([fake("c1", "main", 0, "fail")])["c1"]["verdict"] == "incomplete"
+        for bad in (dict(variant="c3"), dict(arm="flag"), dict(score_seed=12345), dict(pre_seed=78901),
+                    dict(steps=5), dict(walker="")):
+            try:
+                rt.RetentionConfig(**dict(kw, run_name="x", **bad)).validate()
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        a = rt.parse_args(["--walker", wd, "--run_name", "r", "--precondition", "--variant", "c2"])
+        assert a.precondition and a.variant == "c2" and a.steps == 10000
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

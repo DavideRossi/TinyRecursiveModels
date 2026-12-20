@@ -115,7 +115,10 @@ without learning a general hop][shortcut].
    symbols and, **only after the merge**, reveals a fresh random permutation
    mapping keys to exits. The model can then neither reread the key nor
    turn it into a choice in advance: it must keep the fact itself, before
-   knowing what it is for.
+   knowing what it is for. In the planned readout, though, the harness
+   matches the retained key against the mapping, so the second version
+   shows that the fact is kept, not that the model uses it for a purpose
+   revealed later.
 
 ## What would count as evidence?
 
@@ -127,17 +130,19 @@ without learning a general hop][shortcut].
 | Final node embedding alone | Every matched failure returns the same embedding of `⊥`. Above-chance accuracy would indicate leakage. |
 | Last hidden state versus all steps, if raw-state walks become reliable | Can a recurrent hidden state carry the key by itself? |
 | Uniform pooling over the steps instead of the feedback head | Only one visited step carries a key, so a match would show the test measures retention, not selection. |
-| One merged state under every mapping (second version) | Does the same retained key drive every choice? |
 
-In the second version, four keys give 24 mappings. Save each merged state
-once and evaluate it under all 24. Inverting each mapping recovers the key
-the choice implies, which should be the same, and correct, every time. A
-state that kept a fixed exit instead would imply each key equally often.
 Swapping feedback between matched attempts only recreates the donor’s
 input, so it serves as an implementation check rather than evidence.
 
 Later tests could give several visited steps candidate keys and reveal
-which one matters only near the end of the walk, testing selection. They
+which one matters only near the end of the walk, testing selection. A
+two-layer readout, in which the model itself reads the mapping after the
+merge, would make the second version's strongest test informative: with
+four keys there are 24 mappings, so save each merged state once and
+evaluate it under all 24. Inverting each mapping recovers the key the
+choice implies, which should be the same, and correct, every time; a
+state that kept a fixed exit instead would imply each key equally often.
+With the planned readout this holds by construction. They
 could also vary *how* a branch fails and ask the model to infer which case
 to check next, as the division by *x* suggests checking zero.
 

@@ -118,6 +118,10 @@ four nodes; S-TF snapped and chain of thought):
   x. Second attempt (the pointer in two hops), by the rule: doesn't hold, main 0 of 3; hop 1 never
   found the edge ending at c. Third attempt (the decision binary, keep or switch), by the rule:
   **test 1 holds**, main 3 of 3 and the flag arm within 0.01 in 3 of 3, as predicted. Stage B done.
+- **Bounded latent reasoning, stage C** (retention, test 2): a key met only on the failed branch, kept
+  through the merge, decides which of a locked fork's four exits to take. Built; the precondition
+  (the frozen walkers on a four-child fork) first, then C1 and C2 with the main and oracle arms.
+  Planned, not run.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -138,6 +142,8 @@ extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas
 extrap/head_slots.py    fork-tree S runs: per head of the lookup layer, which candidate it commits to, the coverage by width; --verdict (heads as slots): python -m looped_lm.extrap.head_slots
 extrap/walker.py        proposal runs (stage A of docs/Bounded_Latent_Reasoning_plan.md): per-hop accuracy, halting outcome, the gate (--eval_seed: a held-out set the checks never read): python -m looped_lm.extrap.walker
 extrap/exclusion.py     stage B of docs/Bounded_Latent_Reasoning_plan.md (exclusion, test 1): the outer position, the feedback head, the gate and the pointer readout on a frozen walker; training, scoring, the report: python -m looped_lm.extrap.exclusion
+extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the key, the mapping
+extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retention, test 2): the precondition, the key in the record, the 4-way decision, the oracle and pooling arms; training, scoring and the report: python -m looped_lm.extrap.retention
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -4385,6 +4391,71 @@ completed their 5,000 steps (on H100 PCIe nodes, about 5 minutes each), scored o
   and drives the decision; that is test 1's plumbing claim. The record includes an explicit outcome
   entry, so this doesn't show whether the walk's states h_k carry the outcome on their own.
 
+## Bounded latent reasoning, stage C: retention (built; planned, not run)
+
+Test 2 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the graph, the pieces, the
+scoring and the criteria). The frozen stage A walkers walk into a dead end that names nothing; a key
+attached to one step of that walk must survive the merge into o′ and pick which of a locked fork's
+four exits to take.
+
+- **The graph** (`retention_data.py`): stage A's prompt layout (160 edges, 8 listed targets, the `?`
+  at slot 494). x > b1 > … > b_w > ⊥ (the dead end the query names, w uniform over 1–4) and x > a1;
+  a1 > e1 … e4, each reaching its own listed target in d hops (d uniform over 1–4, the same for all
+  four). Four distractor components of stage A's shape, padding, the filler, `⊥ > ⊥`.
+- **The key:** the marked edge b_j > b_{j+1}, j uniform over 1 … w (the ⊥ edge included). Only if the
+  walk crosses it (within its walk), the key is added to that step's record entry: the correct exit's
+  embedding (C1) or one of four trainable symbols K1–K4 (C2). The key comes from its own random
+  stream, so the prompt and the walk are the same for every key.
+- **The decision:** a 4-way choice among the exits, supplied by the harness: o′ scored against the
+  exits' embeddings (C1) or against the mapping entries' key symbols (C2, the mapping uniform over all
+  24 permutations, revealed after the merge). With this readout C1 and C2 differ only in the key's
+  form, and C2 shows the key is kept, not that it is used for a purpose revealed later. Chance 0.25.
+  Then walk 2, `Q: a1 try e ?` from the chosen exit, scored.
+- **Arms:** main (the feedback head and the gated update, as stage B's main); the oracle (the correct
+  key placed directly in o′; threshold ≥ 0.98); uniform pooling only for a variant whose main arm
+  passes. The outcome-flag and final-node arms are at chance by construction (the key enters only the
+  record's copy of one step), so a unit test replaces them: with the keyed entry masked, o′ and the
+  decision are the same for every key.
+- **Trainable parameters:** main C1 591,616, C2 592,640; oracle C1 131,328, C2 132,352; pooling C1
+  395,008, C2 396,032.
+- **Training and scoring:** a fixed 10,000 steps (batch 128, AdamW, lr 1e-3, warm-up 200), the loss on
+  the visited samples; checks every 500 steps on split eval seed 12345, logged only; the final weights
+  scored on split eval seed 78901, 2,000 per w: the visit rate, the conditional accuracy (over the
+  visited samples: the criterion), the overall accuracy, end to end and its ceiling, per w, per (w, j)
+  and per the distance from the keyed entry to the stop.
+- **Criteria, set before results:** a variant's main arm passes with conditional accuracy ≥ 0.90; test
+  2 holds for the variant in ≥ 2 of 3 seeds. The oracle ≥ 0.98, or that variant's failure says nothing
+  about retention.
+- **The precondition, first** (no training): each frozen walker on stage C graphs (w = d = h, split
+  eval seed 67890, 2,000 graphs per h): walk 1 into the dead end, and walk 2 from each of the four
+  exits, `Q: a1 try e ?` from a parent with four children, which stage A never showed; stage A's gate
+  (every hop cell and halting on each side ≥ 0.98, each h). If it fails, stop and report.
+- **Predictions, set before results:** the precondition holds for all 3 walkers; both oracles ≥ 0.98;
+  C2 main passes; C1 main is uncertain (the exit embedding is mixed into a step that also holds the
+  walker's node), reported per w and j either way.
+
+```bash
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrCpre_s$s --time=00:30:00 slurm/extrap.sbatch retention \
+        --precondition --walker checkpoints/extrap/blrA_s$s --run_name blrCpre_s$s
+done
+python -m looped_lm.extrap.retention --report checkpoints/extrap/blrCpre_*
+```
+
+Only if the precondition holds:
+
+```bash
+for s in 0 1 2; do
+    for v in c1 c2; do
+        for arm in main oracle; do
+            sbatch -p "${PART:-l40s}" -J extrap_blrC_${v}_${arm}_s$s --time=01:00:00 slurm/extrap.sbatch retention \
+                --variant $v --arm $arm --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrC_${v}_${arm}_s$s
+        done
+    done
+done
+python -m looped_lm.extrap.retention --report checkpoints/extrap/blrC_* --checks checkpoints/extrap/blrC_c1_main_s0 checkpoints/extrap/blrC_c2_main_s0
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -4876,3 +4947,18 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
   - the binary decision: keep decides c and switch c′, the cross-entropy on the observed labels,
     gradients to every piece of each arm and none to the walker, each arm learning keep and switch on
     a fixed batch; a binary run's report; refused with two hops; the decision split's c clamped at 0.
+- **Retention (stage C):**
+  - the generator: stage A's prompt layout; x's children b1 and a1, a1's the four exits, each reaching
+    its own listed target in d hops, the dead end reaching ⊥ in w hops, one `⊥ > ⊥`; the marked edge on
+    the dead end, j uniform over 1 … w; distractor marks on other dead ends, never in the tokens; the
+    tokens the same for every key; the correct candidate uniform, the mapping uniform over all 24;
+    deterministic; the eval and precondition sets; the training stream;
+  - on a tiny random walker: the visit (a crossing after the stop isn't one); the key added to its
+    entry only where visited, at the entry's RMS; the walk the same for every key; with the keyed entry
+    masked, o′ and the decision the same for every key (the outcome-flag and final-node arms at chance
+    by construction); the decision reads o′ (g = 0, W_f); the matched feedback swap; the candidates'
+    order permutes the scores; C2's implied key the same under all 24 mappings; gradients reach every
+    piece of each arm and never the walker; the pieces and their sizes at width 256; main and the
+    oracle learn the lock on a fixed batch; walk 2 against an explicit walk; the precondition's sets;
+  - a run interrupted and resumed, the oracle and pooling arms, the precondition (stage A's gate on
+    stage C graphs), the bench, the report with the verdicts per variant and the checks, refusals.
