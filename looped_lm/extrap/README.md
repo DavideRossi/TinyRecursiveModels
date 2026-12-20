@@ -131,6 +131,9 @@ four nodes; S-TF snapped and chain of thought):
   at chance (0.354–0.360, against 1/w pooled at 0.361), so by the reading rule main's pass counts as
   selection. Both predictions met. Caveat: the cue is in the walker's own output code, so the step it
   names already scores highest before any training; the head used a working address, it didn't find one.
+- **Bounded latent reasoning, stage E** (using the fact, test 4): the mapping comes as tokens after the
+  merge, and a two-layer block reads o′ and the lock and outputs the exit; the harness no longer matches
+  the key. Built and tested, not run yet.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -151,9 +154,10 @@ extrap/offset_diag.py   single-fork S-TF: r_3 per sample over the sweep's alphas
 extrap/head_slots.py    fork-tree S runs: per head of the lookup layer, which candidate it commits to, the coverage by width; --verdict (heads as slots): python -m looped_lm.extrap.head_slots
 extrap/walker.py        proposal runs (stage A of docs/Bounded_Latent_Reasoning_plan.md): per-hop accuracy, halting outcome, the gate (--eval_seed: a held-out set the checks never read): python -m looped_lm.extrap.walker
 extrap/exclusion.py     stage B of docs/Bounded_Latent_Reasoning_plan.md (exclusion, test 1): the outer position, the feedback head, the gate and the pointer readout on a frozen walker; training, scoring, the report: python -m looped_lm.extrap.exclusion
-extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the key, the mapping; stage D's (select=True): every dead-end step keyed, the cued step
+extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the key, the mapping; stage D's (select=True): every dead-end step keyed, the cued step; stage E's (listing=True): the lock's listing order
 extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retention, test 2): the precondition, the key in the record, the 4-way decision, the oracle and pooling arms; training, scoring and the report: python -m looped_lm.extrap.retention
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
+extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; training, scoring (the 24-mapping sweep, consistency, the attention by token) and the report: python -m looped_lm.extrap.lock_use
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -4660,6 +4664,65 @@ seed 89012, 2,000 per w.
   them; `--checks` now prints "–" in both columns for pooling. Only the display changed, and the
   metrics files are as produced.
 
+## Bounded latent reasoning, stage E: using the fact (test 4; built, not run)
+
+Test 4 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the lock, the block, the
+scoring, the criteria and the reading rule). In C2 the harness scored o′ against the mapping entries'
+key symbols and turned the matched key into its exit. Here the mapping comes as tokens after the merge,
+and the model outputs the exit: can it use the retained key for a purpose revealed only then?
+
+- **Reused from C2, unchanged:** the frozen walkers, the graph (w uniform over 1–4, one keyed step at the
+  marked hop j), K1–K4, O, the record, the feedback head, the gated update, visited (the marked edge
+  crossed), walk 2; σ uniform over all 24 in training and evaluation.
+- **The lock as tokens, after O:** `lock:` and four entries `K_σ(e) > e` in the edge format, listed in a
+  random order per sample (`retention_data.py`, `listing=True`: from the key stream after σ, so the
+  prompt and the walk are unchanged). Edge isolation: each entry sees BOS and its own earlier tokens,
+  `lock:` BOS and itself; nothing before the lock sees it, and it sees nothing of the prompt or O.
+  Every entry takes the position ids of the edge list's last edge (478–480), `lock:` the `T:` slot's
+  (481): edges were trained only at slots 1–480, and shared ids make an entry's states independent of
+  its place in the listing. The frozen prelude and core run once over the lock; the K tokens use the
+  trainable K1–K4 rows (the record's keys), `lock:` a trainable embedding.
+- **The block at D** (scaffolding; attending over the full context is a later variant): e_D, two layers
+  of one-head attention (pre-norm, no MLP, no positions) over [o′; the 13 lock positions]. The decision
+  scores the four exits in the candidate order (independent of the listing): logit_i = (W_o
+  norm(x₂))·E(e_i)/√W, E the walker's frozen embeddings; chance 0.25. No key/value split and no grouping
+  of positions into entries from the harness.
+- **Arms,** 3 seeds each: main; the oracle (o′ = o + rms(o)·unit(K_{k*}), no record), which tests whether
+  the block can read the lock from tokens.
+- **Trainable parameters:** main 921,856 (C2's pieces without its readout, plus e_D, `lock:`, the block
+  and W_o), the oracle 461,568. K1–K4 start at the walker's embedding RMS.
+- **Training and scoring:** a fixed 10,000 steps (batch 128, AdamW, lr 1e-3, warm-up 200); checks every
+  500 steps on split eval seed 12345 (the drawn mapping), logged only; the final weights scored on a
+  fresh split eval seed, 90123, 2,000 per w = 1 … 4, with **the 24-mapping sweep:** o′ saved once per
+  sample (exact: nothing before the lock sees it), the lock rebuilt under each mapping with the sample's
+  own listing order, each choice inverted to the key it implies. Reported: the accuracy over the sweep
+  (the criterion) and on the drawn mapping; consistency per state (the share of the 24 implying the
+  modal key: its distribution, median, and how often the modal key is k*); layer 1's mass on O; layer
+  2's mass on the correct entry by token (K, `>`, e), on the other entries, on O and on `lock:`; the
+  visit rate, the loss split, end to end and its ceiling; per w and per (w, j).
+- **Criteria, set before results:** the oracle ≥ 0.98 over the sweep in 3 of 3 seeds, a precondition
+  for reading main. A main run passes with accuracy over the sweep ≥ 0.90 (visited samples); test 4
+  holds if main passes in ≥ 2 of 3 seeds.
+- **The reading rule, set before results:** layer 2's mass on the correct entry by token type. On the
+  correct e token: it read the binding. On the correct K token with accuracy near chance: it found the
+  key but couldn't read the exit.
+- **Predictions, set before results:** both arms pass; main's consistency near 1 (median 24/24, ≥ 0.95
+  of visited states at 24/24; reported, not gated). Less certain than earlier stages: the composition,
+  and the frozen network binding symbols it has never seen.
+- **If they fail,** in order: the oracle fails: a one-layer block with its query from o′, then the lock
+  as vectors E(K)+E(e); the oracle passes and main fails: a linear probe for K on main's o′ against the
+  oracle's, and layer 1's mass on O.
+
+```bash
+for s in 0 1 2; do
+    for arm in main oracle; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrE_${arm}_s$s --time=01:00:00 slurm/extrap.sbatch lock_use \
+            --arm $arm --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrE_${arm}_s$s
+    done
+done
+python -m looped_lm.extrap.lock_use --report checkpoints/extrap/blrE_* --checks checkpoints/extrap/blrE_main_s0 checkpoints/extrap/blrE_oracle_s0
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -5179,3 +5242,18 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     piece of each arm and never the walker; the sizes at width 256; main learns a fixed batch;
   - a run interrupted and resumed, the bench, the report (test 3's verdict, pooling against 0.90 and
     the prediction, the reading rule) and the checks, refusals.
+- **Using the fact (stage E):**
+  - the generator: stage C's samples unchanged (pinned hashes); the listing a permutation of the
+    candidates, the correct entry's slot; every other field as C2's; the tokens the same for every key
+    stream; the eval sets and the training stream; select and listing refused together;
+  - on a tiny random walker: the lock's states from isolated entries at the last edge's position ids
+    equal a full pass with the lock appended after O under edge isolation, whatever the prompt; o′
+    doesn't depend on the lock; the entry table's gather equals each entry computed directly; shuffling
+    the listing leaves the exit distribution unchanged (to float rounding) and permutes layer 2's entry
+    masses; the sweep on saved o′ equals recomputing everything under each of the 24 mappings; the
+    oracle's o′; with the keyed entry masked the decision is the same for every key; with g = 0, o′ = o;
+    gradients reach every piece of each arm, K through the record and through the lock tokens
+    separately, never the walker; the attention statistics on hand-set weights; the sizes at width 256;
+    main learns a fixed batch;
+  - a run interrupted and resumed, the bench, the report (the oracle's precondition, test 4 read only if
+    it holds 3 of 3) and the checks, refusals.

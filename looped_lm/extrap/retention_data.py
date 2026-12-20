@@ -28,6 +28,11 @@ the key of step b_i, padded with -1), the cued step m uniform over 1 ... w, the 
 all 24; cue = b_m, kstar = kappa[m - 1] and istar the candidate with sigma[istar] = kstar. j and the marks are
 still drawn (unused), so the marks stream is the same as stage C's.
 
+Stage E, using the fact (listing=True): stage C2's sample, plus the order in which the lock's four entries
+are listed after the merge: listing, a random permutation from the key stream after sigma (independent of
+sigma; listing[s] is the candidate whose entry "K_sigma[c] > exits[c]" sits at slot s), and sstar, the slot of
+the correct candidate's entry. Every other field, and stage C's samples, are unchanged.
+
 Eval sets: split "eval", stream w (the dead end's walk depth fixed), d random; the precondition's sets
 (lock_set with same_depth): w = d = h.
 """
@@ -57,10 +62,14 @@ def _chain_edges(nodes: list) -> list:
 
 
 def lock_sample(split: str, seed: int, index: int, edges: int = 160, num_targets: int = 8, stream: int = 0,
-                w: int = None, d: int = None, key_seed: int = None, select: bool = False) -> dict:
+                w: int = None, d: int = None, key_seed: int = None, select: bool = False,
+                listing: bool = False) -> dict:
     """Sample `index` of (split, seed, stream): a pure function of its arguments (module docstring).
     w, d: fixed walk depths (else drawn); key_seed: the key's stream from this seed instead (tests: the
-    tokens don't depend on it); select: stage D's keys and cue (module docstring)."""
+    tokens don't depend on it); select: stage D's keys and cue; listing: stage E's listing order (module
+    docstring)."""
+    if select and listing:
+        raise ValueError("select and listing are separate stages")
     if num_targets < EXITS:
         raise ValueError(f"num_targets must be >= {EXITS}, got {num_targets}")
     ss = np.random.SeedSequence([NAMESPACE, SPLITS[split], int(seed), int(stream), int(index)])
@@ -130,6 +139,7 @@ def lock_sample(split: str, seed: int, index: int, edges: int = 160, num_targets
     else:
         istar = int(g_key.integers(EXITS))
         sigma = g_key.permutation(EXITS)
+    order = g_key.permutation(EXITS) if listing else None
     marks = []
     for de in dead_ends:
         k = int(g_marks.integers(len(de)))
@@ -141,6 +151,8 @@ def lock_sample(split: str, seed: int, index: int, edges: int = 160, num_targets
     extra = {}
     if select:
         extra = {"kappa": np.asarray(kappa.tolist() + [-1] * (EXITS - w), dtype=np.int64), "m": m, "cue": b[m - 1]}
+    if listing:
+        extra = {"listing": np.asarray(order, dtype=np.int64), "sstar": int(np.flatnonzero(order == istar)[0])}
     return {**extra, "tok": np.asarray(tok, dtype=np.int64), "x": x, "a1": a1, "w": w, "d": d, "j": j,
             "b": np.asarray(b + [-1] * (4 - w), dtype=np.int64), "mark_src": bb[j - 1], "mark_dst": bb[j],
             "walk1": np.asarray(bb + [DEAD_END] * (4 - w), dtype=np.int64),
@@ -160,19 +172,20 @@ def lock_batch(split: str, seed: int, start: int, size: int, edges: int, num_tar
 
 
 def lock_set(seed: int, w: int, size: int, edges: int, num_targets: int, same_depth: bool = False,
-             select: bool = False) -> dict:
+             select: bool = False, listing: bool = False) -> dict:
     """A held-out set: split eval, stream w, the dead end's walk depth w (same_depth: the exits' too)."""
     return lock_batch("eval", seed, 0, size, edges, num_targets, stream=w, w=w, d=w if same_depth else None,
-                      select=select)
+                      select=select, listing=listing)
 
 
 class LockStream(IterableDataset):
     """Training batches start, start + 1, ... (split train, stream 0, w and d drawn); worker k of K makes
     batches k, k + K, ..., so the stream is the same for any number of workers."""
 
-    def __init__(self, seed: int, batch_size: int, start: int, edges: int, num_targets: int, select: bool = False):
+    def __init__(self, seed: int, batch_size: int, start: int, edges: int, num_targets: int, select: bool = False,
+                 listing: bool = False):
         self.seed, self.batch_size, self.start, self.edges, self.num_targets = seed, batch_size, start, edges, num_targets
-        self.select = select
+        self.select, self.listing = select, listing
 
     def __iter__(self):
         info = get_worker_info()
@@ -180,5 +193,5 @@ class LockStream(IterableDataset):
         j = self.start + k
         while True:
             yield lock_batch("train", self.seed, j * self.batch_size, self.batch_size, self.edges, self.num_targets,
-                             select=self.select)
+                             select=self.select, listing=self.listing)
             j += nk

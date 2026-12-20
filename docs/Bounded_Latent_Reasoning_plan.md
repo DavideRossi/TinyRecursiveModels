@@ -7,8 +7,9 @@
 1. **Exclusion.** After a tentative branch reaches `⊥`, can the model recover from a protected outer state and still reach the target?
 2. **Retention.** Can a fact met only inside a failed attempt survive the merge and decide a later choice? A second arm asks whether it survives as a fact, kept before its use is known.
 3. **Selection** (stage D, added after stage C). When several steps of a failed walk carry keys, and which one matters is revealed only at the end, can the feedback head select the right step?
+4. **Using the fact** (stage E, added after stage D). Can the model use a retained key for a purpose revealed after the merge, reading the lock itself rather than having the harness match it?
 
-**Out of scope for now:** learning when to start an exploration; inferring what to try next from *how* a branch failed; a feedback head that has to find the cue in the record itself (see "Later"); the retrofit at LLM scale.
+**Out of scope for now:** learning when to start an exploration; inferring what to try next from *how* a branch failed; a feedback head that has to find the cue in the record itself (see "Later"); a decision block that attends over the full context (see "Later"); the retrofit at LLM scale.
 
 ## Setting (reused)
 
@@ -26,9 +27,10 @@
 | Proposal in the prompt (`Q: x try b1 ?`) | names the tentative branch; it comes before the `?` because attention is causal | stages A–B |
 | Outer state: a dedicated position after the query | holds the question and the tentative choice; frozen during the walk. o is its core output, from a trainable embedding | stage B |
 | Step record | each hop's vector before decoding, plus the outcome; discarded after the merge | – |
-| Feedback head | attention from the outer state and the outcome over the step record | stages B–D |
-| Gated update | o′ = o + g ⊙ W h. The decision's query is formed from o′ directly; no later position reads O, so its keys and values aren't recomputed (see "Later") | stages B–D |
+| Feedback head | attention from the outer state and the outcome over the step record | stages B–E |
+| Gated update | o′ = o + g ⊙ W h. The decision's query is formed from o′ directly; no later position reads O, so its keys and values aren't recomputed (see "Later") | stages B–E |
 | Decision readout | asked after the merge, whatever the outcome: test 1, keep or switch: a 2-way readout from o′; test 2, the exit: a 4-way choice among the locked fork's exits, supplied by the harness: o′ matched against the four exits' embeddings in C1, against the four mapping entries in C2 | stages B–C |
+| Lock tokens and the decision block | stage E: the mapping as tokens after O (`lock:` and four `K > e` entries, edge-isolated, through the frozen network); a two-layer attention block at a decision position D over o′ and the lock, scoring the four exits | stage E |
 
 ## Stages
 
@@ -76,7 +78,7 @@
 - **Control without the protected state:** the decision reads the prompt and the outcome directly: its query is formed from the walker's iteration-1 readout at the `?` and the outcome. The proposal is written in the prompt, so we expect this control to match. Test 1 is therefore a plumbing test: it checks that the outcome reaches the decision, not that the protected state is needed.
 
 **Stage C: retention (test 2)**
-- **C1 and C2 run independently, and with this readout they differ only in the key's form:** C1's key is the correct exit's node embedding (the walker's, frozen), C2's one of four trainable symbols K1–K4. In both, the decision scores o′ against four candidate vectors (C1 the exits' embeddings, C2 the mapping entries' key symbols), so the harness matches the retained key against the candidates. C2 therefore shows that the fact is kept, not that the model uses it for a purpose revealed later; that needs the two-layer readout (see "Later").
+- **C1 and C2 run independently, and with this readout they differ only in the key's form:** C1's key is the correct exit's node embedding (the walker's, frozen), C2's one of four trainable symbols K1–K4. In both, the decision scores o′ against four candidate vectors (C1 the exits' embeddings, C2 the mapping entries' key symbols), so the harness matches the retained key against the candidates. C2 therefore shows that the fact is kept, not that the model uses it for a purpose revealed later; that is stage E.
 - **The graph** (`retention_data.py`): stage A's prompt layout, cut after query 0's `?` (160 edges in random order, `T:` and 8 listed targets in random order, `Q: x try b1 ?`; the `?` at slot 494 in every sample).
   - **The lock:** x > b1 > … > b_w > ⊥, the dead end the query names (w uniform over 1–4, the walk depth from b1), and x > a1; a1 > e1 … e4, each e_i reaching its own listed target t_i in d hops (d uniform over 1–4, independent of w, the same for all four exits), with t_i > t_i. w + 4d + 10 edges.
   - **All four exits lead to listed targets at the same depth,** so nothing in the graph shows which exit is correct.
@@ -141,13 +143,45 @@
 - **As produced: test 3 holds,** main 3 of 3 seeds (conditional accuracy 0.997 / 0.999 / 0.999; 0.996–0.999 of the attention on the cued entry, the argmax 0.997–0.999, no trend in w or m); pooling below 0.90 in 3 of 3 (0.354 / 0.360 / 0.355), so by the reading rule main's pass counts as evidence that the head selects. Both predictions met: pooling within 0.05 of 1/w at every w in 3 of 3, its loss on visited samples ln w (a uniform guess among the keys present). The walker's own match is 1.000 in every (w, m) cell, never m + 1. Main's errors (16 / 6 / 8) show no off-by-one.
   - **Caveat:** the cue is in the walker's own output code, so the step it names already scores highest before any training; the head used a working address, it didn't have to find one (a head that finds the cue in the record itself: "Later").
 
+**Stage E: using the fact (test 4)**
+- **The question:** can the model use a retained key for a purpose revealed after the merge, reading the lock itself? In C2 the harness scored o′ against the mapping entries' key symbols and turned the matched key into its exit. Here the mapping comes as tokens, and the model outputs the exit.
+- **What is reused, unchanged:** stage C2: the frozen stage A walkers, the graph and prompt (`retention_data.py`, w uniform over 1–4, one keyed step at the marked hop j), K1–K4, O, the step record, the feedback head, the gated update, visited (the marked edge crossed), walk 2. σ uniform over **all 24 permutations, in training and evaluation**; no withheld permutations.
+- **The lock as tokens, after O:** `lock:` and four entries in the graph's edge format, `K_σ(e) > e`, one per exit, **listed in a random order per sample** (drawn from the key stream after σ, independent of σ; the prompt and the walk are unchanged).
+  - **Masks:** edge isolation. Each entry sees BOS and its own earlier tokens; `lock:` sees BOS and itself. Nothing before the lock sees it, and the lock sees nothing of the prompt or O.
+  - **Positions:** every entry gets the position ids of the edge list's last edge (3·edges − 2 … 3·edges: 478–480); `lock:` gets the `T:` slot's (481). Edges were trained only at slots 1–480, and shared ids make each entry's states independent of its place in the listing.
+  - **The frozen network** runs the prelude and core once over the lock (iteration 1, as for O and the context). The block reads their core outputs, the space o lives in.
+  - **Embeddings:** the K tokens use the trainable K1–K4 rows, the same rows that key the record; `>` and the exits use the walker's frozen embeddings; `lock:` has a trainable embedding initialized as the `T:` row.
+- **The decision position D and the block** (scaffolding; attending over the full context is a later variant):
+  - D has a trainable embedding e_D (initialized as the `?` row). It enters only the block, not the frozen network.
+  - The block: two layers, one head each, width 256, pre-norm, no MLP, no positional encoding, each attending over [o′; the 13 lock positions]. Layer ℓ: x_ℓ = x_{ℓ−1} + Σ_j a_ℓj W_vℓ norm(s_j), with a_ℓ = softmax_j((W_qℓ norm(x_{ℓ−1}))·(W_kℓ norm(s_j))/√W) and x_0 = e_D.
+  - Intended: layer 1 fetches the key from O; layer 2 finds the entry with that key and reads its exit. The harness supplies no key/value split and doesn't group positions into entries.
+- **The decision is a 4-way choice among the four exits,** in stage C's candidate order (independent of the listing): logit_i = (W_o norm(x₂))·E(e_i)/√W, E the walker's frozen embeddings. Chance is exactly 0.25. Cross-entropy on the correct exit, over the visited samples (the oracle: all). Walk 2 from the chosen exit, as in stage C (scored, not trained).
+- **Arms,** 3 seeds each, one per frozen walker:
+  - **main:** as above;
+  - **oracle:** no record and no merge: o′ = o + rms(o)·unit(K_{k*}), o from e_O fixed at the `?` row (C2's oracle). It tests whether the block can read the lock from tokens; a precondition for reading main.
+- **Trained,** from a fresh start: main, C2's pieces without its readout (e_O, the outcome embeddings, the feedback head, the gate, W_f, K1–K4), plus e_D, the `lock:` embedding, the block and W_o: 921,856 parameters. Oracle: K1–K4, e_D, `lock:`, the block and W_o: 461,568.
+  - K1–K4 start as random directions at the walker's embedding RMS: they now enter the frozen network, where the scale matters (C2's record normalized them).
+  - Gradients reach K through the record and, through the frozen prelude and core, through the lock tokens. None reach the walker.
+- **Training:** a fixed 10,000 steps, no early stop (batch 128, AdamW, lr 1e-3, warm-up 200). Checks every 500 steps on split eval seed 12345 (1,000 per w), logged only, on the drawn mapping. The final weights are scored on a fresh split eval seed, 90123 (2,000 per w = 1 … 4). If main is still rising at 10,000 steps, it is reported as still learning, and not extended unless decided then.
+- **Scoring, per run:**
+  - **the 24-mapping sweep:** o′ is saved once per sample. This is exact: the lock comes after the merge, and nothing before it sees it. For each of the 24 mappings, with the sample's own listing order, the chosen exit is inverted to the key it implies. **The accuracy over the sweep** (the criterion): the share of the 24 implying k*, averaged over the visited samples (the oracle: all). The drawn mapping's accuracy alongside;
+  - **consistency** per state: the share of the 24 implying its modal key. Its distribution (24/24, 18–23, 12–17, 6–11), its median, and how often the modal key is k*. A state that kept the key implies it every time; one that kept a fixed exit implies each key 6 times in 24;
+  - **the attention:** layer 1's mass on O; layer 2's mass on the correct entry by token (K, `>`, e), on the other entries, on O and on `lock:`;
+  - the visit rate, the loss split by visited and unvisited samples, end to end and its ceiling (reported, not gated); each per w, and the accuracies per (w, j).
+- **Criteria, set before results:** the oracle ≥ 0.98 over the sweep in 3 of 3 seeds, a precondition for reading main (below it, main says nothing about use). A main run passes with conditional accuracy over the sweep ≥ 0.90; test 4 holds if main passes in ≥ 2 of 3 seeds.
+- **The reading rule, set before results:** layer 2's mass on the correct entry, by token type. Mass on the correct e token: it read the binding. Mass on the correct K token with accuracy near chance: it found the key but couldn't read the exit.
+- **Predictions, set before results:** both arms pass; main's consistency near 1 (median 24/24, ≥ 0.95 of visited states at 24/24; reported, not gated). Less certain than earlier stages: the composition (fetch the key, then match it and read the exit), and the frozen network binding symbols it has never seen.
+- **If they fail, in order:**
+  1. **The oracle fails:** rerun it with a one-layer block whose query comes from o′ (this removes the composition). If that fails too, give the lock as vectors E(K)+E(e), one per entry (this removes the frozen binding).
+  2. **The oracle passes, main fails:** a linear 4-way probe for K on main's o′ (fit on 4,000 states, tested on another 4,000), with the oracle's o′ as the reference; and layer 1's mass on O.
+
 ## Evaluation
 
 - **Loop disabled, keys visible:** each marked node shows its key in the prompt (C1 `b3 [e3]`, C2 `b3 [K3]`). Distractor marks carry decoy keys from the same set (in C1, the other exits), so the lookup is non-trivial. Measures whether the task can be solved directly.
 - **Chain of thought:** the same network writing a trace with the same observations and reveal order (the walk, the key at the marked hop, then in C2 the mapping). Accuracy, tokens and serial steps.
 - **Outcome flag only, final node embedding only:** chance by construction in stage C (see stage C); a unit test (the keyed entry masked: o′ and the decision identical across keys) replaces both runs.
 - **Uniform pooling, if either arm succeeds:** retrain with the feedback head replaced by uniform pooling over the record, under the same conditions. Only one visited step carries a key, and distractors never enter the record, so we expect pooling to match. Stage C tests retention, not selection. **Done:** pooling holds for C1 and C2, 3 of 3 each (stage C).
-- **C2, all 24 mappings:** with this readout the implied key is the same under every mapping by construction (the entries are scored by their key symbol only), so the sweep is a unit test of that exact invariance, not an evaluation. It moves with the two-layer readout to "Later", where it becomes informative.
+- **C2, all 24 mappings:** with this readout the implied key is the same under every mapping by construction (the entries are scored by their key symbol only), so the sweep is a unit test of that exact invariance, not an evaluation. It becomes informative in stage E, where the model reads the lock itself.
 - **Cross-graph feedback swap (optional):** give a recipient the donor's feedback, on a different graph with its own mapping. Tests whether the key's encoding still works in another context.
 - **Reporting:** 3 seeds, held-out graphs, per seed.
 
@@ -159,6 +193,7 @@
 | Test 1 | keeping after success ≥ 0.98 and switching after failure ≥ 0.98, scored separately (success and failure as observed); end-to-end accuracy within 0.02 of the walker's own (the rule pipeline); the outcome-flag arm within 0.01 (absolute, on each of keeping, switching and end to end); each per seed, in 3 of 3 seeds. The control without the protected state is expected within 0.01 too, reported, not gated |
 | Test 2, each variant | the main arm's exit accuracy ≥ 0.90, conditional on the marked edge being visited, in ≥ 2 of 3 seeds; overall accuracy, the visit rate, end to end and its ceiling reported; the oracle arm ≥ 0.98, or a failure of that variant says nothing about retention |
 | Test 3 (stage D) | the main arm's exit accuracy ≥ 0.90, conditional on every keyed step being visited, in ≥ 2 of 3 seeds. Main's pass counts as evidence of selection only if every pooling seed stays below 0.90; otherwise it is reported as not showing selection |
+| Test 4 (stage E) | the oracle arm ≥ 0.98 over the 24-mapping sweep in 3 of 3 seeds (a precondition for reading main); the main arm's exit accuracy over the sweep ≥ 0.90, conditional on the marked edge being visited, in ≥ 2 of 3 seeds |
 
 **Readings if test 2 fails:**
 - **C1 fails:** first the oracle arm. If it holds, the gated update or the readout can't carry the fact. One check: attach the exit as a separate record entry instead of adding it to the hop's vector. If that passes, the problem was telling the key apart from the walker's current node.
@@ -187,6 +222,7 @@
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
+5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 
@@ -194,13 +230,13 @@ A few GPU-hours in total; CC's plan check should firm this up.
 
 - **Retrospective selection:** now stage D.
 - **A feedback head that finds the cue in the record itself:** stage D puts the cue in the head's query (through u′); here the query would come from o alone, so the head has to find the cue among the record's entries before it can select.
-- **A two-layer readout at a later position,** reading o′ through attention as a retrofit's later positions would. With it, C2's 24-mapping test becomes informative: save each merged state once, evaluate it under all 24 mappings, and invert each choice to the key it implies; a state that kept the key implies it every time, one that kept a fixed exit implies each key equally often. It needs O's keys and values recomputed from o′ (in the coda: O's prelude and core keys and values precede o and don't depend on it), and a unit test that later positions read o′, not o: a later position's output equals that of a full pass in which O's core output is replaced by o′.
+- **A two-layer readout at a later position:** stage E builds it as scaffolding (a block at D over o′ and the lock only, with the 24-mapping sweep). **Later:** the block attending over the full context, reading o′ as a retrofit's later positions would. That needs O's keys and values recomputed from o′ (in the coda: O's prelude and core keys and values precede o and don't depend on it), and a unit test that later positions read o′, not o: a later position's output equals that of a full pass in which O's core output is replaced by o′.
 - **Feeding the key into the walker's input:** the walk must stay stable while it carries the key.
 
 ## Code to scope (for the plan check)
 
 - **Generator:** proposal tokens, absorbing `⊥`, depth counted from the proposed child, marks and keys, the locked fork, the mapping entries (C2), and the chain-of-thought trace variant.
 - **Model:** `⊥` in the hard decoder, the outer position, the step record (the key attached only when the marked edge is crossed), the feedback head, the gate, and the decision readout (stage B: a 2-way readout from o′; stage C: a 4-way choice, o′ matched against the four exits' embeddings in C1, against the four mapping entries in C2).
-- **Training:** flags for stages A–C, the precondition, and the oracle arms; stage D (`selection.py`).
+- **Training:** flags for stages A–C, the precondition, and the oracle arms; stage D (`selection.py`); stage E (`lock_use.py`).
 - **Evaluation:** a harness for the comparisons, uniform pooling and the probes (the 24-mapping sweep: a unit test, with this readout).
 - **Tests:** for all of the above.

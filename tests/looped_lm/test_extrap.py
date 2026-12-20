@@ -3929,6 +3929,233 @@ def test_selection_training_and_report():
         a = sl.parse_args(["--walker", wd, "--run_name", "r", "--arm", "pooling"])
         assert a.arm == "pooling" and a.steps == 10000 and a.score_seed == 89012
 
+
+def test_lock_use_generator():
+    """Stage E's graphs (retention_data.py, listing=True): stage C's and D's samples unchanged; the listing a
+    permutation of the candidates, the correct entry's slot sstar; every other field as C2's sample; the tokens
+    the same for every key stream; the eval sets and the training stream; select and listing refused together."""
+    from looped_lm.extrap import retention_data as rd
+    assert _sample_hash(rd.lock_sample("train", 0, 0, 160, 8)) == "1be277246b061312"
+    assert _sample_hash(rd.lock_sample("train", 3, 7, 160, 8)) == "0ac8f0f36aae815a"
+    assert _sample_hash(rd.lock_sample("eval", 78901, 5, 160, 8, stream=2, w=2)) == "b7499405fcc6b302"
+    slots = []
+    for i in range(60):
+        c2 = rd.lock_sample("train", 5, i, 160, 8)
+        s = rd.lock_sample("train", 5, i, 160, 8, listing=True)
+        assert set(s) == set(c2) | {"listing", "sstar"}
+        assert all(_sample_hash({k: s[k]}) == _sample_hash({k: c2[k]}) for k in c2)
+        assert sorted(s["listing"].tolist()) == [0, 1, 2, 3] and s["listing"][s["sstar"]] == s["istar"]
+        assert s["sigma"][s["listing"][s["sstar"]]] == s["kstar"]
+        slots.append(s["sstar"])
+        other = rd.lock_sample("train", 5, i, 160, 8, listing=True, key_seed=99)
+        assert (other["tok"] == s["tok"]).all()
+    assert set(slots) == {0, 1, 2, 3}
+    b = rd.lock_set(4242, 2, 5, 160, 8, listing=True)
+    assert b["listing"].shape == (5, 4) and (b["w"] == 2).all()
+    st = next(iter(rd.LockStream(1, 3, 0, 160, 8, listing=True)))
+    assert st["listing"].shape == (3, 4)
+    try:
+        rd.lock_sample("train", 0, 0, 160, 8, select=True, listing=True)
+        raise AssertionError("accepted select and listing")
+    except ValueError:
+        pass
+
+
+def test_lock_use_parts():
+    """Stage E (docs/Bounded_Latent_Reasoning_plan.md): the parameters; the lock's states from isolated entries at
+    the last edge's position ids equal a full pass with the lock appended after O under edge isolation, whatever
+    the prompt; o' doesn't depend on the lock; the table's gather equals computing each entry; shuffling the
+    listing leaves the exit distribution unchanged and permutes layer 2's entry masses; the sweep on saved o'
+    equals recomputing under each mapping; the oracle's o'; with the keyed entry masked the decision is the
+    same for every key; with g = 0, o' = o; gradients reach every piece, K through each path, never the walker;
+    the attention statistics on hand-set weights; main learns a fixed batch."""
+    from looped_lm.extrap import exclusion as ex
+    from looped_lm.extrap import lock_use as lu
+    from looped_lm.extrap import retention_data as rd
+    from looped_lm.extrap.data import attention_mask
+    from looped_lm.extrap.frozen import full_block, rms
+    from looped_lm.extrap.retention import MAPPINGS
+    from looped_lm.dataset_generation.vocab import ARROW
+    z = torch.zeros(256)
+    assert sum(p.numel() for p in lu.LockHeads("main", 256, z, z, z, 1.0).parameters()) == 921856
+    assert sum(p.numel() for p in lu.LockHeads("oracle", 256, z, z, z, 1.0).parameters()) == 461568
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = ex.load_walker(wd, "cpu")
+        iso, nt, E = isolation(t), data.num_targets, t["edges"]
+        bt = rd.lock_set(4242, 3, 6, E, nt, listing=True)
+        B, P = bt["tok"].shape
+        torch.manual_seed(0)
+        h = lu.new_heads(model, "main")
+        assert torch.allclose(rms(h.keys.weight), torch.full((4, 1), lu.key_scale_of(model)), rtol=1e-4)
+        r = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+
+        # the lock in context: [prompt, O, "lock:", 4 x (K > e)], edge isolation, the shared position ids
+        def in_context(tok):
+            ent_pos, hdr_pos = lu.lock_positions(E)
+            L = P + 1 + lu.LOCK
+            pos = torch.tensor(list(range(P + 1)) + [hdr_pos] + list(ent_pos) * 4)
+            emb = model.embed(torch.cat([tok, torch.zeros(B, L - P, dtype=torch.long)], 1)).float().clone()
+            emb[:, P] = h.e_o
+            emb[:, P + 1] = h.e_lock
+            for s in range(4):
+                c = bt["listing"][:, s]
+                first = P + 2 + 3 * s
+                emb[:, first] = h.keys(bt["sigma"].gather(1, c[:, None])[:, 0])
+                emb[:, first + 1] = model.embed.weight[ARROW]
+                emb[:, first + 2] = model.embed(bt["exits"].gather(1, c[:, None])[:, 0])
+            mask = torch.zeros(B, 1, L, L, dtype=torch.bool)
+            mask[:, :, :P, :P] = attention_mask(tok, iso).expand(B, 1, P, P)
+            mask[:, :, P, :P + 1] = True                      # O: the prompt and itself
+            mask[:, :, P + 1:, 0] = True                      # the lock: BOS ...
+            mask[:, :, P + 1, P + 1] = True                   # ... "lock:" itself
+            for s in range(4):
+                first = P + 2 + 3 * s
+                for a in range(3):
+                    mask[:, :, first + a, first:first + a + 1] = True   # ... and its own entry's earlier tokens
+            cos, sin = model.rotary(int(pos.max()) + 1)
+            cos, sin = cos[pos], sin[pos]
+            x = emb
+            for blk in list(model.prelude) + list(model.core):
+                x, _ = full_block(blk, x, cos, sin, mask)
+            return x[:, P + 1:]
+        lock = lu.lock_of(r["table"], r["header"], bt["sigma"], bt["listing"])
+        assert torch.allclose(in_context(bt["tok"]), lock, atol=1e-5)
+        assert torch.allclose(in_context(bt["tok"].roll(1, 0)), lock, atol=1e-5)    # another prompt, the same lock
+        # o' doesn't depend on the lock
+        r2 = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True, sigma=bt["sigma"].roll(1, 0),
+                        listing=bt["listing"].roll(1, 0))
+        assert torch.equal(r2["o2"], r["o2"])
+        # the table's gather equals each entry computed directly
+        for s in range(4):
+            c = bt["listing"][:, s]
+            direct = lu.entry_states(model, h.keys(bt["sigma"].gather(1, c[:, None])[:, 0]),
+                                     bt["exits"].gather(1, c[:, None])[:, 0], E)
+            assert torch.allclose(direct, lock[:, 1 + 3 * s:4 + 3 * s], atol=1e-6)
+        # shuffling the listing: the exit distribution unchanged; layer 2's entry masses permuted with it
+        g = torch.Generator().manual_seed(1)
+        perm = torch.stack([torch.randperm(4, generator=g) for _ in range(B)])
+        lst2 = bt["listing"].gather(1, perm)
+        r3 = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True, listing=lst2)
+        assert torch.allclose(r3["scores"], r["scores"], atol=1e-6, rtol=0) and torch.equal(r3["choice"], r["choice"])
+        for a_, b_ in (("a1", "a1"), ("a2", "a2")):
+            assert torch.allclose(r3[a_][:, :2], r[b_][:, :2], atol=1e-6)
+            ent3 = r3[a_][:, 2:].view(B, 4, 3)
+            ent = r[a_][:, 2:].view(B, 4, 3)
+            assert torch.allclose(ent3, ent.gather(1, perm[..., None].expand(B, 4, 3)), atol=1e-6)
+        # the sweep on saved o' equals recomputing everything under each mapping
+        imp = lu.sweep(h, r, bt)
+        assert imp.shape == (B, 24)
+        for k, m in enumerate(MAPPINGS):
+            sig = torch.tensor(m).expand(B, -1)
+            rk = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True, sigma=sig)
+            assert torch.equal(sig.gather(1, rk["choice"][:, None])[:, 0], imp[:, k])
+        # the oracle's o'; the keyed entry masked: the same decision for every key; g = 0: o' = o
+        torch.manual_seed(0)
+        ho = lu.new_heads(model, "oracle")
+        ro = lu.forward(model, ho, bt, n, iso, nt, False, E)
+        k = ho.keys(bt["kstar"])
+        assert ro["labelled"].all() and torch.allclose(ro["o2"], ro["o"] + rms(ro["o"]) * k / rms(k), atol=1e-6)
+        rekey = [dict(bt, istar=torch.full_like(bt["istar"], i), kstar=bt["sigma"][:, i]) for i in range(4)]
+        sc = [lu.forward(model, h, x, n, iso, nt, False, E, force_visit=True, mask_keyed=True)["scores"] for x in rekey]
+        assert all(torch.equal(x, sc[0]) for x in sc)
+        sc = [lu.forward(model, h, x, n, iso, nt, False, E, force_visit=True)["scores"] for x in rekey]
+        assert any(not torch.allclose(x, sc[0]) for x in sc[1:])
+        assert torch.equal(lu.forward(model, h, bt, n, iso, nt, False, E, gate_off=True)["o2"], r["o"])
+        # gradients: every piece of each arm, K through each path, never the walker
+        for hh in (h, ho):
+            hh.zero_grad()
+            lu.decision_loss(lu.forward(model, hh, bt, n, iso, nt, False, E, force_visit=True), bt).backward()
+            assert all(p.grad is None for p in model.parameters())
+            for nm, p in hh.named_parameters():
+                assert p.grad is not None and float(p.grad.abs().sum()) > 0, (hh.arm, nm)
+        assert {nm for nm, _ in ho.named_parameters()} == {
+            nm for nm, _ in h.named_parameters() if nm.startswith(("keys.", "e_d", "e_lock", "n_x.", "n_s.", "b_q.",
+                                                                   "b_k.", "b_v.", "o_norm.", "w_o."))}
+        for path in ("record", "lock"):
+            h.zero_grad()
+            lu.decision_loss(lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True, detach=path), bt).backward()
+            assert float(h.keys.weight.grad.abs().sum()) > 0, path
+        # the attention statistics on hand-set weights
+        a1 = torch.zeros(2, 14)
+        a1[:, 0], a1[:, 1], a1[:, 2] = 0.7, 0.1, 0.2
+        a2 = torch.zeros(2, 14)
+        a2[0, 0], a2[0, 2 + 3], a2[0, 4 + 3], a2[0, 2] = 0.1, 0.2, 0.6, 0.1     # sample 0: slot 1 correct
+        a2[1, 1], a2[1, 2 + 9], a2[1, 3 + 9] = 0.5, 0.25, 0.25                  # sample 1: slot 3 correct
+        st = lu.attention_stats(a1, a2, torch.tensor([1, 3]))
+        for key, want in (("l1_o", [0.7, 0.7]), ("l1_header", [0.1, 0.1]), ("l2_k", [0.2, 0.25]),
+                          ("l2_arrow", [0.0, 0.25]), ("l2_e", [0.6, 0.0]), ("l2_other", [0.1, 0.0]),
+                          ("l2_o", [0.1, 0.0]), ("l2_header", [0.0, 0.5])):
+            assert torch.allclose(st[key], torch.tensor(want)), key
+        # main learns a fixed batch
+        torch.manual_seed(0)
+        h = lu.new_heads(model, "main")
+        opt = torch.optim.Adam(h.parameters(), lr=1e-2)
+        for _ in range(300):
+            opt.zero_grad()
+            lu.decision_loss(lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True), bt).backward()
+            opt.step()
+        assert torch.equal(lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)["choice"], bt["istar"])
+
+
+def test_lock_use_training_and_report():
+    """Stage E's runs: training writes the config, the metrics, the checkpoint and the result (per w, per (w, j),
+    the sweep, consistency, the attention by token, the loss split); resume after an interruption; the bench;
+    the report with the oracle's precondition and test 4, read only if the oracle holds 3 of 3; the checks;
+    refusals."""
+    import contextlib
+    import io
+    from looped_lm.extrap import lock_use as lu
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, check_samples=3, score_samples=3, log_interval=1,
+                  ckpt_interval=100, num_workers=0, device="cpu", batch_size=4, warmup_steps=2, eval_bs=8)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r1 = lu.train(lu.LockUseConfig(run_name="m0", arm="main", **kw))
+            assert lu.train(lu.LockUseConfig(run_name="o0", arm="oracle", **kw), stop_after=2) == {"interrupted_at": 2}
+            r2 = lu.train(lu.LockUseConfig(run_name="o0", arm="oracle", **kw))
+            bench = lu.train(lu.LockUseConfig(run_name="", bench_steps=2, arm="main", **kw))
+        assert "resumed" in out.getvalue() and bench["step_ms"] > 0 and r2["end_step"] == 4
+        for r, line in ((r1, "0.9"), (r2, "0.98")):
+            s = r["score"]
+            p = s["pooled"]
+            assert r["case"] in ("pass", "fail") and r["criterion"] == f"accuracy over the sweep >= {line}"
+            assert s["seed"] == 90123 and p["n"] == 12 and set(s["by_w"]) == {"1", "2", "3", "4"} and len(s["by_wj"]) == 10
+            assert {"visit_rate", "conditional", "overall", "sweep", "consistency_median", "consistency", "modal_ok",
+                    "end_to_end", "ceiling", "loss_visited", "loss_unvisited", "n_unvisited", *lu.ATTN} <= set(p)
+            assert set(p["consistency"]) == {"24", "18-23", "12-17", "6-11"}
+            assert {"conditional", "sweep"} <= set(s["by_wj"]["4,4"]) and "consistency_prediction" in r
+        assert r2["score"]["pooled"]["conditional"] is not None          # the oracle: over every sample
+        with open(os.path.join(d, "m0", "metrics.jsonl")) as f:
+            assert sum('"check"' in line for line in f) == 2
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            lu.report([os.path.join(d, x) for x in ("m0", "o0", "nothing")])
+            lu.main(["--checks", os.path.join(d, "m0")])
+        s = out.getvalue()
+        for want in ("The oracle (the precondition", "Test 4:", "over the sweep", "consistency", "layer 2, on the "
+                     "correct entry: K", "layer 1: on O", "no result.json", "each check", "layer 2 on K"):
+            assert want in s, want
+        fake = lambda a, seed, case: {"arm": a, "seed": seed, "case": case}  # noqa: E731
+        main3 = [fake("main", 0, "pass"), fake("main", 1, "pass"), fake("main", 2, "fail")]
+        c = lu.compare(main3 + [fake("oracle", k, "pass") for k in range(3)])
+        assert c["oracle"] == "holds" and c["verdict"] == "holds" and c["test4"] == "holds"
+        c = lu.compare(main3 + [fake("oracle", 0, "pass"), fake("oracle", 1, "fail"), fake("oracle", 2, "pass")])
+        assert c["oracle"] == "fails" and c["test4"] == "not read"
+        assert lu.compare(main3 + [fake("oracle", 0, "pass")])["test4"] == "pending"
+        c = lu.compare([fake("main", k, "fail") for k in range(3)] + [fake("oracle", k, "pass") for k in range(3)])
+        assert c["test4"] == "doesn't hold"
+        for bad in (dict(arm="pooling"), dict(score_seed=12345), dict(steps=5), dict(walker="")):
+            try:
+                lu.LockUseConfig(**dict(kw, run_name="x", **bad)).validate()
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        a = lu.parse_args(["--walker", wd, "--run_name", "r", "--arm", "oracle"])
+        assert a.arm == "oracle" and a.steps == 10000 and a.score_seed == 90123
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

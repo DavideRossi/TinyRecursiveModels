@@ -1,0 +1,615 @@
+"""Stage E, using the fact: test 4 of docs/Bounded_Latent_Reasoning_plan.md (the reference: the lock as
+tokens, the block, the scoring, the criteria and the reading rule). The stage A walker stays frozen.
+
+    python -m looped_lm.extrap.lock_use --arm main --walker checkpoints/extrap/blrA_s0 --seed 0 --run_name blrE_main_s0
+    python -m looped_lm.extrap.lock_use ... --bench_steps 200   (the step time; nothing written)
+    python -m looped_lm.extrap.lock_use --report RUN_DIR [RUN_DIR ...] [--checks RUN_DIR]
+
+The graphs: retention_data.py with listing=True (stage C2's sample and the lock's listing order). One sample:
+- Walk 1, O, the step record with the key K_{k*} on the marked hop's entry (where visited), the feedback head
+  and the gated update: stage C2's (retention.py). The record is then discarded.
+- The lock, after O: "lock:" and four entries "K_sigma[c] > exits[c]" in the edge format, entry c at slot s
+  where listing[s] = c. Edge isolation: each entry sees BOS and its own earlier tokens, "lock:" BOS and
+  itself; nothing before the lock sees it, and it sees nothing of the prompt or O. Every entry takes the
+  position ids of the edge list's last edge (3 edges - 2 ... 3 edges), "lock:" the "T:" slot's (3 edges + 1).
+  The frozen prelude and core run once over it (iteration 1); the block reads the core outputs. The K tokens'
+  input embeddings are the trainable K1-K4 rows (the record's keys); "lock:" has a trainable embedding.
+- The block at the decision position D (embedding e_D; not through the frozen network): two layers, one head,
+  pre-norm, no MLP, no positions, over [o'; the 13 lock positions]: x_l = x_{l-1} + sum_j a_lj W_vl norm(s_j),
+  a_l = softmax((W_ql norm(x_{l-1})) . (W_kl norm(s_j)) / sqrt(W)), x_0 = e_D.
+- The decision: logit_i = (W_o norm(x_2)) . E(e_i) / sqrt(W) over the four exits in the candidate order
+  (independent of the listing), E the walker's frozen embeddings. Cross-entropy on the correct exit over the
+  visited samples (the oracle: all). Walk 2 from the chosen exit (scored, not trained).
+Arms: main (above) and oracle (no record, no merge: o' = o + rms(o) unit(K_{k*}), o from e_O fixed at the "?"
+row; K1-K4, e_D, "lock:", the block and W_o train).
+
+Training: a fixed 10,000 steps; checks every check_interval steps on split eval seed EVAL_SEED (check_samples
+per w, the drawn mapping), logged only; the final weights scored on split eval seed score_seed (90123),
+score_samples per w = 1 ... 4, with the 24-mapping sweep: o' saved once per sample, the lock rebuilt under each
+of the 24 mappings (the sample's own listing order), each choice inverted to the key it implies. Per run: the
+accuracy over the sweep (the share of the 24 implying k*, over the visited samples; the oracle: all: the
+criterion), the drawn mapping's accuracy, consistency (the share of the 24 implying the modal key: its
+distribution, median, and how often the modal key is k*), layer 1's mass on O, layer 2's mass on the correct
+entry by token (K, >, e), on the other entries, on O and on "lock:"; the visit rate, the loss split, end to end
+and its ceiling; per w and per (w, j). A main run passes with the sweep's accuracy >= 0.90, an oracle run with
+>= 0.98. --report: test 4 holds if main passes in >= 2 of 3 seeds; main is read only if the oracle passes in
+3 of 3.
+"""
+import argparse
+import dataclasses
+import json
+import math
+import os
+import statistics
+import sys
+import time
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.data import DataLoader
+
+from ..dataset_generation.vocab import ARROW, ASK, BOS, NODE_POOL, TARGETS
+from ..model.layers import RMSNorm
+from .cot import listed_targets
+from .data import EVAL_SEED, isolation
+from .exclusion import O_FAILURE, _f, _unit, load_walker, outcome_of, outer_state, record_mask, walk
+from .frozen import rms
+from .retention import (MAPPINGS, Heads, _rate, _verdict, attach_key, lr_at, param_groups, visited_of,
+                        walk2_ok)
+from .retention_data import DEPTHS, EXITS, FIRST_NODE, LockStream, lock_set
+
+ARMS = ("main", "oracle")
+SCORE_SEED = 90123
+LINE, ORACLE_LINE, SEEDS_NEEDED = 0.90, 0.98, 2
+FULL_SHARE = 0.95          # the consistency prediction: >= this share of states at 24 of 24 (reported, not gated)
+LOCK = 1 + 3 * EXITS       # the lock's positions: "lock:" and four entries of three tokens
+NM = len(MAPPINGS)
+BINS = (("24", 24, 24), ("18-23", 18, 23), ("12-17", 12, 17), ("6-11", 6, 11))
+EPS = 1e-9
+
+
+@dataclasses.dataclass
+class LockUseConfig:
+    walker: str = ""
+    run_name: str = ""
+    out_dir: str = "checkpoints/extrap"
+    arm: str = "main"
+    seed: int = 0
+    walker_step: int = 0      # 0: exclusion.WALKER_STEPS by the walker's directory name
+    steps: int = 10000
+    batch_size: int = 128
+    lr: float = 1e-3
+    warmup_steps: int = 200
+    weight_decay: float = 0.1
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip: float = 1.0
+    check_interval: int = 500
+    check_samples: int = 1000
+    score_samples: int = 2000
+    score_seed: int = SCORE_SEED
+    log_interval: int = 100
+    ckpt_interval: int = 1000
+    num_workers: int = 4
+    device: str = "cuda"
+    bench_steps: int = 0
+    eval_bs: int = 256
+
+    @property
+    def run_dir(self) -> str:
+        return os.path.join(self.out_dir, self.run_name)
+
+    def validate(self) -> None:
+        if self.arm not in ARMS:
+            raise ValueError(f"arm must be one of {ARMS}, got {self.arm!r}")
+        if not self.walker:
+            raise ValueError("--walker is required")
+        if not self.run_name and not self.bench_steps:
+            raise ValueError("--run_name is required")
+        if self.score_seed == EVAL_SEED:
+            raise ValueError(f"score_seed must differ from the checks' seed {EVAL_SEED}")
+        if self.steps < 1 or self.check_interval < 1 or self.steps % self.check_interval:
+            raise ValueError(f"steps ({self.steps}) must be a positive multiple of check_interval "
+                             f"({self.check_interval})")
+
+
+# ---------------------------------------------------------------- the pieces
+
+class LockHeads(Heads):
+    """Stage C2's pieces without its readout (retention.Heads, variant c2: main, or the oracle's e_O buffer and
+    keys), plus e_D, the "lock:" embedding, the two-layer block and W_o. K1-K4 start as random directions at
+    key_scale (the walker's embedding RMS)."""
+
+    def __init__(self, arm: str, width: int, e_init: torch.Tensor, d_init: torch.Tensor, h_init: torch.Tensor,
+                 key_scale: float, eps: float = 1e-5):
+        if arm not in ARMS:
+            raise ValueError(f"arm must be one of {ARMS}, got {arm!r}")
+        super().__init__("c2", arm, width, e_init, eps)
+        del self.r_norm, self.r_q, self.r_k
+        W = width
+        with torch.no_grad():
+            self.keys.weight.copy_(_unit(self.keys.weight) * float(key_scale))
+        self.e_d = nn.Parameter(d_init.detach().clone().float())
+        self.e_lock = nn.Parameter(h_init.detach().clone().float())
+        self.n_x = nn.ModuleList([RMSNorm(W, eps) for _ in range(2)])
+        self.n_s = nn.ModuleList([RMSNorm(W, eps) for _ in range(2)])
+        self.b_q = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(2)])
+        self.b_k = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(2)])
+        self.b_v = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(2)])
+        self.o_norm = RMSNorm(W, eps)
+        self.w_o = nn.Linear(W, W, bias=False)
+        for mod in (self.b_q, self.b_k, self.b_v, self.w_o):
+            for m in mod.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.normal_(m.weight, 0.0, 0.02)
+
+    def block(self, o2: torch.Tensor, lock: torch.Tensor) -> tuple:
+        """(x_2 [B, W], [a_1, a_2] each [B, 1 + LOCK]): the block at D over [o'; lock [B, LOCK, W]] (O first)."""
+        s_all = torch.cat([o2[:, None].float(), lock.float()], 1)
+        x = self.e_d.expand(len(s_all), -1)
+        attn = []
+        for q_, k_, v_, nx, ns in zip(self.b_q, self.b_k, self.b_v, self.n_x, self.n_s):
+            s = ns(s_all)
+            q = q_(nx(x))
+            a = ((k_(s) @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])).softmax(-1)
+            x = x + (a[..., None] * v_(s)).sum(1)
+            attn.append(a)
+        return x, attn
+
+    def decide(self, x2: torch.Tensor, cand: torch.Tensor) -> torch.Tensor:
+        """The decision's logits [B, 4]: (W_o norm(x_2)) . E(e_i) / sqrt(W), cand [B, 4, W] the exits' embeddings."""
+        q = self.w_o(self.o_norm(x2))
+        return (cand.float() @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])
+
+
+def key_scale_of(model) -> float:
+    """The walker's embedding RMS over the node names (the scale K1-K4 start at)."""
+    return float(rms(model.embed.weight[FIRST_NODE:FIRST_NODE + NODE_POOL].detach()).mean())
+
+
+def new_heads(model, arm: str) -> LockHeads:
+    E = model.embed.weight
+    return LockHeads(arm, model.config.width, E[ASK], E[ASK], E[TARGETS], key_scale_of(model))
+
+
+def lock_positions(edges: int) -> tuple:
+    """(the position ids every entry takes: the edge list's last edge, the "lock:" position id: "T:"'s slot)."""
+    return (3 * edges - 2, 3 * edges - 1, 3 * edges), 3 * edges + 1
+
+
+def run_frozen(model, x: torch.Tensor, pos) -> torch.Tensor:
+    """The frozen prelude and core once (iteration 1) over input embeddings x [N, L, W] with causal attention
+    and position ids pos [L]: the core outputs [N, L, W]."""
+    pos = torch.as_tensor(pos, device=x.device)
+    cos, sin = model.rotary(int(pos.max()) + 1)
+    cos, sin = cos[pos], sin[pos]
+    for block in model.prelude:
+        x = block(x, cos, sin, None)
+    for block in model.core:
+        x = block(x, cos, sin, None)
+    return x
+
+
+def entry_states(model, kv: torch.Tensor, exits: torch.Tensor, edges: int) -> torch.Tensor:
+    """[N, 3, W]: the core outputs of the entries "K > e" (K's input embedding kv [N, W], e = exits [N]), each
+    isolated (BOS and its own tokens) at the last edge's position ids."""
+    E = model.embed.weight
+    N = len(exits)
+    x = torch.stack([E[BOS].expand(N, -1).float(), kv.float(), E[ARROW].expand(N, -1).float(), E[exits].float()], 1)
+    return run_frozen(model, x, (0,) + lock_positions(edges)[0])[:, 1:]
+
+
+def header_state(model, heads: LockHeads, edges: int) -> torch.Tensor:
+    """[W]: the core output of "lock:" (BOS and itself, at "T:"'s position id)."""
+    x = torch.stack([model.embed.weight[BOS].float(), heads.e_lock.float()])[None]
+    return run_frozen(model, x, (0, lock_positions(edges)[1]))[0, 1]
+
+
+def entry_table(model, heads: LockHeads, exits: torch.Tensor, edges: int, detach_keys: bool = False) -> torch.Tensor:
+    """[B, 4 candidates, 4 keys, 3, W]: every entry a sample's lock can hold (each candidate's exit under each key
+    symbol), so a lock under any mapping is a gather."""
+    B = len(exits)
+    kw = heads.keys.weight.detach() if detach_keys else heads.keys.weight
+    keys = torch.arange(EXITS, device=exits.device).repeat(B * EXITS)
+    ex = exits[:, :, None].expand(B, EXITS, EXITS).reshape(-1)
+    return entry_states(model, kw[keys], ex, edges).view(B, EXITS, EXITS, 3, -1)
+
+
+def lock_of(table: torch.Tensor, header: torch.Tensor, sigma: torch.Tensor, listing: torch.Tensor) -> torch.Tensor:
+    """[B, LOCK, W]: "lock:" then slot s's entry, candidate listing[s] under its key sigma[listing[s]]."""
+    B = len(table)
+    b = torch.arange(B, device=table.device)[:, None]
+    ent = table[b, listing, sigma.gather(1, listing)]                          # [B, 4, 3, W]
+    return torch.cat([header.expand(B, 1, -1).to(ent.dtype), ent.flatten(1, 2)], 1)
+
+
+def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int, amp: bool, edges: int,
+            force_visit: bool = False, mask_keyed: bool = False, gate_off: bool = False, detach: str = None,
+            sigma: torch.Tensor = None, listing: torch.Tensor = None) -> dict:
+    """Walk 1 (no gradient), the arm's o', the lock and the block: {scores [B, 4], choice [B] (a candidate),
+    visited, labelled, outcome, node, stop, o, f, o2, a1, a2 [B, 1 + LOCK], table, header, cand}. Tests:
+    force_visit, mask_keyed (the keyed entry left out of the record), gate_off (o' = o), detach ("record": the
+    key's gradient through the record cut; "lock": through the lock's tokens), sigma and listing (the lock
+    built under these instead of the sample's)."""
+    tok = bt["tok"]
+    p0 = tok.shape[1] - 1
+    keep = {}
+    with torch.autocast(device_type=tok.device.type, dtype=torch.bfloat16, enabled=amp):
+        dec, hs = walk(model, tok, p0, n, isolate, keep)
+        o = outer_state(model, heads.e_o, keep, p0, len(tok))
+    o = o.float()
+    out3, node, stop = outcome_of(dec, listed_targets(tok, num_targets))
+    visited = torch.ones_like(stop, dtype=torch.bool) if force_visit else visited_of(dec, bt, stop)
+    k = heads.keys(bt["kstar"])
+    if detach == "record":
+        k = k.detach()
+    f = None
+    if heads.arm == "oracle":
+        o2 = o + rms(o) * _unit(k)
+        labelled = torch.ones_like(visited)
+    else:
+        rec = attach_key(hs, bt["j"], visited, k)
+        rmask = record_mask(stop, n)
+        keyed = torch.zeros_like(rmask)
+        keyed[torch.arange(len(tok), device=tok.device), bt["j"]] = True
+        if force_visit:
+            rmask = rmask | keyed
+        if mask_keyed:
+            rmask = rmask & ~(keyed & visited[:, None])
+        f = heads.feedback(o, heads.u(out3), rec, rmask)
+        o2 = o if gate_off else heads.merge(o, f)
+        labelled = visited
+    with torch.autocast(device_type=tok.device.type, dtype=torch.bfloat16, enabled=amp):
+        table = entry_table(model, heads, bt["exits"], edges, detach_keys=detach == "lock")
+        header = header_state(model, heads, edges)
+    table, header = table.float(), header.float()
+    lock = lock_of(table, header, bt["sigma"] if sigma is None else sigma, bt["listing"] if listing is None else listing)
+    x2, (a1, a2) = heads.block(o2, lock)
+    cand = model.embed.weight.detach().float()[bt["exits"]]
+    scores = heads.decide(x2, cand)
+    return {"scores": scores, "choice": scores.argmax(-1), "visited": visited, "labelled": labelled,
+            "outcome": out3, "node": node, "stop": stop, "dec": dec, "o": o, "f": f, "o2": o2, "a1": a1, "a2": a2,
+            "table": table, "header": header, "cand": cand}
+
+
+def decision_loss(r: dict, bt: dict) -> torch.Tensor:
+    """Cross-entropy on the correct exit, over the labelled samples (0 with none)."""
+    nll = F.cross_entropy(r["scores"].float(), bt["istar"], reduction="none")
+    m = r["labelled"].float()
+    return (nll * m).sum() / m.sum().clamp(min=1)
+
+
+def sweep(heads: LockHeads, r: dict, bt: dict) -> torch.Tensor:
+    """[B, 24]: per mapping, the key the choice implies (the chosen exit's key under that mapping), from the saved
+    o' and the entry table: the lock rebuilt under each mapping with the sample's own listing order."""
+    out = []
+    for m in MAPPINGS:
+        s = torch.tensor(m, device=r["o2"].device).expand(len(r["o2"]), -1)
+        x2, _ = heads.block(r["o2"], lock_of(r["table"], r["header"], s, bt["listing"]))
+        out.append(s.gather(1, heads.decide(x2, r["cand"]).argmax(-1)[:, None])[:, 0])
+    return torch.stack(out, 1)
+
+
+def attention_stats(a1: torch.Tensor, a2: torch.Tensor, sstar: torch.Tensor) -> dict:
+    """Per sample: layer 1's mass on O and on "lock:"; layer 2's on the correct entry's K, > and e tokens, on the
+    other entries, on O and on "lock:" (positions: O, "lock:", then slot s's tokens at 2 + 3 s + t)."""
+    B = len(a2)
+    i = torch.arange(B, device=a2.device)
+    first = 2 + 3 * sstar
+    k, ar, e = a2[i, first], a2[i, first + 1], a2[i, first + 2]
+    return {"l1_o": a1[:, 0], "l1_header": a1[:, 1], "l2_k": k, "l2_arrow": ar, "l2_e": e,
+            "l2_other": a2[:, 2:].sum(-1) - k - ar - e, "l2_o": a2[:, 0], "l2_header": a2[:, 1]}
+
+
+ATTN = ("l1_o", "l1_header", "l2_k", "l2_arrow", "l2_e", "l2_other", "l2_o", "l2_header")
+
+
+# ---------------------------------------------------------------- evaluation
+
+@torch.no_grad()
+def evaluate_set(model, heads: LockHeads, batch: dict, n: int, isolate, num_targets: int, amp: bool, edges: int,
+                 bs: int, full: bool) -> dict:
+    """Per sample: w, j, visited, labelled, correct (the drawn mapping), the loss, the attention; with full, the
+    sweep (hits: how many of the 24 imply k*; top: the modal key's count; modal_ok: k* the strict mode), end to
+    end and the ceiling."""
+    was = heads.training
+    heads.eval()
+    dev = heads.e_d.device
+    rows = []
+    for i in range(0, len(batch["tok"]), bs):
+        bt = {k: v[i:i + bs].to(dev) for k, v in batch.items()}
+        r = forward(model, heads, bt, n, isolate, num_targets, amp, edges)
+        row = {"w": bt["w"], "j": bt["j"], "visited": r["visited"], "labelled": r["labelled"],
+               "correct": r["choice"] == bt["istar"], "outcome": r["outcome"],
+               "loss": F.cross_entropy(r["scores"].float(), bt["istar"], reduction="none"),
+               **attention_stats(r["a1"], r["a2"], bt["sstar"])}
+        if full:
+            imp = sweep(heads, r, bt)
+            counts = torch.stack([(imp == k).sum(1) for k in range(EXITS)], 1)          # [B, 4]
+            hits = counts.gather(1, bt["kstar"][:, None])[:, 0]
+            others = counts.masked_fill(F.one_hot(bt["kstar"], EXITS).bool(), -1).max(1).values
+            row.update(hits=hits, top=counts.max(1).values, modal_ok=hits > others,
+                       end_to_end=walk2_ok(model, bt, r["choice"], n, isolate, num_targets, amp),
+                       ceiling=walk2_ok(model, bt, bt["istar"], n, isolate, num_targets, amp))
+        rows.append({k: v.cpu() for k, v in row.items()})
+    heads.train(was)
+    return {k: torch.cat([r[k] for r in rows]) for k in rows[0]}
+
+
+def summarize(s: dict) -> dict:
+    """The scores of a set of samples (evaluate_set's arrays, any selection); the accuracies, the sweep and the
+    attention over the labelled samples (main: visited; oracle: all)."""
+    vis, lab, ok = s["visited"], s["labelled"], s["correct"]
+    r = {"n": len(vis), "visit_rate": _rate(vis), "conditional": _rate(ok[lab]), "overall": _rate(ok),
+         "failure_rate": _rate(s["outcome"] == O_FAILURE), "loss": _rate(s["loss"]),
+         "loss_visited": _rate(s["loss"][vis]), "loss_unvisited": _rate(s["loss"][~vis]), "n_unvisited": int((~vis).sum()),
+         **{k: _rate(s[k][lab]) for k in ATTN}}
+    if "hits" in s:
+        top = s["top"][lab]
+        r.update(sweep=_rate(s["hits"][lab].float() / NM),
+                 consistency_median=float(top.float().median()) if len(top) else None,
+                 consistency={name: _rate((top >= lo) & (top <= hi)) for name, lo, hi in BINS},
+                 modal_ok=_rate(s["modal_ok"][lab]), end_to_end=_rate(s["end_to_end"]), ceiling=_rate(s["ceiling"]))
+    return r
+
+
+def score(model, heads: LockHeads, seed: int, samples: int, edges: int, num_targets: int, n: int, isolate, amp: bool,
+          bs: int, full: bool) -> dict:
+    """{"by_w": {w: summarize}, "by_wj": {"w,j": the cell's accuracies}, "pooled": summarize over the w}."""
+    per = {w: evaluate_set(model, heads, lock_set(seed, w, samples, edges, num_targets, listing=True), n, isolate,
+                           num_targets, amp, edges, bs, full) for w in DEPTHS}
+    pooled = {k: torch.cat([p[k] for p in per.values()]) for k in next(iter(per.values()))}
+    by_wj = {}
+    for w, p in per.items():
+        for j in range(1, w + 1):
+            sel = p["labelled"] & (p["j"] == j)
+            c = {"n": int(sel.sum()), "conditional": _rate(p["correct"][sel])}
+            if full:
+                c["sweep"] = _rate(p["hits"][sel].float() / NM)
+            by_wj[f"{w},{j}"] = c
+    return {"seed": seed, "samples": samples, "by_w": {str(w): summarize(p) for w, p in per.items()},
+            "by_wj": by_wj, "pooled": summarize(pooled)}
+
+
+def run_case(arm: str, s: dict) -> dict:
+    """The criterion (the sweep's accuracy >= 0.90 for main, >= 0.98 for the oracle) and, for the record, the
+    consistency prediction (median 24 of 24, >= FULL_SHARE of the states at 24 of 24; reported, not gated)."""
+    p = s["pooled"]
+    line = ORACLE_LINE if arm == "oracle" else LINE
+    v = p.get("sweep")
+    pred = (p.get("consistency_median") == NM and p.get("consistency", {}).get("24") is not None
+            and p["consistency"]["24"] >= FULL_SHARE - EPS)
+    return {"case": "pass" if v is not None and v >= line - EPS else "fail",
+            "criterion": f"accuracy over the sweep >= {line}", "consistency_prediction": pred}
+
+
+# ---------------------------------------------------------------- training
+
+def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
+    """Train (or resume) a run; returns result.json's content. stop_after: save and return at this step
+    (an interruption, in tests)."""
+    cfg.validate()
+    bench = cfg.bench_steps > 0
+    result_path = os.path.join(cfg.run_dir, "result.json")
+    if not bench and os.path.exists(result_path):
+        print(f"{cfg.run_dir}: done ({result_path})", flush=True)
+        with open(result_path) as f:
+            return json.load(f)
+    device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
+    amp = device.type == "cuda"
+    model, t, data, n, wstep = load_walker(cfg.walker, device, cfg.walker_step)
+    isolate, edges, nt = isolation(t), t["edges"], data.num_targets
+    torch.manual_seed(cfg.seed)
+    heads = new_heads(model, cfg.arm).to(device)
+    opt = torch.optim.AdamW(param_groups(heads, cfg.weight_decay), lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
+    num_params = sum(p.numel() for p in heads.parameters())
+    ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
+    step = 0
+    if not bench:
+        os.makedirs(cfg.run_dir, exist_ok=True)
+        if os.path.exists(ckpt_path):
+            ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+            heads.load_state_dict(ck["heads"])
+            opt.load_state_dict(ck["optimizer"])
+            step = ck["step"]
+            print(f"resumed {cfg.run_dir} at step {step}", flush=True)
+        else:
+            with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
+                json.dump({"lock_use": dataclasses.asdict(cfg), "walker_step": wstep, "n_max": n,
+                           "num_params": num_params}, f, indent=1)
+            open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
+    print(f"{cfg.run_name or 'bench'}: using the fact, arm {cfg.arm}, {num_params:,} trainable parameters; walker "
+          f"{cfg.walker} (step {wstep}, frozen), n_max {n}", flush=True)
+
+    def save():
+        if bench:
+            return
+        ck = {"heads": heads.state_dict(), "optimizer": opt.state_dict(), "step": step,
+              "config": dataclasses.asdict(cfg), "walker_step": wstep}
+        torch.save(ck, ckpt_path + ".tmp")
+        os.replace(ckpt_path + ".tmp", ckpt_path)
+
+    def log(row):
+        if not bench:
+            with open(os.path.join(cfg.run_dir, "metrics.jsonl"), "a") as f:
+                f.write(json.dumps(row) + "\n")
+
+    loader = DataLoader(LockStream(cfg.seed, cfg.batch_size, step, edges, nt, listing=True), batch_size=None,
+                        num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
+                        prefetch_factor=4 if cfg.num_workers > 0 else None)
+    it = iter(loader)
+    losses, accs, times = [], [], []
+    heads.train()
+    total = cfg.bench_steps if bench else cfg.steps
+    while step < total:
+        t0 = time.time()
+        bt = {k: v.to(device, non_blocking=True) for k, v in next(it).items()}
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step, cfg)
+        r = forward(model, heads, bt, n, isolate, nt, amp, edges)
+        loss = decision_loss(r, bt)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(heads.parameters(), cfg.grad_clip)
+        opt.step()
+        step += 1
+        losses.append(loss.item())
+        accs.append(_rate((r["choice"] == bt["istar"])[r["labelled"]]) or 0.0)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        times.append(time.time() - t0)
+        if bench:
+            continue
+        if step % cfg.log_interval == 0:
+            log({"step": step, "train/loss": statistics.mean(losses), "train/acc": statistics.mean(accs),
+                 "lr": lr_at(step - 1, cfg), "time/step_ms": 1000 * statistics.median(times)})
+            losses, accs, times = [], [], []
+        if step % cfg.check_interval == 0:
+            c = score(model, heads, EVAL_SEED, cfg.check_samples, edges, nt, n, isolate, amp, cfg.eval_bs, False)
+            p = c["pooled"]
+            log({"step": step, "check": c})
+            print(f"step {step}: check conditional {_f(p['conditional'])} overall {_f(p['overall'])} (visit rate "
+                  f"{_f(p['visit_rate'])}, loss {_f(p['loss'])}: visited {_f(p['loss_visited'])}, unvisited "
+                  f"{_f(p['loss_unvisited'])} over {p['n_unvisited']}; layer 1 on O {_f(p['l1_o'])}; layer 2 on the "
+                  f"correct entry K {_f(p['l2_k'])} > {_f(p['l2_arrow'])} e {_f(p['l2_e'])}) ["
+                  + " ".join(f"w{w} {_f(d['conditional'], 2)}" for w, d in c["by_w"].items()) + "]", flush=True)
+        if step % cfg.ckpt_interval == 0:
+            save()
+        if stop_after is not None and step >= stop_after and step < total:
+            save()
+            return {"interrupted_at": step}
+    if bench:
+        half = times[len(times) // 2:]
+        ms = 1000 * statistics.median(half)
+        print(f"bench: {step} steps, arm {cfg.arm}, median step {ms:.1f} ms over the last {len(half)}; batch "
+              f"{cfg.batch_size}", flush=True)
+        return {"step_ms": ms}
+    save()
+    s = score(model, heads, cfg.score_seed, cfg.score_samples, edges, nt, n, isolate, amp, cfg.eval_bs, True)
+    with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
+        checks = [json.loads(line) for line in f if '"check"' in line]
+    res = {"run": cfg.run_name, "kind": "lock_use", "arm": cfg.arm, "seed": cfg.seed, "walker": cfg.walker,
+           "walker_step": wstep, "status": "completed", "end_step": step, "num_params": num_params, "n_max": n,
+           "last_check": checks[-1]["check"]["pooled"] if checks else None, "score": s, **run_case(cfg.arm, s)}
+    with open(result_path, "w") as f:
+        json.dump(res, f, indent=1)
+    print_run(res)
+    return res
+
+
+# ---------------------------------------------------------------- the report
+
+def print_run(r: dict) -> None:
+    s = r["score"]
+    p = s["pooled"]
+    over = "visited" if r["arm"] == "main" else "all"
+    print(f"## {r['run']} (using the fact, arm {r['arm']}, seed {r['seed']}; walker {r['walker']} at step "
+          f"{r['walker_step']}; step {r['end_step']}; {r['num_params']:,} trainable parameters; split eval seed "
+          f"{s['seed']}, {s['samples']} per w; accuracies over the {over} samples)\n")
+    print("| w | n | visit rate | over the sweep | the drawn mapping | overall | consistency, median | at 24/24 | "
+          "modal key correct | end to end | ceiling | loss, visited | loss, unvisited (n) |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for w, d in list(s["by_w"].items()) + [("all", p)]:
+        print(f"| {w} | {d['n']} | {_f(d['visit_rate'])} | {_f(d.get('sweep'))} | {_f(d['conditional'])} | "
+              f"{_f(d['overall'])} | {_f(d.get('consistency_median'), 0)} | {_f(d.get('consistency', {}).get('24'))} | "
+              f"{_f(d.get('modal_ok'))} | {_f(d.get('end_to_end'))} | {_f(d.get('ceiling'))} | {_f(d['loss_visited'])} | "
+              f"{_f(d['loss_unvisited'])} ({d['n_unvisited']}) |")
+    print("\nthe accuracy over the sweep by w (rows) and the marked hop j (columns):\n")
+    print("| w | j = 1 | 2 | 3 | 4 |")
+    print("|---|---|---|---|---|")
+    for w in DEPTHS:
+        print(f"| {w} | " + " | ".join(_f(s["by_wj"].get(f"{w},{j}", {}).get("sweep")) for j in range(1, 5)) + " |")
+    if "consistency" in p:
+        print("\n- consistency (the share of the 24 mappings implying the modal key), the states by count of 24: "
+              + ", ".join(f"{name} {_f(p['consistency'][name])}" for name, _, _ in BINS))
+    print(f"- layer 1: on O {_f(p['l1_o'])}, on \"lock:\" {_f(p['l1_header'])}, on the entries "
+          f"{_f(None if p['l1_o'] is None else 1 - p['l1_o'] - p['l1_header'])}")
+    print(f"- layer 2, on the correct entry: K {_f(p['l2_k'])}, > {_f(p['l2_arrow'])}, e {_f(p['l2_e'])}; the other "
+          f"entries {_f(p['l2_other'])}, O {_f(p['l2_o'])}, \"lock:\" {_f(p['l2_header'])}")
+    if r["arm"] == "main":
+        print(f"- the consistency prediction (median 24/24, >= {FULL_SHARE} at 24/24; reported, not gated): "
+              f"{'met' if r['consistency_prediction'] else 'not met'}")
+    print(f"- the run ({r['criterion']}): **{r['case']}**\n")
+
+
+def print_checks(run_dir: str) -> None:
+    with open(os.path.join(run_dir, "metrics.jsonl")) as f:
+        rows = [json.loads(line) for line in f if '"check"' in line]
+    print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED}, the drawn mapping)\n")
+    print("| step | visit rate | conditional | overall | loss | loss, visited | loss, unvisited (n) | layer 1 on O | "
+          "layer 2 on K | on > | on e |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    for row in rows:
+        p = row["check"]["pooled"]
+        print(f"| {row['step']} | {_f(p['visit_rate'])} | {_f(p['conditional'])} | {_f(p['overall'])} | {_f(p['loss'])} | "
+              f"{_f(p['loss_visited'])} | {_f(p['loss_unvisited'])} ({p['n_unvisited']}) | {_f(p['l1_o'])} | "
+              f"{_f(p['l2_k'])} | {_f(p['l2_arrow'])} | {_f(p['l2_e'])} |")
+    print()
+
+
+def compare(runs: list) -> dict:
+    """The oracle's precondition (3 of 3 at >= 0.98) and test 4 (main passes in >= SEEDS_NEEDED of 3), read only
+    if the precondition holds."""
+    arms = {a: {r["seed"]: r for r in runs if r["arm"] == a} for a in ARMS}
+    orc = arms["oracle"]
+    o_passed = sum(r["case"] == "pass" for r in orc.values())
+    if o_passed < len(orc):
+        oracle = "fails"
+    elif len(orc) >= 3:
+        oracle = "holds"
+    else:
+        oracle = "incomplete"
+    passed, verdict = _verdict({s: r["case"] for s, r in arms["main"].items()})
+    reading = {"holds": verdict, "fails": "not read", "incomplete": "pending"}[oracle]
+    return {"oracle_passed": o_passed, "oracle_runs": len(orc), "oracle": oracle, "main_passed": passed,
+            "main_runs": len(arms["main"]), "verdict": verdict, "test4": reading,
+            "consistency_met": sum(bool(r.get("consistency_prediction")) for r in arms["main"].values())}
+
+
+def report(run_dirs: list) -> dict:
+    runs = []
+    for d in run_dirs:
+        path = os.path.join(d, "result.json")
+        if not os.path.exists(path):
+            print(f"{d}: no result.json\n")
+            continue
+        with open(path) as f:
+            runs.append(json.load(f))
+    runs.sort(key=lambda r: (ARMS.index(r["arm"]), r["seed"]))
+    for r in runs:
+        print_run(r)
+    c = compare(runs)
+    if c["oracle_runs"]:
+        print(f"**The oracle (the precondition, >= {ORACLE_LINE} in 3 of 3): {c['oracle']}** ({c['oracle_passed']} of "
+              f"{c['oracle_runs']} seeds)")
+    if c["main_runs"]:
+        print(f"**Main:** passes in {c['main_passed']} of {c['main_runs']} seeds ({c['verdict']}); the consistency "
+              f"prediction met in {c['consistency_met']} of {c['main_runs']}")
+        print(f"**Test 4: {c['test4']}**" + (" (the oracle below its line: main says nothing about use)"
+                                             if c["test4"] == "not read" else ""))
+    return c
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--report", nargs="+", default=None)
+    p.add_argument("--checks", nargs="+", default=None)
+    for f in dataclasses.fields(LockUseConfig):
+        p.add_argument(f"--{f.name}", type=type(f.default), default=f.default)
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    if a.report or a.checks:
+        if a.report:
+            report(a.report)
+        for d in a.checks or []:
+            print_checks(d)
+        return
+    train(LockUseConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(LockUseConfig)}))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
