@@ -22,6 +22,11 @@ The graphs: retention_data.py with listing=True (stage C2's sample and the lock'
   visited samples (the oracle: all). Walk 2 from the chosen exit (scored, not trained).
 Arms: main (above) and oracle (no record, no merge: o' = o + rms(o) unit(K_{k*}), o from e_O fixed at the "?"
 row; K1-K4, e_D, "lock:", the block and W_o train).
+--layers 1 (fallback (i), the second attempt): one layer, its query W_q norm(o') over the 13 lock positions only
+(not O); x_1 = e_D + sum_j a_j W_v norm(s_j); the decision as above. Logged in both: each layer's attention
+entropy and logit scale (the std of q . k / sqrt(W) over the attended positions), the gradient norm reaching W_q
+and W_k (each logged training step, before clipping), accuracy per key, the last layer's mass on the other
+entries by token, the first check at or above 0.98.
 
 Training: a fixed 10,000 steps; checks every check_interval steps on split eval seed EVAL_SEED (check_samples
 per w, the drawn mapping), logged only; the final weights scored on split eval seed score_seed (90123),
@@ -60,6 +65,7 @@ from .retention import (MAPPINGS, Heads, _rate, _verdict, attach_key, lr_at, par
 from .retention_data import DEPTHS, EXITS, FIRST_NODE, LockStream, lock_set
 
 ARMS = ("main", "oracle")
+LAYERS = (1, 2)
 SCORE_SEED = 90123
 LINE, ORACLE_LINE, SEEDS_NEEDED = 0.90, 0.98, 2
 FULL_SHARE = 0.95          # the consistency prediction: >= this share of states at 24 of 24 (reported, not gated)
@@ -95,6 +101,7 @@ class LockUseConfig:
     device: str = "cuda"
     bench_steps: int = 0
     eval_bs: int = 256
+    layers: int = 2           # 1: fallback (i), the query from o' over the lock only
 
     @property
     def run_dir(self) -> str:
@@ -107,6 +114,8 @@ class LockUseConfig:
             raise ValueError("--walker is required")
         if not self.run_name and not self.bench_steps:
             raise ValueError("--run_name is required")
+        if self.layers not in LAYERS:
+            raise ValueError(f"layers must be one of {LAYERS}, got {self.layers}")
         if self.score_seed == EVAL_SEED:
             raise ValueError(f"score_seed must differ from the checks' seed {EVAL_SEED}")
         if self.steps < 1 or self.check_interval < 1 or self.steps % self.check_interval:
@@ -118,25 +127,27 @@ class LockUseConfig:
 
 class LockHeads(Heads):
     """Stage C2's pieces without its readout (retention.Heads, variant c2: main, or the oracle's e_O buffer and
-    keys), plus e_D, the "lock:" embedding, the two-layer block and W_o. K1-K4 start as random directions at
-    key_scale (the walker's embedding RMS)."""
+    keys), plus e_D, the "lock:" embedding, the block and W_o. K1-K4 start as random directions at key_scale
+    (the walker's embedding RMS). layers 2: the block at D over [o'; lock], the first query from e_D; layers 1:
+    one layer, its query from o', over the lock only."""
 
     def __init__(self, arm: str, width: int, e_init: torch.Tensor, d_init: torch.Tensor, h_init: torch.Tensor,
-                 key_scale: float, eps: float = 1e-5):
-        if arm not in ARMS:
-            raise ValueError(f"arm must be one of {ARMS}, got {arm!r}")
+                 key_scale: float, eps: float = 1e-5, layers: int = 2):
+        if arm not in ARMS or layers not in LAYERS:
+            raise ValueError(f"arm must be one of {ARMS} and layers one of {LAYERS}, got {arm!r}, {layers}")
         super().__init__("c2", arm, width, e_init, eps)
         del self.r_norm, self.r_q, self.r_k
         W = width
+        self.layers = layers
         with torch.no_grad():
             self.keys.weight.copy_(_unit(self.keys.weight) * float(key_scale))
         self.e_d = nn.Parameter(d_init.detach().clone().float())
         self.e_lock = nn.Parameter(h_init.detach().clone().float())
-        self.n_x = nn.ModuleList([RMSNorm(W, eps) for _ in range(2)])
-        self.n_s = nn.ModuleList([RMSNorm(W, eps) for _ in range(2)])
-        self.b_q = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(2)])
-        self.b_k = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(2)])
-        self.b_v = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(2)])
+        self.n_x = nn.ModuleList([RMSNorm(W, eps) for _ in range(layers)])
+        self.n_s = nn.ModuleList([RMSNorm(W, eps) for _ in range(layers)])
+        self.b_q = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(layers)])
+        self.b_k = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(layers)])
+        self.b_v = nn.ModuleList([nn.Linear(W, W, bias=False) for _ in range(layers)])
         self.o_norm = RMSNorm(W, eps)
         self.w_o = nn.Linear(W, W, bias=False)
         for mod in (self.b_q, self.b_k, self.b_v, self.w_o):
@@ -145,17 +156,25 @@ class LockHeads(Heads):
                     nn.init.normal_(m.weight, 0.0, 0.02)
 
     def block(self, o2: torch.Tensor, lock: torch.Tensor) -> tuple:
-        """(x_2 [B, W], [a_1, a_2] each [B, 1 + LOCK]): the block at D over [o'; lock [B, LOCK, W]] (O first)."""
-        s_all = torch.cat([o2[:, None].float(), lock.float()], 1)
+        """(the last layer's x [B, W], per layer the weights a [B, 1 + LOCK], per layer the logits q . k / sqrt(W)
+        [B, 1 + LOCK], -inf where not attended): over [o'; lock [B, LOCK, W]] (O first). layers 1: the query from
+        o', O not attended (its weight 0)."""
+        o2 = o2.float()
+        s_all = torch.cat([o2[:, None], lock.float()], 1)
+        valid = torch.ones(s_all.shape[:2], dtype=torch.bool, device=s_all.device)
+        if self.layers == 1:
+            valid[:, 0] = False
         x = self.e_d.expand(len(s_all), -1)
-        attn = []
+        attn, logits = [], []
         for q_, k_, v_, nx, ns in zip(self.b_q, self.b_k, self.b_v, self.n_x, self.n_s):
             s = ns(s_all)
-            q = q_(nx(x))
-            a = ((k_(s) @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])).softmax(-1)
+            q = q_(nx(o2 if self.layers == 1 else x))
+            z = ((k_(s) @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])).masked_fill(~valid, float("-inf"))
+            a = z.softmax(-1)
             x = x + (a[..., None] * v_(s)).sum(1)
             attn.append(a)
-        return x, attn
+            logits.append(z)
+        return x, attn, logits
 
     def decide(self, x2: torch.Tensor, cand: torch.Tensor) -> torch.Tensor:
         """The decision's logits [B, 4]: (W_o norm(x_2)) . E(e_i) / sqrt(W), cand [B, 4, W] the exits' embeddings."""
@@ -168,9 +187,9 @@ def key_scale_of(model) -> float:
     return float(rms(model.embed.weight[FIRST_NODE:FIRST_NODE + NODE_POOL].detach()).mean())
 
 
-def new_heads(model, arm: str) -> LockHeads:
+def new_heads(model, arm: str, layers: int = 2) -> LockHeads:
     E = model.embed.weight
-    return LockHeads(arm, model.config.width, E[ASK], E[ASK], E[TARGETS], key_scale_of(model))
+    return LockHeads(arm, model.config.width, E[ASK], E[ASK], E[TARGETS], key_scale_of(model), layers=layers)
 
 
 def lock_positions(edges: int) -> tuple:
@@ -228,7 +247,8 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
             force_visit: bool = False, mask_keyed: bool = False, gate_off: bool = False, detach: str = None,
             sigma: torch.Tensor = None, listing: torch.Tensor = None) -> dict:
     """Walk 1 (no gradient), the arm's o', the lock and the block: {scores [B, 4], choice [B] (a candidate),
-    visited, labelled, outcome, node, stop, o, f, o2, a1, a2 [B, 1 + LOCK], table, header, cand}. Tests:
+    visited, labelled, outcome, node, stop, o, f, o2, a1, a2 [B, 1 + LOCK] (the first and the last layer's
+    weights: the same layer with layers 1), z1, z2 (their logits), table, header, cand}. Tests:
     force_visit, mask_keyed (the keyed entry left out of the record), gate_off (o' = o), detach ("record": the
     key's gradient through the record cut; "lock": through the lock's tokens), sigma and listing (the lock
     built under these instead of the sample's)."""
@@ -265,12 +285,12 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
         header = header_state(model, heads, edges)
     table, header = table.float(), header.float()
     lock = lock_of(table, header, bt["sigma"] if sigma is None else sigma, bt["listing"] if listing is None else listing)
-    x2, (a1, a2) = heads.block(o2, lock)
+    x2, attn, z = heads.block(o2, lock)
     cand = model.embed.weight.detach().float()[bt["exits"]]
     scores = heads.decide(x2, cand)
     return {"scores": scores, "choice": scores.argmax(-1), "visited": visited, "labelled": labelled,
-            "outcome": out3, "node": node, "stop": stop, "dec": dec, "o": o, "f": f, "o2": o2, "a1": a1, "a2": a2,
-            "table": table, "header": header, "cand": cand}
+            "outcome": out3, "node": node, "stop": stop, "dec": dec, "o": o, "f": f, "o2": o2, "a1": attn[0],
+            "a2": attn[-1], "z1": z[0], "z2": z[-1], "table": table, "header": header, "cand": cand}
 
 
 def decision_loss(r: dict, bt: dict) -> torch.Tensor:
@@ -286,23 +306,45 @@ def sweep(heads: LockHeads, r: dict, bt: dict) -> torch.Tensor:
     out = []
     for m in MAPPINGS:
         s = torch.tensor(m, device=r["o2"].device).expand(len(r["o2"]), -1)
-        x2, _ = heads.block(r["o2"], lock_of(r["table"], r["header"], s, bt["listing"]))
+        x2, _, _ = heads.block(r["o2"], lock_of(r["table"], r["header"], s, bt["listing"]))
         out.append(s.gather(1, heads.decide(x2, r["cand"]).argmax(-1)[:, None])[:, 0])
     return torch.stack(out, 1)
 
 
-def attention_stats(a1: torch.Tensor, a2: torch.Tensor, sstar: torch.Tensor) -> dict:
-    """Per sample: layer 1's mass on O and on "lock:"; layer 2's on the correct entry's K, > and e tokens, on the
-    other entries, on O and on "lock:" (positions: O, "lock:", then slot s's tokens at 2 + 3 s + t)."""
+def _entropy(a: torch.Tensor) -> torch.Tensor:
+    return -torch.special.xlogy(a, a).sum(-1)
+
+
+def _scale(z: torch.Tensor) -> torch.Tensor:
+    """The std of the logits over the attended positions (z -inf elsewhere)."""
+    ok = torch.isfinite(z)
+    zz = torch.where(ok, z, torch.zeros_like(z))
+    n = ok.sum(-1, keepdim=True).clamp(min=1)
+    mean = zz.sum(-1, keepdim=True) / n
+    return (torch.where(ok, (zz - mean).square(), torch.zeros_like(zz)).sum(-1, keepdim=True) / n).sqrt()[..., 0]
+
+
+def attention_stats(a1: torch.Tensor, a2: torch.Tensor, sstar: torch.Tensor, z1: torch.Tensor = None,
+                    z2: torch.Tensor = None) -> dict:
+    """Per sample: the first layer's mass on O and on "lock:"; the last layer's on the correct entry's K, > and e
+    tokens, on the other entries (in all, and by token), on O and on "lock:" (positions: O, "lock:", then slot s's
+    tokens at 2 + 3 s + t); each layer's entropy and, given the logits, its logit scale."""
     B = len(a2)
     i = torch.arange(B, device=a2.device)
     first = 2 + 3 * sstar
     k, ar, e = a2[i, first], a2[i, first + 1], a2[i, first + 2]
-    return {"l1_o": a1[:, 0], "l1_header": a1[:, 1], "l2_k": k, "l2_arrow": ar, "l2_e": e,
-            "l2_other": a2[:, 2:].sum(-1) - k - ar - e, "l2_o": a2[:, 0], "l2_header": a2[:, 1]}
+    by_tok = a2[:, 2:].view(B, EXITS, 3).sum(1)                                   # [B, 3]: K, >, e over all entries
+    r = {"l1_o": a1[:, 0], "l1_header": a1[:, 1], "l2_k": k, "l2_arrow": ar, "l2_e": e,
+         "l2_other": a2[:, 2:].sum(-1) - k - ar - e, "l2_o": a2[:, 0], "l2_header": a2[:, 1],
+         "l2_other_k": by_tok[:, 0] - k, "l2_other_arrow": by_tok[:, 1] - ar, "l2_other_e": by_tok[:, 2] - e,
+         "ent_1": _entropy(a1), "ent_2": _entropy(a2)}
+    if z1 is not None:
+        r["scale_1"], r["scale_2"] = _scale(z1), _scale(z2)
+    return r
 
 
-ATTN = ("l1_o", "l1_header", "l2_k", "l2_arrow", "l2_e", "l2_other", "l2_o", "l2_header")
+ATTN = ("l1_o", "l1_header", "l2_k", "l2_arrow", "l2_e", "l2_other", "l2_o", "l2_header", "l2_other_k",
+        "l2_other_arrow", "l2_other_e", "ent_1", "ent_2", "scale_1", "scale_2")
 
 
 # ---------------------------------------------------------------- evaluation
@@ -320,10 +362,10 @@ def evaluate_set(model, heads: LockHeads, batch: dict, n: int, isolate, num_targ
     for i in range(0, len(batch["tok"]), bs):
         bt = {k: v[i:i + bs].to(dev) for k, v in batch.items()}
         r = forward(model, heads, bt, n, isolate, num_targets, amp, edges)
-        row = {"w": bt["w"], "j": bt["j"], "visited": r["visited"], "labelled": r["labelled"],
+        row = {"w": bt["w"], "j": bt["j"], "kstar": bt["kstar"], "visited": r["visited"], "labelled": r["labelled"],
                "correct": r["choice"] == bt["istar"], "outcome": r["outcome"],
                "loss": F.cross_entropy(r["scores"].float(), bt["istar"], reduction="none"),
-               **attention_stats(r["a1"], r["a2"], bt["sstar"])}
+               **attention_stats(r["a1"], r["a2"], bt["sstar"], r["z1"], r["z2"])}
         if full:
             imp = sweep(heads, r, bt)
             counts = torch.stack([(imp == k).sum(1) for k in range(EXITS)], 1)          # [B, 4]
@@ -345,6 +387,12 @@ def summarize(s: dict) -> dict:
          "failure_rate": _rate(s["outcome"] == O_FAILURE), "loss": _rate(s["loss"]),
          "loss_visited": _rate(s["loss"][vis]), "loss_unvisited": _rate(s["loss"][~vis]), "n_unvisited": int((~vis).sum()),
          **{k: _rate(s[k][lab]) for k in ATTN}}
+    r["by_key"] = {}
+    for key in range(EXITS):
+        sel = lab & (s["kstar"] == key)
+        r["by_key"][str(key)] = {"n": int(sel.sum()), "conditional": _rate(ok[sel])}
+        if "hits" in s:
+            r["by_key"][str(key)]["sweep"] = _rate(s["hits"][sel].float() / NM)
     if "hits" in s:
         top = s["top"][lab]
         r.update(sweep=_rate(s["hits"][lab].float() / NM),
@@ -401,7 +449,7 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
     model, t, data, n, wstep = load_walker(cfg.walker, device, cfg.walker_step)
     isolate, edges, nt = isolation(t), t["edges"], data.num_targets
     torch.manual_seed(cfg.seed)
-    heads = new_heads(model, cfg.arm).to(device)
+    heads = new_heads(model, cfg.arm, cfg.layers).to(device)
     opt = torch.optim.AdamW(param_groups(heads, cfg.weight_decay), lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
     num_params = sum(p.numel() for p in heads.parameters())
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
@@ -439,7 +487,7 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
                         num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
                         prefetch_factor=4 if cfg.num_workers > 0 else None)
     it = iter(loader)
-    losses, accs, times = [], [], []
+    losses, accs, times, grads = [], [], [], []
     heads.train()
     total = cfg.bench_steps if bench else cfg.steps
     while step < total:
@@ -451,6 +499,8 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
         loss = decision_loss(r, bt)
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        grads.append([float(m[layer].weight.grad.norm()) if m[layer].weight.grad is not None else 0.0
+                      for layer in range(cfg.layers) for m in (heads.b_q, heads.b_k)])
         torch.nn.utils.clip_grad_norm_(heads.parameters(), cfg.grad_clip)
         opt.step()
         step += 1
@@ -462,17 +512,20 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
         if bench:
             continue
         if step % cfg.log_interval == 0:
+            g = {f"grad/{nm}{layer + 1}": statistics.mean(x[2 * layer + c] for x in grads)
+                 for layer in range(cfg.layers) for c, nm in enumerate(("q", "k"))}
             log({"step": step, "train/loss": statistics.mean(losses), "train/acc": statistics.mean(accs),
-                 "lr": lr_at(step - 1, cfg), "time/step_ms": 1000 * statistics.median(times)})
-            losses, accs, times = [], [], []
+                 "lr": lr_at(step - 1, cfg), "time/step_ms": 1000 * statistics.median(times), **g})
+            losses, accs, times, grads = [], [], [], []
         if step % cfg.check_interval == 0:
             c = score(model, heads, EVAL_SEED, cfg.check_samples, edges, nt, n, isolate, amp, cfg.eval_bs, False)
             p = c["pooled"]
             log({"step": step, "check": c})
             print(f"step {step}: check conditional {_f(p['conditional'])} overall {_f(p['overall'])} (visit rate "
                   f"{_f(p['visit_rate'])}, loss {_f(p['loss'])}: visited {_f(p['loss_visited'])}, unvisited "
-                  f"{_f(p['loss_unvisited'])} over {p['n_unvisited']}; layer 1 on O {_f(p['l1_o'])}; layer 2 on the "
-                  f"correct entry K {_f(p['l2_k'])} > {_f(p['l2_arrow'])} e {_f(p['l2_e'])}) ["
+                  f"{_f(p['loss_unvisited'])} over {p['n_unvisited']}; layer 1 on O {_f(p['l1_o'])}; the last layer on "
+                  f"the correct entry K {_f(p['l2_k'])} > {_f(p['l2_arrow'])} e {_f(p['l2_e'])}, entropy "
+                  f"{_f(p['ent_2'])}, logit scale {_f(p['scale_2'])}) ["
                   + " ".join(f"w{w} {_f(d['conditional'], 2)}" for w, d in c["by_w"].items()) + "]", flush=True)
         if step % cfg.ckpt_interval == 0:
             save()
@@ -489,8 +542,10 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
     s = score(model, heads, cfg.score_seed, cfg.score_samples, edges, nt, n, isolate, amp, cfg.eval_bs, True)
     with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
         checks = [json.loads(line) for line in f if '"check"' in line]
-    res = {"run": cfg.run_name, "kind": "lock_use", "arm": cfg.arm, "seed": cfg.seed, "walker": cfg.walker,
-           "walker_step": wstep, "status": "completed", "end_step": step, "num_params": num_params, "n_max": n,
+    first = next((c["step"] for c in checks if (c["check"]["pooled"]["conditional"] or 0) >= ORACLE_LINE - EPS), None)
+    res = {"run": cfg.run_name, "kind": "lock_use", "arm": cfg.arm, "layers": cfg.layers, "seed": cfg.seed,
+           "walker": cfg.walker, "walker_step": wstep, "status": "completed", "end_step": step,
+           "num_params": num_params, "n_max": n, "first_check_at_line": first,
            "last_check": checks[-1]["check"]["pooled"] if checks else None, "score": s, **run_case(cfg.arm, s)}
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)
@@ -503,10 +558,11 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
 def print_run(r: dict) -> None:
     s = r["score"]
     p = s["pooled"]
+    layers = r.get("layers", 2)
     over = "visited" if r["arm"] == "main" else "all"
-    print(f"## {r['run']} (using the fact, arm {r['arm']}, seed {r['seed']}; walker {r['walker']} at step "
-          f"{r['walker_step']}; step {r['end_step']}; {r['num_params']:,} trainable parameters; split eval seed "
-          f"{s['seed']}, {s['samples']} per w; accuracies over the {over} samples)\n")
+    print(f"## {r['run']} (using the fact, arm {r['arm']}, {layers} layer{'s' if layers > 1 else ''}, seed {r['seed']}; "
+          f"walker {r['walker']} at step {r['walker_step']}; step {r['end_step']}; {r['num_params']:,} trainable "
+          f"parameters; split eval seed {s['seed']}, {s['samples']} per w; accuracies over the {over} samples)\n")
     print("| w | n | visit rate | over the sweep | the drawn mapping | overall | consistency, median | at 24/24 | "
           "modal key correct | end to end | ceiling | loss, visited | loss, unvisited (n) |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
@@ -520,13 +576,28 @@ def print_run(r: dict) -> None:
     print("|---|---|---|---|---|")
     for w in DEPTHS:
         print(f"| {w} | " + " | ".join(_f(s["by_wj"].get(f"{w},{j}", {}).get("sweep")) for j in range(1, 5)) + " |")
+    if "by_key" in p:
+        print("\nby key k* (K1 ... K4):\n")
+        print("| | " + " | ".join(f"K{int(k) + 1}" for k in p["by_key"]) + " |")
+        print("|---|" + "---|" * len(p["by_key"]))
+        for name, key in (("n", "n"), ("the drawn mapping", "conditional"), ("over the sweep", "sweep")):
+            print(f"| {name} | " + " | ".join(str(v[key]) if key == "n" else _f(v.get(key)) for v in p["by_key"].values())
+                  + " |")
+    print()
     if "consistency" in p:
-        print("\n- consistency (the share of the 24 mappings implying the modal key), the states by count of 24: "
+        print("- consistency (the share of the 24 mappings implying the modal key), the states by count of 24: "
               + ", ".join(f"{name} {_f(p['consistency'][name])}" for name, _, _ in BINS))
-    print(f"- layer 1: on O {_f(p['l1_o'])}, on \"lock:\" {_f(p['l1_header'])}, on the entries "
-          f"{_f(None if p['l1_o'] is None else 1 - p['l1_o'] - p['l1_header'])}")
-    print(f"- layer 2, on the correct entry: K {_f(p['l2_k'])}, > {_f(p['l2_arrow'])}, e {_f(p['l2_e'])}; the other "
-          f"entries {_f(p['l2_other'])}, O {_f(p['l2_o'])}, \"lock:\" {_f(p['l2_header'])}")
+    last = "layer 2" if layers == 2 else "the layer (query from o', over the lock)"
+    if layers == 2:
+        print(f"- layer 1: on O {_f(p['l1_o'])}, on \"lock:\" {_f(p['l1_header'])}, on the entries "
+              f"{_f(None if p['l1_o'] is None else 1 - p['l1_o'] - p['l1_header'])}; entropy {_f(p.get('ent_1'))} "
+              f"(uniform {_f(math.log(1 + LOCK))}), logit scale {_f(p.get('scale_1'))}")
+    print(f"- {last}, on the correct entry: K {_f(p['l2_k'])}, > {_f(p['l2_arrow'])}, e {_f(p['l2_e'])}; the other "
+          f"entries {_f(p['l2_other'])} (K {_f(p.get('l2_other_k'))}, > {_f(p.get('l2_other_arrow'))}, e "
+          f"{_f(p.get('l2_other_e'))}), O {_f(p['l2_o'])}, \"lock:\" {_f(p['l2_header'])}; entropy "
+          f"{_f(p.get('ent_2'))} (uniform {_f(math.log(LOCK + (layers == 2)))}), logit scale {_f(p.get('scale_2'))}")
+    if "first_check_at_line" in r:
+        print(f"- the first check at or above {ORACLE_LINE}: {r['first_check_at_line'] or 'none'}")
     if r["arm"] == "main":
         print(f"- the consistency prediction (median 24/24, >= {FULL_SHARE} at 24/24; reported, not gated): "
               f"{'met' if r['consistency_prediction'] else 'not met'}")
@@ -535,22 +606,32 @@ def print_run(r: dict) -> None:
 
 def print_checks(run_dir: str) -> None:
     with open(os.path.join(run_dir, "metrics.jsonl")) as f:
-        rows = [json.loads(line) for line in f if '"check"' in line]
-    print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED}, the drawn mapping)\n")
+        rows = [json.loads(line) for line in f]
+    train = {row["step"]: row for row in rows if "train/loss" in row}
+    last = 2 if any("grad/q2" in row for row in train.values()) else 1
+    print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED}, the drawn mapping; "
+          "the last layer's entropy, logit scale and gradient norms on W_q, W_k)\n")
     print("| step | visit rate | conditional | overall | loss | loss, visited | loss, unvisited (n) | layer 1 on O | "
-          "layer 2 on K | on > | on e |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+          "last on K | on > | on e | entropy | logit scale | grad W_q | grad W_k |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for row in rows:
+        if "check" not in row:
+            continue
         p = row["check"]["pooled"]
+        g = train.get(row["step"], {})
         print(f"| {row['step']} | {_f(p['visit_rate'])} | {_f(p['conditional'])} | {_f(p['overall'])} | {_f(p['loss'])} | "
               f"{_f(p['loss_visited'])} | {_f(p['loss_unvisited'])} ({p['n_unvisited']}) | {_f(p['l1_o'])} | "
-              f"{_f(p['l2_k'])} | {_f(p['l2_arrow'])} | {_f(p['l2_e'])} |")
+              f"{_f(p['l2_k'])} | {_f(p['l2_arrow'])} | {_f(p['l2_e'])} | {_f(p.get('ent_2'))} | {_f(p.get('scale_2'))} | "
+              f"{_f(g.get(f'grad/q{last}'), 4)} | {_f(g.get(f'grad/k{last}'), 4)} |")
     print()
 
 
 def compare(runs: list) -> dict:
     """The oracle's precondition (3 of 3 at >= 0.98) and test 4 (main passes in >= SEEDS_NEEDED of 3), read only
-    if the precondition holds."""
+    if the precondition holds; how many oracle runs reached 0.98 at a check by step 2,000 (fallback (i)'s
+    prediction). Runs of one attempt only (one number of layers)."""
+    if len({r.get("layers", 2) for r in runs}) > 1:
+        raise ValueError("the runs mix attempts (1 and 2 layers): report each attempt separately")
     arms = {a: {r["seed"]: r for r in runs if r["arm"] == a} for a in ARMS}
     orc = arms["oracle"]
     o_passed = sum(r["case"] == "pass" for r in orc.values())
@@ -562,8 +643,9 @@ def compare(runs: list) -> dict:
         oracle = "incomplete"
     passed, verdict = _verdict({s: r["case"] for s, r in arms["main"].items()})
     reading = {"holds": verdict, "fails": "not read", "incomplete": "pending"}[oracle]
+    by2000 = sum(r.get("first_check_at_line") is not None and r["first_check_at_line"] <= 2000 for r in orc.values())
     return {"oracle_passed": o_passed, "oracle_runs": len(orc), "oracle": oracle, "main_passed": passed,
-            "main_runs": len(arms["main"]), "verdict": verdict, "test4": reading,
+            "main_runs": len(arms["main"]), "verdict": verdict, "test4": reading, "oracle_by_2000": by2000,
             "consistency_met": sum(bool(r.get("consistency_prediction")) for r in arms["main"].values())}
 
 
@@ -582,7 +664,7 @@ def report(run_dirs: list) -> dict:
     c = compare(runs)
     if c["oracle_runs"]:
         print(f"**The oracle (the precondition, >= {ORACLE_LINE} in 3 of 3): {c['oracle']}** ({c['oracle_passed']} of "
-              f"{c['oracle_runs']} seeds)")
+              f"{c['oracle_runs']} seeds; at or above {ORACLE_LINE} by step 2,000 in {c['oracle_by_2000']})")
     if c["main_runs"]:
         print(f"**Main:** passes in {c['main_passed']} of {c['main_runs']} seeds ({c['verdict']}); the consistency "
               f"prediction met in {c['consistency_met']} of {c['main_runs']}")

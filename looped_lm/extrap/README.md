@@ -133,7 +133,10 @@ four nodes; S-TF snapped and chain of thought):
   names already scores highest before any training; the head used a working address, it didn't find one.
 - **Bounded latent reasoning, stage E** (using the fact, test 4): the mapping comes as tokens after the
   merge, and a two-layer block reads o′ and the lock and outputs the exit; the harness no longer matches
-  the key. Built and tested, not run yet.
+  the key. First attempt: **the oracle passes in 1 of 3 seeds, so test 4 isn't read**; main is at chance
+  in 3 of 3. The passing oracle (0.995) shows the block can read the lock from tokens; the failures look
+  like a plateau that only some seeds leave (a guess, untested). Second attempt: fallback (i), a
+  one-layer block with its query from o′.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -157,7 +160,7 @@ extrap/exclusion.py     stage B of docs/Bounded_Latent_Reasoning_plan.md (exclus
 extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the key, the mapping; stage D's (select=True): every dead-end step keyed, the cued step; stage E's (listing=True): the lock's listing order
 extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retention, test 2): the precondition, the key in the record, the 4-way decision, the oracle and pooling arms; training, scoring and the report: python -m looped_lm.extrap.retention
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
-extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; training, scoring (the 24-mapping sweep, consistency, the attention by token) and the report: python -m looped_lm.extrap.lock_use
+extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -4664,7 +4667,7 @@ seed 89012, 2,000 per w.
   them; `--checks` now prints "–" in both columns for pooling. Only the display changed, and the
   metrics files are as produced.
 
-## Bounded latent reasoning, stage E: using the fact (test 4; built, not run)
+## Bounded latent reasoning, stage E: using the fact (test 4; first attempt: the oracle 1 of 3, not read; fallback (i) built)
 
 Test 4 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the lock, the block, the
 scoring, the criteria and the reading rule). In C2 the harness scored o′ against the mapping entries'
@@ -4721,6 +4724,73 @@ for s in 0 1 2; do
     done
 done
 python -m looped_lm.extrap.lock_use --report checkpoints/extrap/blrE_* --checks checkpoints/extrap/blrE_main_s0 checkpoints/extrap/blrE_oracle_s0
+```
+
+### Result: the first attempt (the oracle 1 of 3; test 4 not read)
+
+As produced (`--report`, split eval seed 90123, 2,000 per w; accuracies over the visited samples, the
+oracle's over all):
+
+| run | over the sweep | drawn mapping | consistency, median | at 24/24 | layer 1 on O | layer 2 on the correct entry (K / > / e) | other entries / O / `lock:` |
+|---|---|---|---|---|---|---|---|
+| oracle s0 | 0.250 | 0.250 | 6 | 0.000 | 0.000 | 0.251 / 0 / 0 | 0.749 / 0 / 0 |
+| **oracle s1** | **0.995** | 0.995 | 24 | 0.953 | 0.750 | 0.055 / 0.044 / 0.007 | 0.805 / 0.024 / 0.066 |
+| oracle s2 | 0.436 | 0.442 | 6 | 0.249 | 0.000 | 0 / 0 / 0.249 | 0 / 0.751 / 0 |
+| main s0 | 0.250 | 0.249 | 6 | 0.000 | 0.000 | 0.086 / 0.078 / 0.052 | 0.649 / 0.037 / 0.098 |
+| main s1 | 0.250 | 0.249 | 6 | 0.000 | 0.000 | 0 / 0 / 0 | 0 / 1.000 / 0 |
+| main s2 | 0.250 | 0.259 | 6 | 0.000 | 0.000 | 0.251 / 0 / 0 | 0.749 / 0 / 0 |
+
+- **By the rule:** the oracle fails its precondition (1 of 3), so **test 4 isn't read**. Main passes in
+  0 of 3, at chance; its consistency prediction is met in 0 of 3.
+- **The walks were fine:** visit rate 0.996–0.998, end to end within 0.006 of its ceiling
+  (0.990–0.999). No run shows a trend with w or j. About 14 minutes a run.
+- **Over training:**
+  - oracle s1: 0.51 at steps 500–1,000, 0.67 at 1,500, 0.978 at 2,000, 0.987–0.996 from step 2,500
+    on; layer 1's mass on O 0.75 from step 500;
+  - oracle s2: at chance until step 8,500, then 0.44 from step 9,000 to the end (training loss 1.07 at
+    the end);
+  - oracle s0 and every main run: training loss ln 4 = 1.386 throughout; in the main runs, layer 1's
+    mass on O is 0.000 at every check.
+- **s1's reading fits neither reading set before results.** It is correct 0.995 of the time with only
+  0.007 of layer 2's mass on the correct e and 0.055 on the correct K; 0.805 sits on the other three
+  entries. One possible mechanism, untested: reading the other entries' exits and choosing the
+  remaining one (which still reads the binding).
+- **s2's split:** 0.249 of its states are at 24/24 with the correct modal key, the rest at 6/24, as a
+  fixed exit would be: 0.249 × 1 + 0.751 × 0.25 = 0.437, against the measured 0.436. Layer 2's mass
+  splits the same way (0.249 on the correct e, 0.751 on O). A guess, untested: one of the four keys
+  solved (no breakdown by key was logged, and the checkpoints aren't fetched).
+- **The plateau guess, untested:** in the failed runs the attention is close to one-hot on a single
+  token type, and the type changes between checks (oracle s0 moves among K, `>` and e). This looks
+  like saturated attention on a plateau that only some seeds leave (s1 at about step 1,500, s2 at about
+  8,500, s0 never), rather than something the block can't do: s1 shows that the two-layer block can
+  read the lock from tokens.
+
+### Fallback (i): a one-layer block with its query from o′
+
+Removes the composition, and nothing else (the plan's stage E section has the details).
+
+- **The block:** one layer, its query W_q norm(o′), over the 13 lock positions only (not O);
+  x₁ = e_D + Σ_j a_j W_v norm(s_j); the decision as before. The decision sees the lock only through the
+  attention, and o′ only through the query.
+- **Unchanged:** the lock, the arms, the initialization scheme, the seeds, 10,000 steps, the criteria
+  and the scoring. Main 724,736 parameters, the oracle 264,448.
+- **Added logging:** each layer's attention entropy and logit scale (the std of q·k/√W), the gradient
+  norm reaching W_q and W_k at each logged training step, accuracy per key, the last layer's mass on the
+  other entries by token type, and the first check at or above 0.98.
+- **Predictions, set before results:** the oracle passes in 3 of 3 and is past 0.98 by step 2,000; main
+  passes in ≥ 2 of 3, with consistency near 24/24.
+- **If it still stalls in some seeds,** the next step is starting the attention near uniform (small
+  initial query and key weights), not the lock as vectors E(K)+E(e): oracle s1 showed the frozen
+  binding can be read.
+
+```bash
+for s in 0 1 2; do
+    for arm in main oracle; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrE1_${arm}_s$s --time=01:00:00 slurm/extrap.sbatch lock_use \
+            --layers 1 --arm $arm --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrE1_${arm}_s$s
+    done
+done
+python -m looped_lm.extrap.lock_use --report checkpoints/extrap/blrE1_* --checks checkpoints/extrap/blrE1_main_s0 checkpoints/extrap/blrE1_oracle_s0
 ```
 
 ## Open directions
@@ -5255,5 +5325,9 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     gradients reach every piece of each arm, K through the record and through the lock tokens
     separately, never the walker; the attention statistics on hand-set weights; the sizes at width 256;
     main learns a fixed batch;
-  - a run interrupted and resumed, the bench, the report (the oracle's precondition, test 4 read only if
-    it holds 3 of 3) and the checks, refusals.
+  - fallback (i), one layer: its query from o′, O never attended, e_D only the residual base; the
+    shuffle, the sweep and the gradients as for two layers; the sizes; the attention's entropy and logit
+    scale on hand-set weights;
+  - a run interrupted and resumed, a one-layer run, the bench, the report (the oracle's precondition and
+    how many reached 0.98 by step 2,000, test 4 read only if it holds 3 of 3, attempts not mixed),
+    accuracy per key, the gradient norms on W_q and W_k, the checks, refusals.

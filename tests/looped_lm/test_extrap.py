@@ -3968,7 +3968,9 @@ def test_lock_use_parts():
     listing leaves the exit distribution unchanged and permutes layer 2's entry masses; the sweep on saved o'
     equals recomputing under each mapping; the oracle's o'; with the keyed entry masked the decision is the
     same for every key; with g = 0, o' = o; gradients reach every piece, K through each path, never the walker;
-    the attention statistics on hand-set weights; main learns a fixed batch."""
+    the attention statistics (by token, entropy, logit scale) on hand-set weights; fallback (i)'s one layer: its
+    query from o', O never attended, e_D only the residual base, the shuffle, the sweep and the gradients as
+    above; main learns a fixed batch."""
     from looped_lm.extrap import exclusion as ex
     from looped_lm.extrap import lock_use as lu
     from looped_lm.extrap import retention_data as rd
@@ -3979,6 +3981,8 @@ def test_lock_use_parts():
     z = torch.zeros(256)
     assert sum(p.numel() for p in lu.LockHeads("main", 256, z, z, z, 1.0).parameters()) == 921856
     assert sum(p.numel() for p in lu.LockHeads("oracle", 256, z, z, z, 1.0).parameters()) == 461568
+    assert sum(p.numel() for p in lu.LockHeads("main", 256, z, z, z, 1.0, layers=1).parameters()) == 724736
+    assert sum(p.numel() for p in lu.LockHeads("oracle", 256, z, z, z, 1.0, layers=1).parameters()) == 264448
     with tempfile.TemporaryDirectory() as d:
         wd = _tiny_walker(d)
         model, t, data, n, _ = ex.load_walker(wd, "cpu")
@@ -4085,8 +4089,43 @@ def test_lock_use_parts():
         st = lu.attention_stats(a1, a2, torch.tensor([1, 3]))
         for key, want in (("l1_o", [0.7, 0.7]), ("l1_header", [0.1, 0.1]), ("l2_k", [0.2, 0.25]),
                           ("l2_arrow", [0.0, 0.25]), ("l2_e", [0.6, 0.0]), ("l2_other", [0.1, 0.0]),
-                          ("l2_o", [0.1, 0.0]), ("l2_header", [0.0, 0.5])):
+                          ("l2_o", [0.1, 0.0]), ("l2_header", [0.0, 0.5]), ("l2_other_k", [0.1, 0.0]),
+                          ("l2_other_arrow", [0.0, 0.0]), ("l2_other_e", [0.0, 0.0])):
             assert torch.allclose(st[key], torch.tensor(want)), key
+        ent = -(0.7 * math.log(0.7) + 0.1 * math.log(0.1) + 0.2 * math.log(0.2))
+        assert torch.allclose(st["ent_1"], torch.tensor([ent, ent]))
+        assert torch.allclose(lu._entropy(torch.full((1, 13), 1 / 13)), torch.tensor([math.log(13)]))
+        zz = torch.tensor([[float("-inf"), 1.0, 3.0], [2.0, 2.0, 2.0]])
+        assert torch.allclose(lu._scale(zz), torch.tensor([1.0, 0.0]))
+        # fallback (i), one layer: the query from o', O never attended, e_D only the residual base
+        for arm in lu.ARMS:
+            torch.manual_seed(0)
+            h1 = lu.new_heads(model, arm, layers=1)
+            assert len(h1.b_q) == 1
+            r1 = lu.forward(model, h1, bt, n, iso, nt, False, E, force_visit=True)
+            assert torch.equal(r1["a1"], r1["a2"]) and (r1["a1"][:, 0] == 0).all() and torch.isinf(r1["z1"][:, 0]).all()
+            lock1 = lu.lock_of(r1["table"], r1["header"], bt["sigma"], bt["listing"])
+            _, a_, _ = h1.block(r1["o2"], lock1)
+            with torch.no_grad():
+                h1.e_d.add_(1.0)
+            x_, a_d, _ = h1.block(r1["o2"], lock1)
+            assert torch.equal(a_d[0], a_[0])                                   # e_D: not in the query
+            _, a_o, _ = h1.block(r1["o2"] + torch.randn_like(r1["o2"]), lock1)
+            assert not torch.allclose(a_o[0], a_[0])                            # o': the query
+            r4 = lu.forward(model, h1, bt, n, iso, nt, False, E, force_visit=True, listing=lst2)
+            assert torch.allclose(r4["scores"], lu.forward(model, h1, bt, n, iso, nt, False, E, force_visit=True)["scores"],
+                                  atol=1e-6, rtol=0)
+            r1 = lu.forward(model, h1, bt, n, iso, nt, False, E, force_visit=True)
+            imp = lu.sweep(h1, r1, bt)
+            for k, m in enumerate(MAPPINGS):
+                sig = torch.tensor(m).expand(B, -1)
+                rk = lu.forward(model, h1, bt, n, iso, nt, False, E, force_visit=True, sigma=sig)
+                assert torch.equal(sig.gather(1, rk["choice"][:, None])[:, 0], imp[:, k])
+            h1.zero_grad()
+            lu.decision_loss(r1, bt).backward()
+            assert all(p.grad is None for p in model.parameters())
+            for nm, p in h1.named_parameters():
+                assert p.grad is not None and float(p.grad.abs().sum()) > 0, (arm, nm)
         # main learns a fixed batch
         torch.manual_seed(0)
         h = lu.new_heads(model, "main")
@@ -4100,9 +4139,10 @@ def test_lock_use_parts():
 
 def test_lock_use_training_and_report():
     """Stage E's runs: training writes the config, the metrics, the checkpoint and the result (per w, per (w, j),
-    the sweep, consistency, the attention by token, the loss split); resume after an interruption; the bench;
-    the report with the oracle's precondition and test 4, read only if the oracle holds 3 of 3; the checks;
-    refusals."""
+    the sweep, consistency, the attention by token, the loss split, accuracy per key, the first check at 0.98);
+    the gradient norms on W_q and W_k in the training rows; a one-layer run; resume after an interruption; the
+    bench; the report with the oracle's precondition (and how many reached 0.98 by step 2,000) and test 4, read
+    only if the oracle holds 3 of 3, refusing to mix attempts; the checks; refusals."""
     import contextlib
     import io
     from looped_lm.extrap import lock_use as lu
@@ -4116,6 +4156,7 @@ def test_lock_use_training_and_report():
             assert lu.train(lu.LockUseConfig(run_name="o0", arm="oracle", **kw), stop_after=2) == {"interrupted_at": 2}
             r2 = lu.train(lu.LockUseConfig(run_name="o0", arm="oracle", **kw))
             bench = lu.train(lu.LockUseConfig(run_name="", bench_steps=2, arm="main", **kw))
+            r3 = lu.train(lu.LockUseConfig(run_name="o1", arm="oracle", layers=1, **kw))
         assert "resumed" in out.getvalue() and bench["step_ms"] > 0 and r2["end_step"] == 4
         for r, line in ((r1, "0.9"), (r2, "0.98")):
             s = r["score"]
@@ -4126,6 +4167,17 @@ def test_lock_use_training_and_report():
                     "end_to_end", "ceiling", "loss_visited", "loss_unvisited", "n_unvisited", *lu.ATTN} <= set(p)
             assert set(p["consistency"]) == {"24", "18-23", "12-17", "6-11"}
             assert {"conditional", "sweep"} <= set(s["by_wj"]["4,4"]) and "consistency_prediction" in r
+            assert set(p["by_key"]) == {"0", "1", "2", "3"} and {"n", "conditional", "sweep"} <= set(p["by_key"]["0"])
+            assert sum(v["n"] for v in p["by_key"].values()) == int(p["n"] * (1 if r is r2 else p["visit_rate"]) + 0.5)
+            assert "first_check_at_line" in r and r["layers"] == 2
+        assert r3["layers"] == 1 and r3["num_params"] < r2["num_params"] and r3["score"]["pooled"]["l1_o"] == 0
+        for run, keys in (("m0", {"grad/q1", "grad/k1", "grad/q2", "grad/k2"}), ("o1", {"grad/q1", "grad/k1"})):
+            with open(os.path.join(d, run, "metrics.jsonl")) as f:
+                tr = [json.loads(line) for line in f if "train/loss" in line]
+            assert tr and all(keys <= set(x) and not ({"grad/q2"} - keys) & set(x) for x in tr), run
+            assert all(x[k] >= 0 for x in tr for k in keys)
+            if run == "o1":                # the oracle's loss covers every sample (main's tiny batches: none visited)
+                assert all(x[k] > 0 for x in tr for k in keys)
         assert r2["score"]["pooled"]["conditional"] is not None          # the oracle: over every sample
         with open(os.path.join(d, "m0", "metrics.jsonl")) as f:
             assert sum('"check"' in line for line in f) == 2
@@ -4133,27 +4185,38 @@ def test_lock_use_training_and_report():
         with contextlib.redirect_stdout(out):
             lu.report([os.path.join(d, x) for x in ("m0", "o0", "nothing")])
             lu.main(["--checks", os.path.join(d, "m0")])
+            lu.report([os.path.join(d, "o1")])
+            lu.main(["--checks", os.path.join(d, "o1")])
         s = out.getvalue()
         for want in ("The oracle (the precondition", "Test 4:", "over the sweep", "consistency", "layer 2, on the "
-                     "correct entry: K", "layer 1: on O", "no result.json", "each check", "layer 2 on K"):
+                     "correct entry: K", "layer 1: on O", "no result.json", "each check", "last on K", "by key k*",
+                     "the layer (query from o', over the lock), on the correct entry", "logit scale", "grad W_q",
+                     "by step 2,000", "the first check at or above 0.98"):
             assert want in s, want
-        fake = lambda a, seed, case: {"arm": a, "seed": seed, "case": case}  # noqa: E731
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                lu.report([os.path.join(d, x) for x in ("m0", "o1")])
+            raise AssertionError("mixed the attempts")
+        except ValueError:
+            pass
+        fake = lambda a, seed, case, first=None: {"arm": a, "seed": seed, "case": case, "first_check_at_line": first}  # noqa: E731
         main3 = [fake("main", 0, "pass"), fake("main", 1, "pass"), fake("main", 2, "fail")]
-        c = lu.compare(main3 + [fake("oracle", k, "pass") for k in range(3)])
-        assert c["oracle"] == "holds" and c["verdict"] == "holds" and c["test4"] == "holds"
+        c = lu.compare(main3 + [fake("oracle", k, "pass", (1500, 2000, 2500)[k]) for k in range(3)])
+        assert c["oracle"] == "holds" and c["verdict"] == "holds" and c["test4"] == "holds" and c["oracle_by_2000"] == 2
         c = lu.compare(main3 + [fake("oracle", 0, "pass"), fake("oracle", 1, "fail"), fake("oracle", 2, "pass")])
         assert c["oracle"] == "fails" and c["test4"] == "not read"
         assert lu.compare(main3 + [fake("oracle", 0, "pass")])["test4"] == "pending"
         c = lu.compare([fake("main", k, "fail") for k in range(3)] + [fake("oracle", k, "pass") for k in range(3)])
         assert c["test4"] == "doesn't hold"
-        for bad in (dict(arm="pooling"), dict(score_seed=12345), dict(steps=5), dict(walker="")):
+        for bad in (dict(arm="pooling"), dict(score_seed=12345), dict(steps=5), dict(walker=""), dict(layers=3)):
             try:
                 lu.LockUseConfig(**dict(kw, run_name="x", **bad)).validate()
                 raise AssertionError(f"accepted {bad}")
             except ValueError:
                 pass
-        a = lu.parse_args(["--walker", wd, "--run_name", "r", "--arm", "oracle"])
-        assert a.arm == "oracle" and a.steps == 10000 and a.score_seed == 90123
+        a = lu.parse_args(["--walker", wd, "--run_name", "r", "--arm", "oracle", "--layers", "1"])
+        assert a.arm == "oracle" and a.steps == 10000 and a.score_seed == 90123 and a.layers == 1
+        assert lu.parse_args(["--walker", wd]).layers == 2
 
 
 if __name__ == "__main__":

@@ -172,8 +172,27 @@
 - **The reading rule, set before results:** layer 2's mass on the correct entry, by token type. Mass on the correct e token: it read the binding. Mass on the correct K token with accuracy near chance: it found the key but couldn't read the exit.
 - **Predictions, set before results:** both arms pass; main's consistency near 1 (median 24/24, ≥ 0.95 of visited states at 24/24; reported, not gated). Less certain than earlier stages: the composition (fetch the key, then match it and read the exit), and the frozen network binding symbols it has never seen.
 - **If they fail, in order:**
-  1. **The oracle fails:** rerun it with a one-layer block whose query comes from o′ (this removes the composition). If that fails too, give the lock as vectors E(K)+E(e), one per entry (this removes the frozen binding).
+  1. **The oracle fails:** rerun it with a one-layer block whose query comes from o′ (this removes the composition). If that fails too, give the lock as vectors E(K)+E(e), one per entry (this removes the frozen binding). *Revised after the first attempt; see below.*
   2. **The oracle passes, main fails:** a linear 4-way probe for K on main's o′ (fit on 4,000 states, tested on another 4,000), with the oracle's o′ as the reference; and layer 1's mass on O.
+- **First attempt, as produced: the oracle passes in 1 of 3 seeds, so test 4 isn't read; main is at chance in 3 of 3.**
+  - **The oracle:** accuracy over the sweep 0.250 / 0.995 / 0.436 (s0 / s1 / s2).
+  - **Main:** 0.250 / 0.250 / 0.250, consistency median 6 of 24 in every run (each key implied equally often, as a fixed exit would). The consistency prediction was met in 0 of 3.
+  - **The walks were fine:** visit rate 0.996–0.998, end to end within 0.006 of its ceiling (0.990–0.999). No run shows a trend with w or j.
+  - **Over training:**
+    - oracle s1: 0.51 at steps 500–1,000, 0.67 at 1,500, 0.978 at 2,000, 0.987–0.996 from step 2,500 on; layer 1's mass on O 0.75 from step 500;
+    - oracle s2: at chance until step 8,500, then 0.44 from step 9,000 to the end (training loss 1.07 at the end);
+    - oracle s0 and every main run: training loss ln 4 = 1.386 throughout; main's layer 1 mass on O 0.000 at every check.
+  - **s1's reading fits neither reading set before results:** 0.995 with layer 2's mass on the correct entry at K 0.055, `>` 0.044, e 0.007, and 0.805 on the other three entries. One possible mechanism, untested: reading the other entries' exits and choosing the remaining one (which still reads the binding).
+  - **s2's split:** 0.249 of its states at 24/24 with the correct modal key, the rest at 6/24 (a fixed exit): 0.249 × 1 + 0.751 × 0.25 = 0.437, against the measured 0.436. Layer 2's mass splits the same way: 0.249 on the correct e, 0.751 on O. A guess, untested: one of the four keys solved (no breakdown by key was logged).
+  - **The plateau guess, untested:** in the failed runs the attention is close to one-hot on a single token type, and the type changes between checks (oracle s0 moves among K, `>` and e). This looks like saturated attention on a plateau that only some seeds leave (s1 at about step 1,500, s2 at about 8,500, s0 never), rather than something the block can't do.
+- **Fallback (i), the second attempt:** removes the composition, and nothing else.
+  - **The block:** one layer, its query W_q norm(o′), over the 13 lock positions only (not O). x₁ = e_D + Σ_j a_j W_v norm(s_j); the decision as before, logit_i = (W_o norm(x₁))·E(e_i)/√W. The residual base stays e_D, so the decision sees the lock only through the attention, and o′ only through the query.
+  - **Unchanged:** the lock, its masks and positions, the arms, the initialization scheme (weights N(0, 0.02), K at the walker's embedding RMS, e_D the `?` row, `lock:` the `T:` row), the seeds (0, 1, 2), 10,000 steps, the criteria and the scoring. The values drawn at initialization differ from the first attempt's, because one layer fewer is drawn.
+  - **Sizes:** main 724,736 parameters, the oracle 264,448.
+  - **Both arms in one batch;** main is read only if the oracle passes in 3 of 3.
+  - **Added logging,** at the checks and the score unless stated: each layer's attention entropy (nats; uniform is ln 13 over the lock, ln 14 with O); the logit scale (the std of q·k/√W over the attended positions); at each logged training step, the gradient norm reaching W_q and W_k (before clipping); accuracy per key k* (the drawn mapping, and the sweep at the score); the last layer's mass on the other entries split by K, `>` and e; the first check at or above 0.98.
+  - **Predictions, set before results:** the oracle passes in 3 of 3 and is past 0.98 by step 2,000 (the check at step 2,000); main passes in ≥ 2 of 3, with consistency near 24/24 (median 24/24, ≥ 0.95 of visited states at 24/24).
+- **The second fallback, revised before the second attempt's results:** oracle s1 showed that the frozen binding can be read (0.995 with the lock as tokens). So if (i) still stalls in some seeds, the next step is starting the attention near uniform (small initial query and key weights), not the lock as vectors E(K)+E(e).
 
 ## Evaluation
 
@@ -222,7 +241,7 @@
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
-5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3.
+5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 
