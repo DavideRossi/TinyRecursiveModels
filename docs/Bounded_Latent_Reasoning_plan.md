@@ -193,6 +193,26 @@
   - **Added logging,** at the checks and the score unless stated: each layer's attention entropy (nats; uniform is ln 13 over the lock, ln 14 with O); the logit scale (the std of q·k/√W over the attended positions); at each logged training step, the gradient norm reaching W_q and W_k (before clipping); accuracy per key k* (the drawn mapping, and the sweep at the score); the last layer's mass on the other entries split by K, `>` and e; the first check at or above 0.98.
   - **Predictions, set before results:** the oracle passes in 3 of 3 and is past 0.98 by step 2,000 (the check at step 2,000); main passes in ≥ 2 of 3, with consistency near 24/24 (median 24/24, ≥ 0.95 of visited states at 24/24).
 - **The second fallback, revised before the second attempt's results:** oracle s1 showed that the frozen binding can be read (0.995 with the lock as tokens). So if (i) still stalls in some seeds, the next step is starting the attention near uniform (small initial query and key weights), not the lock as vectors E(K)+E(e).
+- **Fallback (i), as produced: the oracle holds in 3 of 3, so test 4 is read, and it doesn't hold: main passes in 0 of 3, at chance.**
+  - **The oracle:** accuracy over the sweep 0.996 / 1.000 / 0.991 (s0 / s1 / s2), consistency median 24/24 (0.957 / 1.000 / 0.916 of states at 24/24), 0.985–1.000 for every key; the first check at or above 0.98 at steps 1,500 / 500 / 1,000. Its prediction (3 of 3, past 0.98 by step 2,000) is met.
+  - **Main:** 0.250 over the sweep in every seed, consistency median 6 of 24, about 0.25 for every key. Its prediction (≥ 2 of 3, consistency near 24/24) is not met.
+  - **The walks were fine:** visit rate 0.996–0.998; the oracles' end to end within 0.009 of its ceiling.
+  - **Main's collapse, from the new logging:**
+    - the gradient norm reaching W_q: 3–5e-3 at step 100; 4e-6 to 5e-5 at step 300; 7e-6 / 8e-9 / 1e-8 at step 500; between 1e-7 and 1e-11 after that;
+    - the attention entropy at most 0.004 from the first check (step 500) on, against 2.565 for uniform; the logit scale 8.6 / 16.1 / 8.6 at step 500, up to 32 (s0 at step 1,000), then shrinking under weight decay to 11.5 / 5.2 / 6.1 at the end;
+    - all the mass on a single position that isn't the correct entry (s0 an arrow, s1 `lock:`, s2 a K token; in s0 the position moves between checks); the loss at ln 4 throughout.
+  - **The oracles' attention:**
+    - s1: one-hot on the correct entry's e token (1.000, entropy 0.000) from step 500: it read the binding, the first reading set before results;
+    - s0 and s2: spread (entropy 2.05 / 2.12), 0.69 / 0.62 on the other entries' e tokens and at most 0.03 on the correct entry. This fits neither reading set before results; it is the first attempt's s1 pattern, consistent with elimination (read the other three exits, choose the remaining one). The mechanism is untested;
+    - gradient norms on W_q of 0.3–0.8 in s0 and s2 throughout; the loss falls from step 200.
+  - **The reading, untested:** in main, o′ carries the key only weakly at first. W_f starts at N(0, 0.02), so the merge adds little, while the oracle's key sits at o's full RMS. Main's query is then nearly the same for every sample; the attention can't use it, Adam's fixed-size steps grow the logits until the softmax saturates, and after that almost no gradient reaches the query, the merge or the feedback head.
+  - **The revised second fallback is dropped:** the attention already starts near uniform (an initial logit scale of about 0.10 and an entropy of about 2.560 of 2.565, simulated with random unit-RMS inputs through N(0, 0.02) projections at width 256), and the collapse happens during training.
+- **The third attempt: W_f at o's scale,** testing the reading. Main only (the oracle has no W_f; fallback (i)'s oracle runs stand).
+  - **The one change:** W_f initialized so that the update g ⊙ W_f f starts at about o's RMS. The scale is picked from a step-0 batch (the first training batch): W_f's initial draw is multiplied by mean rms(o) / mean rms(g ⊙ W_f f) over that batch (g doesn't depend on W_f, so the ratio is exact), and the factor and both RMS values are reported.
+  - **Unchanged:** the one-layer block of fallback (i), everything else in it, the seeds (0, 1, 2), 10,000 steps, the criteria and the scoring. Main is read against fallback (i)'s oracle (3 of 3).
+  - **Added logging, detached from training:** at every check, a linear probe for K on o′ and the same probe on f (4-way logistic regression with a small L2 penalty, fit on half the check's visited samples and scored on the other half).
+  - **Predictions, set before results:** main passes in ≥ 2 of 3, with consistency near 24/24; in the passing seeds, no collapse (the attention entropy above 1 and the gradient norm reaching W_q above 1e-4 through step 1,000), and the probe for K on o′ above 0.9 by step 1,000.
+  - **Next steps, set now:** if main still collapses, cap the attention logits (a soft cap) with the same W_f initialization. If that also fails, the auxiliary arm decoding K from o′, counted as a training benefit only.
 
 ## Evaluation
 
@@ -241,7 +261,7 @@
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
-5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds.
+5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

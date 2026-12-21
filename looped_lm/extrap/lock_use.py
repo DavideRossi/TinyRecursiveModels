@@ -27,6 +27,11 @@ row; K1-K4, e_D, "lock:", the block and W_o train).
 entropy and logit scale (the std of q . k / sqrt(W) over the attended positions), the gradient norm reaching W_q
 and W_k (each logged training step, before clipping), accuracy per key, the last layer's mass on the other
 entries by token, the first check at or above 0.98.
+--wf_init o_rms (the third attempt, main): W_f's initial draw multiplied by mean rms(o) / mean rms(g * W_f f) over the
+step-0 batch, so the update starts at about o's RMS (the factor and both RMS values saved in config.json). Logged
+at every check, detached from training: linear probes for K on o' and on f (4-way logistic regression, fit on half
+the check's labelled samples, scored on the other half). Reported: no collapse through step 1,000 (entropy above
+1 at the checks, the gradient norm reaching W_q above 1e-4 at the logged steps), the probe on o' above 0.9 by then.
 
 Training: a fixed 10,000 steps; checks every check_interval steps on split eval seed EVAL_SEED (check_samples
 per w, the drawn mapping), logged only; the final weights scored on split eval seed score_seed (90123),
@@ -62,10 +67,12 @@ from .exclusion import O_FAILURE, _f, _unit, load_walker, outcome_of, outer_stat
 from .frozen import rms
 from .retention import (MAPPINGS, Heads, _rate, _verdict, attach_key, lr_at, param_groups, visited_of,
                         walk2_ok)
-from .retention_data import DEPTHS, EXITS, FIRST_NODE, LockStream, lock_set
+from .retention_data import DEPTHS, EXITS, FIRST_NODE, LockStream, lock_batch, lock_set
 
 ARMS = ("main", "oracle")
 LAYERS = (1, 2)
+WF_INITS = ("default", "o_rms")
+COLLAPSE_BY, MIN_ENTROPY, MIN_GRAD_Q, PROBE_LINE = 1000, 1.0, 1e-4, 0.9
 SCORE_SEED = 90123
 LINE, ORACLE_LINE, SEEDS_NEEDED = 0.90, 0.98, 2
 FULL_SHARE = 0.95          # the consistency prediction: >= this share of states at 24 of 24 (reported, not gated)
@@ -102,6 +109,7 @@ class LockUseConfig:
     bench_steps: int = 0
     eval_bs: int = 256
     layers: int = 2           # 1: fallback (i), the query from o' over the lock only
+    wf_init: str = "default"  # o_rms: W_f scaled so the update starts at o's RMS (main)
 
     @property
     def run_dir(self) -> str:
@@ -116,6 +124,8 @@ class LockUseConfig:
             raise ValueError("--run_name is required")
         if self.layers not in LAYERS:
             raise ValueError(f"layers must be one of {LAYERS}, got {self.layers}")
+        if self.wf_init not in WF_INITS or (self.wf_init != "default" and self.arm != "main"):
+            raise ValueError(f"wf_init must be one of {WF_INITS} (o_rms: main only), got {self.wf_init!r}")
         if self.score_seed == EVAL_SEED:
             raise ValueError(f"score_seed must differ from the checks' seed {EVAL_SEED}")
         if self.steps < 1 or self.check_interval < 1 or self.steps % self.check_interval:
@@ -347,14 +357,53 @@ ATTN = ("l1_o", "l1_header", "l2_k", "l2_arrow", "l2_e", "l2_other", "l2_o", "l2
         "l2_other_arrow", "l2_other_e", "ent_1", "ent_2", "scale_1", "scale_2")
 
 
+@torch.no_grad()
+def wf_scale(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int, amp: bool, edges: int) -> dict:
+    """W_f multiplied by mean rms(o) / mean rms(g * W_f f) over the batch bt (g doesn't depend on W_f, so the update
+    then starts at about o's RMS): {factor, rms_o, rms_update_before, rms_update_after}."""
+    def update():
+        r = forward(model, heads, bt, n, isolate, num_targets, amp, edges)
+        o, f = r["o"], r["f"]
+        g = torch.sigmoid(heads.gate(torch.cat([_unit(o), f], -1)))
+        return float(rms(o).mean()), float(rms(g * heads.w_f(f)).mean())
+    ro, before = update()
+    factor = ro / before
+    heads.w_f.weight.mul_(factor)
+    return {"factor": factor, "rms_o": ro, "rms_update_before": before, "rms_update_after": update()[1]}
+
+
+def linear_probe(x: torch.Tensor, y: torch.Tensor, steps: int = 100, l2: float = 1e-3):
+    """The accuracy of a 4-way logistic regression for y from x [N, D] (standardized on the fit half, L2 l2, LBFGS
+    from zero), fit on the even-indexed samples and scored on the odd ones; None with fewer than 2 in either."""
+    fit = torch.arange(len(x), device=x.device) % 2 == 0
+    if int(fit.sum()) < 2 or int((~fit).sum()) < 2:
+        return None
+    with torch.enable_grad():
+        x = x.double()
+        mu, sd = x[fit].mean(0), x[fit].std(0).clamp_min(1e-6)
+        x = (x - mu) / sd
+        W = torch.zeros(x.shape[1], EXITS, dtype=torch.float64, device=x.device, requires_grad=True)
+        b = torch.zeros(EXITS, dtype=torch.float64, device=x.device, requires_grad=True)
+        opt = torch.optim.LBFGS([W, b], max_iter=steps, line_search_fn="strong_wolfe")
+
+        def closure():
+            opt.zero_grad()
+            loss = F.cross_entropy(x[fit] @ W + b, y[fit]) + l2 * W.square().sum()
+            loss.backward()
+            return loss
+        opt.step(closure)
+    with torch.no_grad():
+        return float(((x[~fit] @ W + b).argmax(-1) == y[~fit]).double().mean())
+
+
 # ---------------------------------------------------------------- evaluation
 
 @torch.no_grad()
 def evaluate_set(model, heads: LockHeads, batch: dict, n: int, isolate, num_targets: int, amp: bool, edges: int,
-                 bs: int, full: bool) -> dict:
+                 bs: int, full: bool, states: bool = False) -> dict:
     """Per sample: w, j, visited, labelled, correct (the drawn mapping), the loss, the attention; with full, the
     sweep (hits: how many of the 24 imply k*; top: the modal key's count; modal_ok: k* the strict mode), end to
-    end and the ceiling."""
+    end and the ceiling; with states, o' and (main) f, for the probes."""
     was = heads.training
     heads.eval()
     dev = heads.e_d.device
@@ -366,6 +415,10 @@ def evaluate_set(model, heads: LockHeads, batch: dict, n: int, isolate, num_targ
                "correct": r["choice"] == bt["istar"], "outcome": r["outcome"],
                "loss": F.cross_entropy(r["scores"].float(), bt["istar"], reduction="none"),
                **attention_stats(r["a1"], r["a2"], bt["sstar"], r["z1"], r["z2"])}
+        if states:
+            row["o2"] = r["o2"].float()
+            if r["f"] is not None:
+                row["f"] = r["f"].float()
         if full:
             imp = sweep(heads, r, bt)
             counts = torch.stack([(imp == k).sum(1) for k in range(EXITS)], 1)          # [B, 4]
@@ -403,11 +456,20 @@ def summarize(s: dict) -> dict:
 
 
 def score(model, heads: LockHeads, seed: int, samples: int, edges: int, num_targets: int, n: int, isolate, amp: bool,
-          bs: int, full: bool) -> dict:
-    """{"by_w": {w: summarize}, "by_wj": {"w,j": the cell's accuracies}, "pooled": summarize over the w}."""
+          bs: int, full: bool, probes: bool = False) -> dict:
+    """{"by_w": {w: summarize}, "by_wj": {"w,j": the cell's accuracies}, "pooled": summarize over the w; with probes,
+    "probes": the linear probes for K on o' and f over the pooled labelled samples}."""
     per = {w: evaluate_set(model, heads, lock_set(seed, w, samples, edges, num_targets, listing=True), n, isolate,
-                           num_targets, amp, edges, bs, full) for w in DEPTHS}
+                           num_targets, amp, edges, bs, full, probes) for w in DEPTHS}
     pooled = {k: torch.cat([p[k] for p in per.values()]) for k in next(iter(per.values()))}
+    extra = {}
+    if probes:
+        lab = pooled["labelled"]
+        extra["probes"] = {k: linear_probe(pooled[k][lab], pooled["kstar"][lab]) if k in pooled else None
+                           for k in ("o2", "f")}
+        for p in list(per.values()) + [pooled]:
+            p.pop("o2", None)
+            p.pop("f", None)
     by_wj = {}
     for w, p in per.items():
         for j in range(1, w + 1):
@@ -417,7 +479,22 @@ def score(model, heads: LockHeads, seed: int, samples: int, edges: int, num_targ
                 c["sweep"] = _rate(p["hits"][sel].float() / NM)
             by_wj[f"{w},{j}"] = c
     return {"seed": seed, "samples": samples, "by_w": {str(w): summarize(p) for w, p in per.items()},
-            "by_wj": by_wj, "pooled": summarize(pooled)}
+            "by_wj": by_wj, "pooled": summarize(pooled), **extra}
+
+
+def collapse_measures(rows: list, layers: int) -> dict:
+    """From a run's metrics rows, through step COLLAPSE_BY: the lowest attention entropy (the last layer) at the
+    checks, the lowest gradient norm reaching the last layer's W_q at the logged steps, no collapse (both above
+    their lines), and the first check with the probe for K on o' above PROBE_LINE (and whether it is by then)."""
+    checks = [r for r in rows if "check" in r]
+    ent = [r["check"]["pooled"].get("ent_2") for r in checks if r["step"] <= COLLAPSE_BY]
+    gq = [r.get(f"grad/q{layers}") for r in rows if "train/loss" in r and r["step"] <= COLLAPSE_BY]
+    ent = [x for x in ent if x is not None]
+    gq = [x for x in gq if x is not None]
+    first = next((r["step"] for r in checks if ((r["check"].get("probes") or {}).get("o2") or 0) > PROBE_LINE), None)
+    return {"min_entropy": min(ent) if ent else None, "min_grad_q": min(gq) if gq else None,
+            "no_collapse": bool(ent and gq and min(ent) > MIN_ENTROPY and min(gq) > MIN_GRAD_Q),
+            "first_probe_above": first, "probe_by": first is not None and first <= COLLAPSE_BY}
 
 
 def run_case(arm: str, s: dict) -> dict:
@@ -463,9 +540,16 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
             step = ck["step"]
             print(f"resumed {cfg.run_dir} at step {step}", flush=True)
         else:
+            wf = None
+            if cfg.wf_init == "o_rms":
+                b0 = {k: v.to(device) for k, v in lock_batch("train", cfg.seed, 0, cfg.batch_size, edges, nt,
+                                                            listing=True).items()}
+                wf = wf_scale(model, heads, b0, n, isolate, nt, amp, edges)
+                print(f"W_f at o's scale (the step-0 batch): factor {wf['factor']:.3f}, rms(o) {wf['rms_o']:.4f}, the "
+                      f"update's rms {wf['rms_update_before']:.4f} before, {wf['rms_update_after']:.4f} after", flush=True)
             with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
                 json.dump({"lock_use": dataclasses.asdict(cfg), "walker_step": wstep, "n_max": n,
-                           "num_params": num_params}, f, indent=1)
+                           "num_params": num_params, "wf_scale": wf}, f, indent=1)
             open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
     print(f"{cfg.run_name or 'bench'}: using the fact, arm {cfg.arm}, {num_params:,} trainable parameters; walker "
           f"{cfg.walker} (step {wstep}, frozen), n_max {n}", flush=True)
@@ -518,14 +602,15 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
                  "lr": lr_at(step - 1, cfg), "time/step_ms": 1000 * statistics.median(times), **g})
             losses, accs, times, grads = [], [], [], []
         if step % cfg.check_interval == 0:
-            c = score(model, heads, EVAL_SEED, cfg.check_samples, edges, nt, n, isolate, amp, cfg.eval_bs, False)
+            c = score(model, heads, EVAL_SEED, cfg.check_samples, edges, nt, n, isolate, amp, cfg.eval_bs, False, True)
             p = c["pooled"]
             log({"step": step, "check": c})
             print(f"step {step}: check conditional {_f(p['conditional'])} overall {_f(p['overall'])} (visit rate "
                   f"{_f(p['visit_rate'])}, loss {_f(p['loss'])}: visited {_f(p['loss_visited'])}, unvisited "
                   f"{_f(p['loss_unvisited'])} over {p['n_unvisited']}; layer 1 on O {_f(p['l1_o'])}; the last layer on "
                   f"the correct entry K {_f(p['l2_k'])} > {_f(p['l2_arrow'])} e {_f(p['l2_e'])}, entropy "
-                  f"{_f(p['ent_2'])}, logit scale {_f(p['scale_2'])}) ["
+                  f"{_f(p['ent_2'])}, logit scale {_f(p['scale_2'])}; the probes for K on o' "
+                  f"{_f(c['probes']['o2'])}, on f {_f(c['probes']['f'])}) ["
                   + " ".join(f"w{w} {_f(d['conditional'], 2)}" for w, d in c["by_w"].items()) + "]", flush=True)
         if step % cfg.ckpt_interval == 0:
             save()
@@ -541,11 +626,16 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
     save()
     s = score(model, heads, cfg.score_seed, cfg.score_samples, edges, nt, n, isolate, amp, cfg.eval_bs, True)
     with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
-        checks = [json.loads(line) for line in f if '"check"' in line]
+        rows = [json.loads(line) for line in f]
+    with open(os.path.join(cfg.run_dir, "config.json")) as f:
+        wf = json.load(f).get("wf_scale")
+    checks = [r for r in rows if "check" in r]
     first = next((c["step"] for c in checks if (c["check"]["pooled"]["conditional"] or 0) >= ORACLE_LINE - EPS), None)
     res = {"run": cfg.run_name, "kind": "lock_use", "arm": cfg.arm, "layers": cfg.layers, "seed": cfg.seed,
            "walker": cfg.walker, "walker_step": wstep, "status": "completed", "end_step": step,
-           "num_params": num_params, "n_max": n, "first_check_at_line": first,
+           "num_params": num_params, "n_max": n, "first_check_at_line": first, "wf_init": cfg.wf_init,
+           "wf_scale": wf, "collapse": collapse_measures(rows, cfg.layers),
+           "last_check_probes": checks[-1]["check"].get("probes") if checks else None,
            "last_check": checks[-1]["check"]["pooled"] if checks else None, "score": s, **run_case(cfg.arm, s)}
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)
@@ -554,6 +644,10 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
 
 
 # ---------------------------------------------------------------- the report
+
+def _e(x) -> str:
+    return "–" if x is None else f"{x:.1e}"
+
 
 def print_run(r: dict) -> None:
     s = r["score"]
@@ -598,6 +692,19 @@ def print_run(r: dict) -> None:
           f"{_f(p.get('ent_2'))} (uniform {_f(math.log(LOCK + (layers == 2)))}), logit scale {_f(p.get('scale_2'))}")
     if "first_check_at_line" in r:
         print(f"- the first check at or above {ORACLE_LINE}: {r['first_check_at_line'] or 'none'}")
+    if r.get("wf_scale"):
+        w = r["wf_scale"]
+        print(f"- W_f at o's scale (the step-0 batch): factor {w['factor']:.3f}; rms(o) {w['rms_o']:.4f}, the update's "
+              f"rms {w['rms_update_before']:.4f} before and {w['rms_update_after']:.4f} after")
+    if r.get("collapse"):
+        c = r["collapse"]
+        print(f"- through step {COLLAPSE_BY}: the lowest entropy {_f(c['min_entropy'])} (line {MIN_ENTROPY}), the lowest "
+              f"gradient norm on W_q {_e(c['min_grad_q'])} (line {MIN_GRAD_Q}): "
+              f"{'no collapse' if c['no_collapse'] else 'collapse'}; the probe for K on o' first above {PROBE_LINE} at "
+              f"{c['first_probe_above'] or 'none'}")
+    lc = r.get("last_check_probes")
+    if lc:
+        print(f"- the probes at the last check: K on o' {_f(lc.get('o2'))}, on f {_f(lc.get('f'))}")
     if r["arm"] == "main":
         print(f"- the consistency prediction (median 24/24, >= {FULL_SHARE} at 24/24; reported, not gated): "
               f"{'met' if r['consistency_prediction'] else 'not met'}")
@@ -610,10 +717,10 @@ def print_checks(run_dir: str) -> None:
     train = {row["step"]: row for row in rows if "train/loss" in row}
     last = 2 if any("grad/q2" in row for row in train.values()) else 1
     print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED}, the drawn mapping; "
-          "the last layer's entropy, logit scale and gradient norms on W_q, W_k)\n")
+          "the last layer's entropy, logit scale and gradient norms on W_q, W_k; the probes for K)\n")
     print("| step | visit rate | conditional | overall | loss | loss, visited | loss, unvisited (n) | layer 1 on O | "
-          "last on K | on > | on e | entropy | logit scale | grad W_q | grad W_k |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "last on K | on > | on e | entropy | logit scale | grad W_q | grad W_k | probe o' | probe f |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for row in rows:
         if "check" not in row:
             continue
@@ -622,7 +729,8 @@ def print_checks(run_dir: str) -> None:
         print(f"| {row['step']} | {_f(p['visit_rate'])} | {_f(p['conditional'])} | {_f(p['overall'])} | {_f(p['loss'])} | "
               f"{_f(p['loss_visited'])} | {_f(p['loss_unvisited'])} ({p['n_unvisited']}) | {_f(p['l1_o'])} | "
               f"{_f(p['l2_k'])} | {_f(p['l2_arrow'])} | {_f(p['l2_e'])} | {_f(p.get('ent_2'))} | {_f(p.get('scale_2'))} | "
-              f"{_f(g.get(f'grad/q{last}'), 4)} | {_f(g.get(f'grad/k{last}'), 4)} |")
+              f"{_e(g.get(f'grad/q{last}'))} | {_e(g.get(f'grad/k{last}'))} | "
+              f"{_f((row['check'].get('probes') or {}).get('o2'))} | {_f((row['check'].get('probes') or {}).get('f'))} |")
     print()
 
 
@@ -632,6 +740,8 @@ def compare(runs: list) -> dict:
     prediction). Runs of one attempt only (one number of layers)."""
     if len({r.get("layers", 2) for r in runs}) > 1:
         raise ValueError("the runs mix attempts (1 and 2 layers): report each attempt separately")
+    if len({r.get("wf_init", "default") for r in runs if r["arm"] == "main"}) > 1:
+        raise ValueError("the main runs mix attempts (W_f initializations): report each attempt separately")
     arms = {a: {r["seed"]: r for r in runs if r["arm"] == a} for a in ARMS}
     orc = arms["oracle"]
     o_passed = sum(r["case"] == "pass" for r in orc.values())
@@ -644,7 +754,11 @@ def compare(runs: list) -> dict:
     passed, verdict = _verdict({s: r["case"] for s, r in arms["main"].items()})
     reading = {"holds": verdict, "fails": "not read", "incomplete": "pending"}[oracle]
     by2000 = sum(r.get("first_check_at_line") is not None and r["first_check_at_line"] <= 2000 for r in orc.values())
-    return {"oracle_passed": o_passed, "oracle_runs": len(orc), "oracle": oracle, "main_passed": passed,
+    passing = [r for r in arms["main"].values() if r["case"] == "pass"]
+    return {"main_passing_no_collapse": sum(bool((r.get("collapse") or {}).get("no_collapse")) for r in passing),
+            "main_passing_probe_by": sum(bool((r.get("collapse") or {}).get("probe_by")) for r in passing),
+            "main_wf": sorted({r.get("wf_init", "default") for r in arms["main"].values()}),
+            "oracle_passed": o_passed, "oracle_runs": len(orc), "oracle": oracle, "main_passed": passed,
             "main_runs": len(arms["main"]), "verdict": verdict, "test4": reading, "oracle_by_2000": by2000,
             "consistency_met": sum(bool(r.get("consistency_prediction")) for r in arms["main"].values())}
 
@@ -670,6 +784,10 @@ def report(run_dirs: list) -> dict:
               f"prediction met in {c['consistency_met']} of {c['main_runs']}")
         print(f"**Test 4: {c['test4']}**" + (" (the oracle below its line: main says nothing about use)"
                                              if c["test4"] == "not read" else ""))
+        if c["main_wf"] != ["default"]:
+            print(f"**In main's passing seeds ({c['main_passed']}):** no collapse through step {COLLAPSE_BY} in "
+                  f"{c['main_passing_no_collapse']}, the probe for K on o' above {PROBE_LINE} by then in "
+                  f"{c['main_passing_probe_by']}")
     return c
 
 

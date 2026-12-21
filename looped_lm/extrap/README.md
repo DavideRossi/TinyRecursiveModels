@@ -135,8 +135,10 @@ four nodes; S-TF snapped and chain of thought):
   merge, and a two-layer block reads o′ and the lock and outputs the exit; the harness no longer matches
   the key. First attempt: **the oracle passes in 1 of 3 seeds, so test 4 isn't read**; main is at chance
   in 3 of 3. The passing oracle (0.995) shows the block can read the lock from tokens; the failures look
-  like a plateau that only some seeds leave (a guess, untested). Second attempt: fallback (i), a
-  one-layer block with its query from o′.
+  like a plateau that only some seeds leave (a guess, untested). Second attempt, fallback (i), a
+  one-layer block with its query from o′: the oracle holds in 3 of 3, so **test 4 is read, and it
+  doesn't hold**: main passes in 0 of 3, at chance, its attention collapsing within the first 500
+  steps. Third attempt: main with W_f initialized at o's scale.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -160,7 +162,7 @@ extrap/exclusion.py     stage B of docs/Bounded_Latent_Reasoning_plan.md (exclus
 extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the key, the mapping; stage D's (select=True): every dead-end step keyed, the cued step; stage E's (listing=True): the lock's listing order
 extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retention, test 2): the precondition, the key in the record, the 4-way decision, the oracle and pooling arms; training, scoring and the report: python -m looped_lm.extrap.retention
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
-extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
+extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; --wf_init o_rms (the third attempt): W_f at o's scale, with probes for K on o′ and f at each check; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -4667,7 +4669,7 @@ seed 89012, 2,000 per w.
   them; `--checks` now prints "–" in both columns for pooling. Only the display changed, and the
   metrics files are as produced.
 
-## Bounded latent reasoning, stage E: using the fact (test 4; first attempt: the oracle 1 of 3, not read; fallback (i) built)
+## Bounded latent reasoning, stage E: using the fact (test 4: doesn't hold with fallback (i), main 0 of 3; a third attempt built)
 
 Test 4 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the lock, the block, the
 scoring, the criteria and the reading rule). In C2 the harness scored o′ against the mapping entries'
@@ -4791,6 +4793,72 @@ for s in 0 1 2; do
     done
 done
 python -m looped_lm.extrap.lock_use --report checkpoints/extrap/blrE1_* --checks checkpoints/extrap/blrE1_main_s0 checkpoints/extrap/blrE1_oracle_s0
+```
+
+### Result: fallback (i) (the oracle 3 of 3; test 4 read, doesn't hold: main 0 of 3)
+
+As produced (`--report`, split eval seed 90123, 2,000 per w; one layer, its query from o′):
+
+| run | over the sweep | drawn mapping | consistency, median | at 24/24 | first check ≥ 0.98 | entropy (uniform 2.565) | logit scale | on the correct entry (K / > / e) | other entries (K / > / e) | `lock:` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oracle s0 | **0.996** | 0.995 | 24 | 0.957 | 1,500 | 2.045 | 1.07 | 0.033 / 0.021 / 0.005 | 0.108 / 0.084 / 0.694 | 0.055 |
+| oracle s1 | **1.000** | 1.000 | 24 | 1.000 | 500 | 0.000 | 9.54 | 0 / 0 / **1.000** | 0 / 0 / 0 | 0 |
+| oracle s2 | **0.991** | 0.991 | 24 | 0.916 | 1,000 | 2.124 | 1.23 | 0.009 / 0.006 / 0.005 | 0.137 / 0.168 / 0.623 | 0.051 |
+| main s0 | 0.250 | 0.251 | 6 | 0.000 | none | 0.000 | 11.51 | 0 / 0.249 / 0 | 0 / 0.751 / 0 | 0 |
+| main s1 | 0.250 | 0.246 | 6 | 0.000 | none | 0.000 | 5.15 | 0 / 0 / 0 | 0 / 0 / 0 | 1.000 |
+| main s2 | 0.250 | 0.256 | 6 | 0.000 | none | 0.001 | 6.06 | 0.250 / 0 / 0 | 0.750 / 0 / 0 | 0 |
+
+- **By the rule:** the oracle holds in 3 of 3, past 0.98 by step 1,500 (its prediction, 3 of 3 by step
+  2,000, is met). **Test 4 is read, and it doesn't hold:** main passes in 0 of 3, at chance, with
+  consistency at 6 of 24 (its prediction is not met). Per key, the oracle is at 0.985–1.000 for every
+  key, main at about 0.25.
+- **The walks were fine:** visit rate 0.996–0.998; the oracles' end to end within 0.009 of its ceiling.
+- **Main's collapse, from the new logging:**
+  - the gradient norm reaching W_q: 3–5e-3 at step 100; 4e-6 to 5e-5 at step 300; 7e-6 / 8e-9 / 1e-8 at
+    step 500; between 1e-7 and 1e-11 after that;
+  - the attention entropy at most 0.004 from the first check (step 500) on; the logit scale 8.6 / 16.1
+    / 8.6 at step 500, up to 32 (s0 at step 1,000), then shrinking under weight decay to 11.5 / 5.2 /
+    6.1 at the end;
+  - all the mass on a single position that isn't the correct entry (s0 an arrow, s1 `lock:`, s2 a K
+    token; in s0 the position moves between checks); the loss at ln 4 throughout.
+- **The oracles' attention:** s1 attends one-hot to the correct entry's e token from step 500, so it
+  read the binding (the first reading set before results). s0 and s2 spread their attention (entropy
+  2.05 / 2.12), with 0.69 / 0.62 on the other entries' e tokens and at most 0.03 on the correct entry:
+  neither reading set before results, the first attempt's s1 pattern, consistent with elimination (read
+  the other three exits, choose the remaining one). The mechanism is untested. Their gradient norms on
+  W_q stay at 0.3–0.8.
+- **The reading, untested:** in main, o′ carries the key only weakly at first: W_f starts at N(0, 0.02),
+  so the merge adds little, while the oracle's key sits at o's full RMS. Main's query is then nearly the
+  same for every sample; the attention can't use it, Adam's fixed-size steps grow the logits until the
+  softmax saturates, and after that almost no gradient reaches the query, the merge or the feedback head.
+- **Near-uniform initial attention, the revised second fallback, is dropped:** the attention already
+  starts near uniform (an initial logit scale of about 0.10 and an entropy of about 2.560 of 2.565,
+  simulated with random unit-RMS inputs), and the collapse happens during training.
+
+### The third attempt: W_f at o's scale (main only)
+
+Tests the reading above with one change.
+
+- **W_f is initialized so that the update g ⊙ W_f f starts at about o's RMS:** its initial draw is
+  multiplied by mean rms(o) / mean rms(g ⊙ W_f f) over the first training batch (g doesn't depend on
+  W_f, so the ratio is exact). The factor and both RMS values are printed and saved with the run.
+- **Unchanged:** fallback (i)'s one-layer block and everything else, the seeds, 10,000 steps, the
+  criteria and the scoring. Main only: the oracle has no W_f, and fallback (i)'s oracle runs (3 of 3)
+  stand.
+- **Added logging, detached from training:** at every check, a linear probe for K on o′ and on f
+  (4-way logistic regression, fit on half the check's visited samples, scored on the other half).
+- **Predictions, set before results:** main passes in ≥ 2 of 3, with consistency near 24/24; in the
+  passing seeds, no collapse (attention entropy above 1 and the gradient norm reaching W_q above 1e-4
+  through step 1,000), and the probe for K on o′ above 0.9 by step 1,000.
+- **Next steps, set now:** if main still collapses, a soft cap on the attention logits with the same
+  W_f initialization; if that also fails, the auxiliary arm decoding K from o′ (a training benefit only).
+
+```bash
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrE1w_main_s$s --time=01:00:00 slurm/extrap.sbatch lock_use \
+        --layers 1 --wf_init o_rms --arm main --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrE1w_main_s$s
+done
+python -m looped_lm.extrap.lock_use --report checkpoints/extrap/blrE1_oracle_* checkpoints/extrap/blrE1w_main_* --checks checkpoints/extrap/blrE1w_main_s0
 ```
 
 ## Open directions
@@ -5330,4 +5398,8 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     scale on hand-set weights;
   - a run interrupted and resumed, a one-layer run, the bench, the report (the oracle's precondition and
     how many reached 0.98 by step 2,000, test 4 read only if it holds 3 of 3, attempts not mixed),
-    accuracy per key, the gradient norms on W_q and W_k, the checks, refusals.
+    accuracy per key, the gradient norms on W_q and W_k, the checks, refusals;
+  - the third attempt: W_f scaled so the update starts at o's RMS (the factor saved with the run); the
+    linear probe (separable data near 1, unrelated features near chance); the collapse measures; the
+    probes at each check; the report refusing to mix W_f initializations among main runs; refusals
+    (o_rms for the oracle).

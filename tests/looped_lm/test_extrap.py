@@ -3970,7 +3970,8 @@ def test_lock_use_parts():
     same for every key; with g = 0, o' = o; gradients reach every piece, K through each path, never the walker;
     the attention statistics (by token, entropy, logit scale) on hand-set weights; fallback (i)'s one layer: its
     query from o', O never attended, e_D only the residual base, the shuffle, the sweep and the gradients as
-    above; main learns a fixed batch."""
+    above; the third attempt's W_f scaling (the update at o's RMS); the linear probe on hand-made data; the
+    collapse measures on hand-set rows; main learns a fixed batch."""
     from looped_lm.extrap import exclusion as ex
     from looped_lm.extrap import lock_use as lu
     from looped_lm.extrap import retention_data as rd
@@ -4126,6 +4127,33 @@ def test_lock_use_parts():
             assert all(p.grad is None for p in model.parameters())
             for nm, p in h1.named_parameters():
                 assert p.grad is not None and float(p.grad.abs().sum()) > 0, (arm, nm)
+        # the third attempt: W_f scaled so the update starts at o's RMS
+        torch.manual_seed(0)
+        hw = lu.new_heads(model, "main", layers=1)
+        w0 = hw.w_f.weight.detach().clone()
+        info = lu.wf_scale(model, hw, bt, n, iso, nt, False, E)
+        assert torch.allclose(hw.w_f.weight, w0 * info["factor"]) and info["factor"] > 1
+        assert abs(info["rms_update_after"] / info["rms_o"] - 1) < 1e-4
+        # the linear probe: separable labels near 1, unrelated features near chance, too few samples None
+        g = torch.Generator().manual_seed(3)
+        y = torch.randint(0, 4, (400,), generator=g)
+        x = torch.randn(400, 16, generator=g)
+        x[:, :4] += 4 * torch.nn.functional.one_hot(y, 4)
+        assert lu.linear_probe(x, y) > 0.95
+        assert lu.linear_probe(torch.randn(400, 16, generator=g), y) < 0.5
+        assert lu.linear_probe(x[:3], y[:3]) is None
+        # the collapse measures through step 1,000
+        rows = [{"step": 100, "train/loss": 1.0, "grad/q1": 1e-3},
+                {"step": 500, "check": {"pooled": {"ent_2": 2.0}, "probes": {"o2": 0.95}}},
+                {"step": 1000, "check": {"pooled": {"ent_2": 1.5}, "probes": {"o2": 0.99}}},
+                {"step": 1100, "train/loss": 1.0, "grad/q1": 1e-9}]
+        c = lu.collapse_measures(rows, 1)
+        assert c["no_collapse"] and c["first_probe_above"] == 500 and c["probe_by"] and c["min_grad_q"] == 1e-3
+        rows[0]["grad/q1"] = 5e-5
+        rows[1]["check"]["probes"]["o2"] = 0.5
+        rows[2]["check"]["probes"]["o2"] = 0.8
+        c = lu.collapse_measures(rows, 1)
+        assert not c["no_collapse"] and c["first_probe_above"] is None and not c["probe_by"]
         # main learns a fixed batch
         torch.manual_seed(0)
         h = lu.new_heads(model, "main")
@@ -4140,7 +4168,8 @@ def test_lock_use_parts():
 def test_lock_use_training_and_report():
     """Stage E's runs: training writes the config, the metrics, the checkpoint and the result (per w, per (w, j),
     the sweep, consistency, the attention by token, the loss split, accuracy per key, the first check at 0.98);
-    the gradient norms on W_q and W_k in the training rows; a one-layer run; resume after an interruption; the
+    the gradient norms on W_q and W_k in the training rows; a one-layer run; a third-attempt run (W_f's factor in
+    config.json and the result, the collapse measures, the probes at each check); resume after an interruption; the
     bench; the report with the oracle's precondition (and how many reached 0.98 by step 2,000) and test 4, read
     only if the oracle holds 3 of 3, refusing to mix attempts; the checks; refusals."""
     import contextlib
@@ -4157,6 +4186,7 @@ def test_lock_use_training_and_report():
             r2 = lu.train(lu.LockUseConfig(run_name="o0", arm="oracle", **kw))
             bench = lu.train(lu.LockUseConfig(run_name="", bench_steps=2, arm="main", **kw))
             r3 = lu.train(lu.LockUseConfig(run_name="o1", arm="oracle", layers=1, **kw))
+            r4 = lu.train(lu.LockUseConfig(run_name="w1", arm="main", layers=1, wf_init="o_rms", **kw))
         assert "resumed" in out.getvalue() and bench["step_ms"] > 0 and r2["end_step"] == 4
         for r, line in ((r1, "0.9"), (r2, "0.98")):
             s = r["score"]
@@ -4171,6 +4201,16 @@ def test_lock_use_training_and_report():
             assert sum(v["n"] for v in p["by_key"].values()) == int(p["n"] * (1 if r is r2 else p["visit_rate"]) + 0.5)
             assert "first_check_at_line" in r and r["layers"] == 2
         assert r3["layers"] == 1 and r3["num_params"] < r2["num_params"] and r3["score"]["pooled"]["l1_o"] == 0
+        assert r3["wf_init"] == "default" and r3["wf_scale"] is None
+        assert r4["wf_init"] == "o_rms" and r4["wf_scale"]["factor"] > 1
+        assert abs(r4["wf_scale"]["rms_update_after"] / r4["wf_scale"]["rms_o"] - 1) < 1e-3
+        with open(os.path.join(d, "w1", "config.json")) as f:
+            assert json.load(f)["wf_scale"] == r4["wf_scale"]
+        assert {"min_entropy", "min_grad_q", "no_collapse", "first_probe_above", "probe_by"} <= set(r4["collapse"])
+        with open(os.path.join(d, "o1", "metrics.jsonl")) as f:
+            pr = [json.loads(line)["check"]["probes"] for line in f if '"check"' in line]
+        assert len(pr) == 2 and all(set(x) == {"o2", "f"} and x["f"] is None for x in pr)   # the oracle has no f
+        assert all(x["o2"] is None or 0 <= x["o2"] <= 1 for x in pr)
         for run, keys in (("m0", {"grad/q1", "grad/k1", "grad/q2", "grad/k2"}), ("o1", {"grad/q1", "grad/k1"})):
             with open(os.path.join(d, run, "metrics.jsonl")) as f:
                 tr = [json.loads(line) for line in f if "train/loss" in line]
@@ -4187,11 +4227,13 @@ def test_lock_use_training_and_report():
             lu.main(["--checks", os.path.join(d, "m0")])
             lu.report([os.path.join(d, "o1")])
             lu.main(["--checks", os.path.join(d, "o1")])
+            lu.report([os.path.join(d, "o1"), os.path.join(d, "w1")])        # fallback (i)'s oracle, the third main
         s = out.getvalue()
         for want in ("The oracle (the precondition", "Test 4:", "over the sweep", "consistency", "layer 2, on the "
                      "correct entry: K", "layer 1: on O", "no result.json", "each check", "last on K", "by key k*",
                      "the layer (query from o', over the lock), on the correct entry", "logit scale", "grad W_q",
-                     "by step 2,000", "the first check at or above 0.98"):
+                     "by step 2,000", "the first check at or above 0.98", "W_f at o's scale (the step-0 batch): factor",
+                     "In main's passing seeds", "through step 1000", "probe o'"):
             assert want in s, want
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -4208,7 +4250,17 @@ def test_lock_use_training_and_report():
         assert lu.compare(main3 + [fake("oracle", 0, "pass")])["test4"] == "pending"
         c = lu.compare([fake("main", k, "fail") for k in range(3)] + [fake("oracle", k, "pass") for k in range(3)])
         assert c["test4"] == "doesn't hold"
-        for bad in (dict(arm="pooling"), dict(score_seed=12345), dict(steps=5), dict(walker=""), dict(layers=3)):
+        wfm = [dict(fake("main", k, "pass"), wf_init="o_rms", collapse={"no_collapse": k < 2, "probe_by": k == 0})
+               for k in range(3)]
+        c = lu.compare(wfm + [fake("oracle", k, "pass") for k in range(3)])
+        assert c["main_passing_no_collapse"] == 2 and c["main_passing_probe_by"] == 1 and c["main_wf"] == ["o_rms"]
+        try:
+            lu.compare(wfm[:2] + [fake("main", 2, "pass")])
+            raise AssertionError("mixed the W_f initializations")
+        except ValueError:
+            pass
+        for bad in (dict(arm="pooling"), dict(score_seed=12345), dict(steps=5), dict(walker=""), dict(layers=3),
+                    dict(wf_init="x"), dict(arm="oracle", wf_init="o_rms")):
             try:
                 lu.LockUseConfig(**dict(kw, run_name="x", **bad)).validate()
                 raise AssertionError(f"accepted {bad}")
@@ -4216,7 +4268,8 @@ def test_lock_use_training_and_report():
                 pass
         a = lu.parse_args(["--walker", wd, "--run_name", "r", "--arm", "oracle", "--layers", "1"])
         assert a.arm == "oracle" and a.steps == 10000 and a.score_seed == 90123 and a.layers == 1
-        assert lu.parse_args(["--walker", wd]).layers == 2
+        assert lu.parse_args(["--walker", wd]).layers == 2 and lu.parse_args(["--walker", wd]).wf_init == "default"
+        assert lu.parse_args(["--walker", wd, "--wf_init", "o_rms"]).wf_init == "o_rms"
 
 
 if __name__ == "__main__":
