@@ -32,6 +32,10 @@ step-0 batch, so the update starts at about o's RMS (the factor and both RMS val
 at every check, detached from training: linear probes for K on o' and on f (4-way logistic regression, fit on half
 the check's labelled samples, scored on the other half). Reported: no collapse through step 1,000 (entropy above
 1 at the checks, the gradient norm reaching W_q above 1e-4 at the logged steps), the probe on o' above 0.9 by then.
+--attn qknorm (the fourth attempt, main, with --layers 1 --wf_init o_rms): QK-norm in the block and in the feedback
+head: q and k scaled to unit length, the logits TAU * cos(q, k) with TAU fixed at 5 (in place of q . k / sqrt(W)),
+so no logit leaves [-5, 5]. Reported over main's seeds: the gradient norm reaching W_q above 1e-4 through step
+1,000, and the probe for K on o' above 0.9 by step 2,000.
 
 Training: a fixed 10,000 steps; checks every check_interval steps on split eval seed EVAL_SEED (check_samples
 per w, the drawn mapping), logged only; the final weights scored on split eval seed score_seed (90123),
@@ -72,7 +76,10 @@ from .retention_data import DEPTHS, EXITS, FIRST_NODE, LockStream, lock_batch, l
 ARMS = ("main", "oracle")
 LAYERS = (1, 2)
 WF_INITS = ("default", "o_rms")
+ATTNS = ("dot", "qknorm")
+TAU = 5.0                  # qknorm: the logits TAU * cos(q, k)
 COLLAPSE_BY, MIN_ENTROPY, MIN_GRAD_Q, PROBE_LINE = 1000, 1.0, 1e-4, 0.9
+QK_PROBE_BY = 2000         # qknorm: the probe on o' above PROBE_LINE by this step (the prediction)
 SCORE_SEED = 90123
 LINE, ORACLE_LINE, SEEDS_NEEDED = 0.90, 0.98, 2
 FULL_SHARE = 0.95          # the consistency prediction: >= this share of states at 24 of 24 (reported, not gated)
@@ -110,6 +117,7 @@ class LockUseConfig:
     eval_bs: int = 256
     layers: int = 2           # 1: fallback (i), the query from o' over the lock only
     wf_init: str = "default"  # o_rms: W_f scaled so the update starts at o's RMS (main)
+    attn: str = "dot"         # qknorm: TAU * cos(q, k) in the block and the feedback head (main)
 
     @property
     def run_dir(self) -> str:
@@ -126,6 +134,8 @@ class LockUseConfig:
             raise ValueError(f"layers must be one of {LAYERS}, got {self.layers}")
         if self.wf_init not in WF_INITS or (self.wf_init != "default" and self.arm != "main"):
             raise ValueError(f"wf_init must be one of {WF_INITS} (o_rms: main only), got {self.wf_init!r}")
+        if self.attn not in ATTNS or (self.attn != "dot" and self.arm != "main"):
+            raise ValueError(f"attn must be one of {ATTNS} (qknorm: main only), got {self.attn!r}")
         if self.score_seed == EVAL_SEED:
             raise ValueError(f"score_seed must differ from the checks' seed {EVAL_SEED}")
         if self.steps < 1 or self.check_interval < 1 or self.steps % self.check_interval:
@@ -139,16 +149,18 @@ class LockHeads(Heads):
     """Stage C2's pieces without its readout (retention.Heads, variant c2: main, or the oracle's e_O buffer and
     keys), plus e_D, the "lock:" embedding, the block and W_o. K1-K4 start as random directions at key_scale
     (the walker's embedding RMS). layers 2: the block at D over [o'; lock], the first query from e_D; layers 1:
-    one layer, its query from o', over the lock only."""
+    one layer, its query from o', over the lock only. attn qknorm (main): the block's and the feedback head's
+    logits TAU * cos(q, k)."""
 
     def __init__(self, arm: str, width: int, e_init: torch.Tensor, d_init: torch.Tensor, h_init: torch.Tensor,
-                 key_scale: float, eps: float = 1e-5, layers: int = 2):
-        if arm not in ARMS or layers not in LAYERS:
-            raise ValueError(f"arm must be one of {ARMS} and layers one of {LAYERS}, got {arm!r}, {layers}")
+                 key_scale: float, eps: float = 1e-5, layers: int = 2, attn: str = "dot"):
+        if arm not in ARMS or layers not in LAYERS or attn not in ATTNS or (attn != "dot" and arm != "main"):
+            raise ValueError(f"arm must be one of {ARMS}, layers one of {LAYERS} and attn one of {ATTNS} (qknorm: "
+                             f"main only), got {arm!r}, {layers}, {attn!r}")
         super().__init__("c2", arm, width, e_init, eps)
         del self.r_norm, self.r_q, self.r_k
         W = width
-        self.layers = layers
+        self.layers, self.attn = layers, attn
         with torch.no_grad():
             self.keys.weight.copy_(_unit(self.keys.weight) * float(key_scale))
         self.e_d = nn.Parameter(d_init.detach().clone().float())
@@ -165,8 +177,26 @@ class LockHeads(Heads):
                 if isinstance(m, nn.Linear):
                     nn.init.normal_(m.weight, 0.0, 0.02)
 
+    def logits(self, k: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        """[B, L]: q . k / sqrt(W) (dot) or TAU * cos(q, k) (qknorm), k [B, L, W], q [B, W]."""
+        if self.attn == "qknorm":
+            return TAU * (F.normalize(k.float(), dim=-1) @ F.normalize(q.float(), dim=-1)[..., None])[..., 0]
+        return (k @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])
+
+    def feedback(self, o: torch.Tensor, u: torch.Tensor, hs: torch.Tensor, rmask: torch.Tensor,
+                 return_attn: bool = False):
+        """Stage C2's feedback head (retention.Heads.feedback); qknorm: its logits TAU * cos(q, k)."""
+        if self.attn == "dot":
+            return super().feedback(o, u, hs, rmask, return_attn)
+        rec = torch.cat([self.fb_norm(hs.float()), u[:, None]], 1)                    # [B, n + 1, W]
+        valid = torch.cat([rmask, torch.ones_like(rmask[:, :1])], 1)
+        q = self.fb_q(torch.cat([_unit(o), u], -1))
+        a = self.logits(self.fb_k(rec), q).masked_fill(~valid, float("-inf")).softmax(-1)
+        f = (a[..., None] * self.fb_v(rec)).sum(1)
+        return (f, a) if return_attn else f
+
     def block(self, o2: torch.Tensor, lock: torch.Tensor) -> tuple:
-        """(the last layer's x [B, W], per layer the weights a [B, 1 + LOCK], per layer the logits q . k / sqrt(W)
+        """(the last layer's x [B, W], per layer the weights a [B, 1 + LOCK], per layer the logits (self.logits)
         [B, 1 + LOCK], -inf where not attended): over [o'; lock [B, LOCK, W]] (O first). layers 1: the query from
         o', O not attended (its weight 0)."""
         o2 = o2.float()
@@ -179,7 +209,7 @@ class LockHeads(Heads):
         for q_, k_, v_, nx, ns in zip(self.b_q, self.b_k, self.b_v, self.n_x, self.n_s):
             s = ns(s_all)
             q = q_(nx(o2 if self.layers == 1 else x))
-            z = ((k_(s) @ q[..., None])[..., 0] / math.sqrt(q.shape[-1])).masked_fill(~valid, float("-inf"))
+            z = self.logits(k_(s), q).masked_fill(~valid, float("-inf"))
             a = z.softmax(-1)
             x = x + (a[..., None] * v_(s)).sum(1)
             attn.append(a)
@@ -197,9 +227,10 @@ def key_scale_of(model) -> float:
     return float(rms(model.embed.weight[FIRST_NODE:FIRST_NODE + NODE_POOL].detach()).mean())
 
 
-def new_heads(model, arm: str, layers: int = 2) -> LockHeads:
+def new_heads(model, arm: str, layers: int = 2, attn: str = "dot") -> LockHeads:
     E = model.embed.weight
-    return LockHeads(arm, model.config.width, E[ASK], E[ASK], E[TARGETS], key_scale_of(model), layers=layers)
+    return LockHeads(arm, model.config.width, E[ASK], E[ASK], E[TARGETS], key_scale_of(model), layers=layers,
+                     attn=attn)
 
 
 def lock_positions(edges: int) -> tuple:
@@ -482,10 +513,11 @@ def score(model, heads: LockHeads, seed: int, samples: int, edges: int, num_targ
             "by_wj": by_wj, "pooled": summarize(pooled), **extra}
 
 
-def collapse_measures(rows: list, layers: int) -> dict:
+def collapse_measures(rows: list, layers: int, probe_by: int = COLLAPSE_BY) -> dict:
     """From a run's metrics rows, through step COLLAPSE_BY: the lowest attention entropy (the last layer) at the
-    checks, the lowest gradient norm reaching the last layer's W_q at the logged steps, no collapse (both above
-    their lines), and the first check with the probe for K on o' above PROBE_LINE (and whether it is by then)."""
+    checks, the lowest gradient norm reaching the last layer's W_q at the logged steps, whether that gradient stays
+    above MIN_GRAD_Q, no collapse (both above their lines); the first check with the probe for K on o' above
+    PROBE_LINE, and whether it is by step probe_by."""
     checks = [r for r in rows if "check" in r]
     ent = [r["check"]["pooled"].get("ent_2") for r in checks if r["step"] <= COLLAPSE_BY]
     gq = [r.get(f"grad/q{layers}") for r in rows if "train/loss" in r and r["step"] <= COLLAPSE_BY]
@@ -493,8 +525,9 @@ def collapse_measures(rows: list, layers: int) -> dict:
     gq = [x for x in gq if x is not None]
     first = next((r["step"] for r in checks if ((r["check"].get("probes") or {}).get("o2") or 0) > PROBE_LINE), None)
     return {"min_entropy": min(ent) if ent else None, "min_grad_q": min(gq) if gq else None,
+            "grad_ok": bool(gq and min(gq) > MIN_GRAD_Q),
             "no_collapse": bool(ent and gq and min(ent) > MIN_ENTROPY and min(gq) > MIN_GRAD_Q),
-            "first_probe_above": first, "probe_by": first is not None and first <= COLLAPSE_BY}
+            "first_probe_above": first, "probe_by_step": probe_by, "probe_by": first is not None and first <= probe_by}
 
 
 def run_case(arm: str, s: dict) -> dict:
@@ -526,7 +559,7 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
     model, t, data, n, wstep = load_walker(cfg.walker, device, cfg.walker_step)
     isolate, edges, nt = isolation(t), t["edges"], data.num_targets
     torch.manual_seed(cfg.seed)
-    heads = new_heads(model, cfg.arm, cfg.layers).to(device)
+    heads = new_heads(model, cfg.arm, cfg.layers, cfg.attn).to(device)
     opt = torch.optim.AdamW(param_groups(heads, cfg.weight_decay), lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
     num_params = sum(p.numel() for p in heads.parameters())
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
@@ -551,7 +584,7 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
                 json.dump({"lock_use": dataclasses.asdict(cfg), "walker_step": wstep, "n_max": n,
                            "num_params": num_params, "wf_scale": wf}, f, indent=1)
             open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
-    print(f"{cfg.run_name or 'bench'}: using the fact, arm {cfg.arm}, {num_params:,} trainable parameters; walker "
+    print(f"{cfg.run_name or 'bench'}: using the fact, arm {cfg.arm}, attention {cfg.attn}, {num_params:,} trainable parameters; walker "
           f"{cfg.walker} (step {wstep}, frozen), n_max {n}", flush=True)
 
     def save():
@@ -634,7 +667,8 @@ def train(cfg: LockUseConfig, stop_after: int = None) -> dict:
     res = {"run": cfg.run_name, "kind": "lock_use", "arm": cfg.arm, "layers": cfg.layers, "seed": cfg.seed,
            "walker": cfg.walker, "walker_step": wstep, "status": "completed", "end_step": step,
            "num_params": num_params, "n_max": n, "first_check_at_line": first, "wf_init": cfg.wf_init,
-           "wf_scale": wf, "collapse": collapse_measures(rows, cfg.layers),
+           "attn": cfg.attn, "wf_scale": wf,
+           "collapse": collapse_measures(rows, cfg.layers, QK_PROBE_BY if cfg.attn == "qknorm" else COLLAPSE_BY),
            "last_check_probes": checks[-1]["check"].get("probes") if checks else None,
            "last_check": checks[-1]["check"]["pooled"] if checks else None, "score": s, **run_case(cfg.arm, s)}
     with open(result_path, "w") as f:
@@ -654,7 +688,8 @@ def print_run(r: dict) -> None:
     p = s["pooled"]
     layers = r.get("layers", 2)
     over = "visited" if r["arm"] == "main" else "all"
-    print(f"## {r['run']} (using the fact, arm {r['arm']}, {layers} layer{'s' if layers > 1 else ''}, seed {r['seed']}; "
+    qk = f", QK-norm (TAU {TAU:g})" if r.get("attn") == "qknorm" else ""
+    print(f"## {r['run']} (using the fact, arm {r['arm']}, {layers} layer{'s' if layers > 1 else ''}{qk}, seed {r['seed']}; "
           f"walker {r['walker']} at step {r['walker_step']}; step {r['end_step']}; {r['num_params']:,} trainable "
           f"parameters; split eval seed {s['seed']}, {s['samples']} per w; accuracies over the {over} samples)\n")
     print("| w | n | visit rate | over the sweep | the drawn mapping | overall | consistency, median | at 24/24 | "
@@ -701,7 +736,8 @@ def print_run(r: dict) -> None:
         print(f"- through step {COLLAPSE_BY}: the lowest entropy {_f(c['min_entropy'])} (line {MIN_ENTROPY}), the lowest "
               f"gradient norm on W_q {_e(c['min_grad_q'])} (line {MIN_GRAD_Q}): "
               f"{'no collapse' if c['no_collapse'] else 'collapse'}; the probe for K on o' first above {PROBE_LINE} at "
-              f"{c['first_probe_above'] or 'none'}")
+              f"{c['first_probe_above'] or 'none'}" + (f" (by step {c['probe_by_step']}: {'yes' if c['probe_by'] else 'no'})"
+                                                        if "probe_by_step" in c else ""))
     lc = r.get("last_check_probes")
     if lc:
         print(f"- the probes at the last check: K on o' {_f(lc.get('o2'))}, on f {_f(lc.get('f'))}")
@@ -737,11 +773,13 @@ def print_checks(run_dir: str) -> None:
 def compare(runs: list) -> dict:
     """The oracle's precondition (3 of 3 at >= 0.98) and test 4 (main passes in >= SEEDS_NEEDED of 3), read only
     if the precondition holds; how many oracle runs reached 0.98 at a check by step 2,000 (fallback (i)'s
-    prediction). Runs of one attempt only (one number of layers)."""
+    prediction). Runs of one attempt only (one number of layers; among main runs, one W_f initialization and one
+    attention)."""
     if len({r.get("layers", 2) for r in runs}) > 1:
         raise ValueError("the runs mix attempts (1 and 2 layers): report each attempt separately")
-    if len({r.get("wf_init", "default") for r in runs if r["arm"] == "main"}) > 1:
-        raise ValueError("the main runs mix attempts (W_f initializations): report each attempt separately")
+    if len({(r.get("wf_init", "default"), r.get("attn", "dot")) for r in runs if r["arm"] == "main"}) > 1:
+        raise ValueError("the main runs mix attempts (W_f initializations or attention): report each attempt "
+                         "separately")
     arms = {a: {r["seed"]: r for r in runs if r["arm"] == a} for a in ARMS}
     orc = arms["oracle"]
     o_passed = sum(r["case"] == "pass" for r in orc.values())
@@ -758,6 +796,9 @@ def compare(runs: list) -> dict:
     return {"main_passing_no_collapse": sum(bool((r.get("collapse") or {}).get("no_collapse")) for r in passing),
             "main_passing_probe_by": sum(bool((r.get("collapse") or {}).get("probe_by")) for r in passing),
             "main_wf": sorted({r.get("wf_init", "default") for r in arms["main"].values()}),
+            "main_attn": sorted({r.get("attn", "dot") for r in arms["main"].values()}),
+            "main_grad_ok": sum(bool((r.get("collapse") or {}).get("grad_ok")) for r in arms["main"].values()),
+            "main_probe_by": sum(bool((r.get("collapse") or {}).get("probe_by")) for r in arms["main"].values()),
             "oracle_passed": o_passed, "oracle_runs": len(orc), "oracle": oracle, "main_passed": passed,
             "main_runs": len(arms["main"]), "verdict": verdict, "test4": reading, "oracle_by_2000": by2000,
             "consistency_met": sum(bool(r.get("consistency_prediction")) for r in arms["main"].values())}
@@ -784,7 +825,11 @@ def report(run_dirs: list) -> dict:
               f"prediction met in {c['consistency_met']} of {c['main_runs']}")
         print(f"**Test 4: {c['test4']}**" + (" (the oracle below its line: main says nothing about use)"
                                              if c["test4"] == "not read" else ""))
-        if c["main_wf"] != ["default"]:
+        if c["main_attn"] == ["qknorm"]:
+            print(f"**Over main's seeds ({c['main_runs']}):** the gradient norm on W_q above {MIN_GRAD_Q} through step "
+                  f"{COLLAPSE_BY} in {c['main_grad_ok']}, the probe for K on o' above {PROBE_LINE} by step {QK_PROBE_BY} "
+                  f"in {c['main_probe_by']}")
+        elif c["main_wf"] != ["default"]:
             print(f"**In main's passing seeds ({c['main_passed']}):** no collapse through step {COLLAPSE_BY} in "
                   f"{c['main_passing_no_collapse']}, the probe for K on o' above {PROBE_LINE} by then in "
                   f"{c['main_passing_probe_by']}")

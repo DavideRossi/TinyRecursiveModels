@@ -3970,7 +3970,9 @@ def test_lock_use_parts():
     same for every key; with g = 0, o' = o; gradients reach every piece, K through each path, never the walker;
     the attention statistics (by token, entropy, logit scale) on hand-set weights; fallback (i)'s one layer: its
     query from o', O never attended, e_D only the residual base, the shuffle, the sweep and the gradients as
-    above; the third attempt's W_f scaling (the update at o's RMS); the linear probe on hand-made data; the
+    above; the third attempt's W_f scaling (the update at o's RMS); the fourth attempt's QK-norm (the logits
+    TAU * cos, bounded, the block's by hand; the block's and the feedback head's attention unchanged by scaling
+    W_q, W_k, unlike the dot product; gradients reach every piece; the oracle refused); the linear probe on hand-made data; the
     collapse measures on hand-set rows; main learns a fixed batch."""
     from looped_lm.extrap import exclusion as ex
     from looped_lm.extrap import lock_use as lu
@@ -4134,6 +4136,39 @@ def test_lock_use_parts():
         info = lu.wf_scale(model, hw, bt, n, iso, nt, False, E)
         assert torch.allclose(hw.w_f.weight, w0 * info["factor"]) and info["factor"] > 1
         assert abs(info["rms_update_after"] / info["rms_o"] - 1) < 1e-4
+        # the fourth attempt: QK-norm, the logits TAU * cos(q, k) in the block and the feedback head (main only)
+        torch.manual_seed(0)
+        hq = lu.new_heads(model, "main", layers=1, attn="qknorm")
+        rq = lu.forward(model, hq, bt, n, iso, nt, False, E, force_visit=True)
+        lockq = lu.lock_of(rq["table"], rq["header"], bt["sigma"], bt["listing"])
+        with torch.no_grad():
+            sq = hq.n_s[0](torch.cat([rq["o2"][:, None], lockq], 1))
+            want = lu.TAU * torch.nn.functional.cosine_similarity(hq.b_k[0](sq), hq.b_q[0](hq.n_x[0](rq["o2"]))[:, None], -1)
+            assert torch.allclose(rq["z1"][:, 1:], want[:, 1:], atol=1e-5) and torch.isinf(rq["z1"][:, 0]).all()
+            assert float(rq["z1"][:, 1:].abs().max()) <= lu.TAU + 1e-5
+            zr = hq.logits(100 * torch.randn(3, 5, hq.w_o.in_features), 100 * torch.randn(3, hq.w_o.in_features))
+            assert float(zr.abs().max()) <= lu.TAU + 1e-5 and float(zr.abs().max()) > 0
+            for mod, x in ((hq.b_q[0], 10.0), (hq.b_k[0], 7.0), (hq.fb_q, 10.0), (hq.fb_k, 3.0)):
+                mod.weight.mul_(x)
+        rq2 = lu.forward(model, hq, bt, n, iso, nt, False, E, force_visit=True)
+        assert torch.allclose(rq2["f"], rq["f"], atol=1e-5) and torch.allclose(rq2["a1"], rq["a1"], atol=1e-5)  # scale-free
+        torch.manual_seed(0)
+        hd = lu.new_heads(model, "main", layers=1)
+        rd = lu.forward(model, hd, bt, n, iso, nt, False, E, force_visit=True)
+        with torch.no_grad():
+            hd.b_q[0].weight.mul_(10.0)
+            hd.fb_q.weight.mul_(10.0)
+        rd2 = lu.forward(model, hd, bt, n, iso, nt, False, E, force_visit=True)
+        assert not torch.allclose(rd2["f"], rd["f"], atol=1e-5) and not torch.allclose(rd2["a1"], rd["a1"], atol=1e-5)
+        hq.zero_grad()
+        lu.decision_loss(lu.forward(model, hq, bt, n, iso, nt, False, E, force_visit=True), bt).backward()
+        for nm, p in hq.named_parameters():
+            assert p.grad is not None and float(p.grad.abs().sum()) > 0, ("qknorm", nm)
+        try:
+            lu.new_heads(model, "oracle", layers=1, attn="qknorm")
+            raise AssertionError("the oracle took qknorm")
+        except ValueError:
+            pass
         # the linear probe: separable labels near 1, unrelated features near chance, too few samples None
         g = torch.Generator().manual_seed(3)
         y = torch.randint(0, 4, (400,), generator=g)
@@ -4169,7 +4204,8 @@ def test_lock_use_training_and_report():
     """Stage E's runs: training writes the config, the metrics, the checkpoint and the result (per w, per (w, j),
     the sweep, consistency, the attention by token, the loss split, accuracy per key, the first check at 0.98);
     the gradient norms on W_q and W_k in the training rows; a one-layer run; a third-attempt run (W_f's factor in
-    config.json and the result, the collapse measures, the probes at each check); resume after an interruption; the
+    config.json and the result, the collapse measures, the probes at each check); a fourth-attempt run (QK-norm:
+    the counts over main's seeds, the probe by step 2,000); resume after an interruption; the
     bench; the report with the oracle's precondition (and how many reached 0.98 by step 2,000) and test 4, read
     only if the oracle holds 3 of 3, refusing to mix attempts; the checks; refusals."""
     import contextlib
@@ -4187,6 +4223,7 @@ def test_lock_use_training_and_report():
             bench = lu.train(lu.LockUseConfig(run_name="", bench_steps=2, arm="main", **kw))
             r3 = lu.train(lu.LockUseConfig(run_name="o1", arm="oracle", layers=1, **kw))
             r4 = lu.train(lu.LockUseConfig(run_name="w1", arm="main", layers=1, wf_init="o_rms", **kw))
+            r5 = lu.train(lu.LockUseConfig(run_name="q1", arm="main", layers=1, wf_init="o_rms", attn="qknorm", **kw))
         assert "resumed" in out.getvalue() and bench["step_ms"] > 0 and r2["end_step"] == 4
         for r, line in ((r1, "0.9"), (r2, "0.98")):
             s = r["score"]
@@ -4207,6 +4244,11 @@ def test_lock_use_training_and_report():
         with open(os.path.join(d, "w1", "config.json")) as f:
             assert json.load(f)["wf_scale"] == r4["wf_scale"]
         assert {"min_entropy", "min_grad_q", "no_collapse", "first_probe_above", "probe_by"} <= set(r4["collapse"])
+        assert r4["attn"] == "dot" and r4["collapse"]["probe_by_step"] == 1000
+        assert r5["attn"] == "qknorm" and r5["collapse"]["probe_by_step"] == 2000 and "grad_ok" in r5["collapse"]
+        assert r5["wf_scale"]["factor"] > 1 and r5["num_params"] == r4["num_params"]
+        with open(os.path.join(d, "q1", "config.json")) as f:
+            assert json.load(f)["lock_use"]["attn"] == "qknorm"
         with open(os.path.join(d, "o1", "metrics.jsonl")) as f:
             pr = [json.loads(line)["check"]["probes"] for line in f if '"check"' in line]
         assert len(pr) == 2 and all(set(x) == {"o2", "f"} and x["f"] is None for x in pr)   # the oracle has no f
@@ -4228,7 +4270,11 @@ def test_lock_use_training_and_report():
             lu.report([os.path.join(d, "o1")])
             lu.main(["--checks", os.path.join(d, "o1")])
             lu.report([os.path.join(d, "o1"), os.path.join(d, "w1")])        # fallback (i)'s oracle, the third main
+            lu.report([os.path.join(d, "o1"), os.path.join(d, "q1")])        # ... the fourth
         s = out.getvalue()
+        for want in ("QK-norm (TAU 5)", "Over main's seeds (1):** the gradient norm on W_q above 0.0001 through step "
+                     "1000 in", "by step 2000 in", "(by step 2000: "):
+            assert want in s, want
         for want in ("The oracle (the precondition", "Test 4:", "over the sweep", "consistency", "layer 2, on the "
                      "correct entry: K", "layer 1: on O", "no result.json", "each check", "last on K", "by key k*",
                      "the layer (query from o', over the lock), on the correct entry", "logit scale", "grad W_q",
@@ -4259,8 +4305,24 @@ def test_lock_use_training_and_report():
             raise AssertionError("mixed the W_f initializations")
         except ValueError:
             pass
+        qkm = [dict(fake("main", k, ("pass", "fail", "fail")[k]), wf_init="o_rms", attn="qknorm",
+                    collapse={"grad_ok": k < 2, "probe_by": k == 1}) for k in range(3)]
+        c = lu.compare(qkm + [fake("oracle", k, "pass") for k in range(3)])
+        assert c["main_grad_ok"] == 2 and c["main_probe_by"] == 1 and c["main_attn"] == ["qknorm"]
+        try:
+            lu.compare(wfm[:2] + qkm[2:])
+            raise AssertionError("mixed the attention")
+        except ValueError:
+            pass
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                lu.report([os.path.join(d, x) for x in ("w1", "q1")])
+            raise AssertionError("mixed the third and the fourth attempt")
+        except ValueError:
+            pass
         for bad in (dict(arm="pooling"), dict(score_seed=12345), dict(steps=5), dict(walker=""), dict(layers=3),
-                    dict(wf_init="x"), dict(arm="oracle", wf_init="o_rms")):
+                    dict(wf_init="x"), dict(arm="oracle", wf_init="o_rms"), dict(attn="x"),
+                    dict(arm="oracle", attn="qknorm")):
             try:
                 lu.LockUseConfig(**dict(kw, run_name="x", **bad)).validate()
                 raise AssertionError(f"accepted {bad}")
@@ -4270,6 +4332,7 @@ def test_lock_use_training_and_report():
         assert a.arm == "oracle" and a.steps == 10000 and a.score_seed == 90123 and a.layers == 1
         assert lu.parse_args(["--walker", wd]).layers == 2 and lu.parse_args(["--walker", wd]).wf_init == "default"
         assert lu.parse_args(["--walker", wd, "--wf_init", "o_rms"]).wf_init == "o_rms"
+        assert lu.parse_args(["--walker", wd]).attn == "dot" and lu.parse_args(["--walker", wd, "--attn", "qknorm"]).attn == "qknorm"
 
 
 if __name__ == "__main__":

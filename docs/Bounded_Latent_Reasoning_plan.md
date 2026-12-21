@@ -213,6 +213,30 @@
   - **Added logging, detached from training:** at every check, a linear probe for K on o′ and the same probe on f (4-way logistic regression with a small L2 penalty, fit on half the check's visited samples and scored on the other half).
   - **Predictions, set before results:** main passes in ≥ 2 of 3, with consistency near 24/24; in the passing seeds, no collapse (the attention entropy above 1 and the gradient norm reaching W_q above 1e-4 through step 1,000), and the probe for K on o′ above 0.9 by step 1,000.
   - **Next steps, set now:** if main still collapses, cap the attention logits (a soft cap) with the same W_f initialization. If that also fails, the auxiliary arm decoding K from o′, counted as a training benefit only.
+- **The third attempt, as produced: main passes in 0 of 3, at chance; all four predictions are missed.**
+  - **Main:** 0.250 / 0.251 / 0.250 over the sweep (s0 / s1 / s2), consistency median 6 of 24, 0.237–0.263 for every key. The four predictions: main passes in ≥ 2 of 3 (0 of 3); consistency near 24/24 (6 of 24); no collapse through step 1,000 (collapse in every seed, so in no passing seed); the probe for K on o′ above 0.9 by step 1,000 (never above 0.9 in any seed).
+  - **The walks were fine:** visit rate 0.996–0.998, the ceiling 0.992–0.998.
+  - **The W_f factors** (from the step-0 batch): 22.9 / 79.5 / 26.6. rms(o) is 0.62 / 2.01 / 0.74; the update's RMS was 0.027 / 0.025 / 0.028 before the scaling and equal to rms(o) after. W_f's default draw had left the update at 1/23 to 1/80 of o.
+  - **The collapse timeline, as in fallback (i):**
+    - the gradient norm reaching W_q: 3.4e-3 / 2.6e-3 / 4.6e-3 at step 100; 1.1e-4 / 2.1e-4 / 2.1e-6 at step 300; the lowest through step 1,000 3.9e-9 / 1.2e-18 / 9.8e-8, with brief returns to 1e-4–8e-4 (s0 at step 700; s2 at steps 400, 600 and 1,000; s1 at steps 6,000 and 9,000);
+    - the attention entropy at most 0.002 at the first check (step 500) and at most 0.006 at every check, against 2.565 for uniform;
+    - the logit scale 10.8 / 30.8 / 5.7 at step 500, at most 10.8 / 69.1 / 18.1 over the checks, 5.7 / 55.4 / 8.9 at the end;
+    - all the mass on one position per sample, always of one token type, on the correct entry in about a quarter of the samples: a K token (s0), an e token (s1), an arrow (s2; a K token at step 500); the loss at ln 4 throughout.
+  - **The probes for K** (half the check's visited samples fit, half scored; chance 0.25):
+    - on o′: 0.688 / 0.255 / 0.819 at step 500, 0.634 / 0.262 / 0.267 at step 1,000, 0.801 / 0.250 / 0.240 at the end; the highest 0.801 (s0, the end), 0.361 (s1, step 4,000), 0.819 (s2, step 500);
+    - on f: 0.693 / 0.258 / 0.849 at step 500, 0.838 / 0.253 / 0.237 at the end.
+  - **f loses the key in s1 and s2:**
+    - s2: 0.849 at step 500, 0.237 at step 1,000 and exactly 0.237 at every later check, as if f no longer varies with K;
+    - s1: up to 0.535 at step 4,000, then 0.253 at step 4,500, the check where the logit scale jumps from 13.9 to 37.7; about 0.25 after that;
+    - s0, for comparison: f's probe rises slowly from 0.63 to 0.84 while the accuracy stays at chance.
+  - **The reading from fallback (i) isn't supported.** The update at o's RMS didn't prevent the collapse, which came by step 300–500 as before while o′ carried the key at 0.69 (s0) and 0.82 (s2). The caveat: o′ never reached the predicted 0.9, so this isn't a clean refutation.
+  - **The reading now, untested:** early on, the gradient reaching W_q and W_k is mostly noise. Adam's steps have a fixed size whatever the gradient's consistency, so they grow the logits (logit scales of 6–69 at the checks) while the loss stays flat at ln 4. The softmax saturates on some position, and after that the gradient dies. The oracle escapes because its gradient is consistent from step 0: its key sits at o's full RMS in every sample.
+- **The fourth attempt: QK-norm,** the pre-set next step (a cap on the attention logits) in this form. Main only: the oracle doesn't use the merge, and fallback (i)'s oracle runs (3 of 3) stand.
+  - **The change:** in the block and in the feedback head, q and k are scaled to unit length, and the logits are τ·cos(q, k) with τ fixed at 5, in place of q·k/√W. No logit leaves [−5, 5]: over the 13 lock positions, one position can still take up to 1 / (1 + 12 e^−10) ≈ 0.9995 of the mass, but the logits can't run away. No parameters are added (main 724,736).
+  - **Why not a tanh soft cap:** c·tanh(z/c) loses its slope once the raw logits run away, which is the same dead end as the saturated softmax.
+  - **Unchanged:** the W_f initialization at o's RMS (computed with QK-norm in place), fallback (i)'s one-layer block, the seeds (0, 1, 2), 10,000 steps, the criteria and the scoring, both probes. The logged logit scale is now the std of τ·cos.
+  - **Predictions, set before results:** main passes in ≥ 2 of 3, with consistency near 24/24; the gradient norm reaching W_q stays above 1e-4 through step 1,000; the probe for K on o′ is above 0.9 by step 2,000. The last two are counted over main's three seeds.
+  - **The stopping rule:** if this attempt fails, the auxiliary arm decoding K from o′ (counted as a training benefit only). If that also fails, stage E stops and is written up as: the lock can be read when the key is clean (the oracle, 3 of 3), but retention and use didn't train together in this setup.
 
 ## Evaluation
 
@@ -261,7 +285,7 @@
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
-5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale.
+5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. If it fails, the auxiliary arm; if that also fails, stage E stops (the stopping rule in stage E).
 
 A few GPU-hours in total; CC's plan check should firm this up.
 
