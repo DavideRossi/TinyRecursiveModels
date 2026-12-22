@@ -64,12 +64,13 @@ def node_embeddings(model) -> torch.Tensor:
     return model.embed.weight.detach().float()[FIRST_NODE:FIRST_NODE + NODE_POOL]
 
 
-def terms_of(heads, o2: torch.Tensor, lock: torch.Tensor, prompt: torch.Tensor = None) -> tuple:
+def terms_of(heads, o2: torch.Tensor, lock: torch.Tensor, prompt: torch.Tensor = None,
+             prompt_valid: torch.Tensor = None) -> tuple:
     """(the terms [B, 2 + LOCK (+ 1), W]: (W_o (g * c_t)) / r for the residual e_D, O, "lock:", the lock's tokens and
     (stage E4, prompt [B, P, W] given) the prompt's positions summed into one term (each position's terms summed over
     the layers), summing to the decision vector W_o norm(x); the last layer's attention [B, 1 + LOCK (+ P)]; x [B, W];
     per layer its total term [B, layers, W])."""
-    x, attn, _ = heads.block(o2, lock, prompt=prompt)
+    x, attn, _ = heads.block(o2, lock, prompt=prompt, prompt_valid=prompt_valid)
     s_all = torch.cat([o2.float()[:, None], lock.float()] + ([] if prompt is None else [prompt.float()]), 1)
     per = [a[..., None] * heads.b_v[li](heads.n_s[li](s_all)) for li, a in enumerate(attn)]   # [B, 1 + LOCK (+ P), W]
     rinv = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + heads.o_norm.eps)  # [B, 1]
@@ -182,7 +183,8 @@ def mech_batch(model, heads, bt: dict, n: int, isolate, num_targets: int, amp: b
         sigmas = [torch.tensor(m, device=lab.device).expand(len(lab), -1) for m in MAPPINGS]
     for sig in sigmas:
         cstar = (sig == bt["kstar"][:, None]).float().argmax(1)
-        terms, a, x, lt = terms_of(heads, r["o2"], lock_of(r["table"], r["header"], sig, bt["listing"]), r.get("prompt"))
+        terms, a, x, lt = terms_of(heads, r["o2"], lock_of(r["table"], r["header"], sig, bt["listing"]), r.get("prompt"),
+                                   r.get("prompt_valid"))
         q = terms.sum(1)
         scores = q @ E_nodes.T / sq                                               # [B, NODE_POOL]
         u = unit_stats(scores, bt["exits"], cstar, in_tok, walk)

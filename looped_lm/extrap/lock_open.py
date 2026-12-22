@@ -157,7 +157,8 @@ def open_sweep(heads, r: dict, bt: dict, E_nodes: torch.Tensor) -> tuple:
     out, four = [], []
     for m in MAPPINGS:
         s = torch.tensor(m, device=r["o2"].device).expand(len(r["o2"]), -1)
-        x2, _, _ = heads.block(r["o2"], lock_of(r["table"], r["header"], s, bt["listing"]), prompt=r.get("prompt"))
+        x2, _, _ = heads.block(r["o2"], lock_of(r["table"], r["header"], s, bt["listing"]), prompt=r.get("prompt"),
+                               prompt_valid=r.get("prompt_valid"))
         lo = open_logits(heads, x2, E_nodes)
         out.append(implied_keys(lo.argmax(-1), bt["exits"], s))
         four.append(s.gather(1, lo.gather(1, ex).argmax(-1)[:, None])[:, 0])
@@ -197,13 +198,18 @@ def donor_keys(kstar: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
     return (kstar + 1 + torch.randint(0, EXITS - 1, kstar.shape, generator=gen).to(kstar.device)) % EXITS
 
 
+def donor_exit(bt: dict, kd: torch.Tensor) -> torch.Tensor:
+    """[B]: the exit (an index among the node names) whose key under the sample's mapping is the donor's kd."""
+    return bt["exits"].gather(1, (bt["sigma"] == kd[:, None]).float().argmax(1)[:, None])[:, 0] - FIRST_NODE
+
+
 def swap_decisions(heads, r: dict, o2_donor: torch.Tensor, E_nodes: torch.Tensor) -> dict:
     """{swap: [B] the open-vocabulary decision (an index among the node names) with the donor's o' in the swap's
     layers and the sample's own elsewhere}, the lock the sample's own (r["lock"])."""
     out = {}
     for name, (l1, l2) in SWAPS.items():
         o2l = [o2_donor if use else r["o2"] for use in (l1, l2)][:heads.layers]
-        x2, _, _ = heads.block(r["o2"], r["lock"], o2_layers=o2l, prompt=r.get("prompt"))
+        x2, _, _ = heads.block(r["o2"], r["lock"], o2_layers=o2l, prompt=r.get("prompt"), prompt_valid=r.get("prompt_valid"))
         out[name] = open_logits(heads, x2, E_nodes).argmax(-1)
     return out
 
@@ -244,7 +250,7 @@ def evaluate_set(model, heads, batch: dict, n: int, isolate, num_targets: int, a
         if full and heads.layers == 2:
             kd = donor_keys(bt["kstar"], gen)
             rd = forward(model, heads, {**bt, "kstar": kd}, n, isolate, num_targets, amp, edges)
-            follow_node = bt["exits"].gather(1, (bt["sigma"] == kd[:, None]).float().argmax(1)[:, None])[:, 0] - FIRST_NODE
+            follow_node = donor_exit(bt, kd)
             for name, dec in swap_decisions(heads, r, rd["o2"], E_nodes).items():
                 row[f"swap_{name}_follow"] = (dec == follow_node).float()
                 row[f"swap_{name}_same"] = (dec == top).float()
@@ -336,8 +342,9 @@ def stalled(p: dict) -> bool:
 
 # ---------------------------------------------------------------- training
 
-def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
-    """Train (or resume) a run; returns result.json's content. stop_after: save and return at this step (tests)."""
+def train(cfg: LockOpenConfig, stop_after: int = None, after_step=None) -> dict:
+    """Train (or resume) a run; returns result.json's content. stop_after: save and return at this step (tests,
+    lock_split.py). after_step: called as after_step(step, model, heads) after every optimizer step (lock_split.py)."""
     cfg.validate()
     bench = cfg.bench_steps > 0
     result_path = os.path.join(cfg.run_dir, "result.json")
@@ -452,6 +459,8 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
                   flush=True)
         if step % cfg.ckpt_interval == 0:
             save()
+        if after_step is not None:
+            after_step(step, model, heads)
         if stop_after is not None and step >= stop_after and step < total:
             save()
             return {"interrupted_at": step}

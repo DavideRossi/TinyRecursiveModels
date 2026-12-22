@@ -191,6 +191,8 @@ extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retent
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
 extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; --wf_init o_rms (the third attempt): W_f at o's scale, with probes for K on o′ and f at each check; --attn qknorm (the fourth attempt): logits 5·cos(q, k) in the block and the feedback head; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
 extrap/lock_mech.py     stage E's mechanism check (no training): the one-layer models' decision scored against every node name over the 24-mapping sweep, z-scores by node group against the absent nodes, the exact decomposition of each exit's score by attended position, and the readings (retrieval, elimination, hybrid, neither): python -m looped_lm.extrap.lock_mech
+extrap/lock_expand.py   stage E4's diagnosis, context expansion (no training): E3 checkpoints in the full-context block with a nested random subset of the prompt attended (0 to 495 positions); per size the accuracy over the sweep, layer 1's mass on O, the swaps; the reading: python -m looped_lm.extrap.lock_expand
+extrap/lock_split.py    stage E4's diagnosis, the gradient split: E4's and E3's oracles rerun to step 200; the loss split into -log P(any exit) and -log P(correct | any exit), each term's gradient on layer 1's logit for O; the reading: python -m looped_lm.extrap.lock_split
 extrap/lock_keys.py     stage E3's key check (no training): K1–K4's cosine similarities, the confusion matrix of implied keys over the sweep, per-key probes on o′ and f with their confusion matrices, layer 1's attention on O and on lock: by key, and the readings (where the key merged; whether a layer-1 split encodes the key): python -m looped_lm.extrap.lock_keys
 extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline); --context full (stage E4): the block also over the prompt's iteration-1 states, layer 1's and layer 2's mass on the prompt and on the exits' tokens there, the feedback head's mass on the keyed step by key, the comparison with E3: python -m looped_lm.extrap.lock_open
 slurm/extrap.sbatch
@@ -5496,6 +5498,44 @@ per w):
     at the 3 + 1 value. It is a different run from E3 main s0, so it shows the mechanism exists, not that
     it is E3 s0's.
 
+### Diagnosis: context expansion and the gradient split (built)
+
+Set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E4's diagnosis). Two measurements before any new
+training.
+
+1. **Context expansion (`lock_expand.py`, no training).** The passing E3 checkpoints (main s1 and s2,
+   oracles s0–s2), loaded unchanged into the full-context block. Both layers attend to O, the lock
+   and a nested random subset of the prompt's positions (per sample, the first k of a permutation drawn
+   once), k = 0, 16, 64, 256, 495; k = 0 is E3's computation and reproduces its recorded score. On the
+   scoring set (seed 90123), per size: open-vocabulary accuracy over the sweep, layer 1's mass on O, on
+   the lock and on the prompt, layer 2's on the prompt, and the layer-1 / layer-2 swaps with E3's exact
+   donors.
+   - **The reading, set before results:** an established reader handles the distractors if, at 495,
+     accuracy is ≥ 0.90 and the layer-1 swap is followed in ≥ 0.9.
+2. **The gradient split (`lock_split.py`).** E4's and E3's oracles (seeds 0–2) rerun from their own
+   configs for the first 200 steps (in `OUT/runs/`, the regular checks off). After steps 10, 25, 50, 100
+   and 200, on the checks' set (seed 12345, 1,000 per w), the loss is split into A = −log P(any exit)
+   and B = −log P(correct exit | any exit). Per sample, each term's gradient on layer 1's attention
+   logit for O (positive: descent lowers O's score): its batch mean, std and share above 0; with layer
+   1's mass on O and on the lock, and the mass on O the original run logged at the same check (a
+   reproduction check).
+   - **The reading, set before results:** the competition hypothesis is supported if, in E4, A's
+     gradient lowers O's score (a positive batch mean) and outweighs B's (a larger batch mean in size)
+     at each of steps 10, 25, 50 and 100, while in E3 B's is the larger at each of them; in 3 of 3 runs
+     of each stage.
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrE4_expand --time=01:00:00 slurm/extrap.sbatch lock_expand \
+    --runs checkpoints/extrap/blrE3_main_s1 checkpoints/extrap/blrE3_main_s2 checkpoints/extrap/blrE3_oracle_s0 \
+    checkpoints/extrap/blrE3_oracle_s1 checkpoints/extrap/blrE3_oracle_s2 --out checkpoints/extrap/blrE4_expand
+sbatch -p "${PART:-l40s}" -J extrap_blrE4_split --time=01:00:00 slurm/extrap.sbatch lock_split \
+    --runs checkpoints/extrap/blrE4_oracle_s0 checkpoints/extrap/blrE4_oracle_s1 checkpoints/extrap/blrE4_oracle_s2 \
+    checkpoints/extrap/blrE3_oracle_s0 checkpoints/extrap/blrE3_oracle_s1 checkpoints/extrap/blrE3_oracle_s2 \
+    --out checkpoints/extrap/blrE4_split
+python -m looped_lm.extrap.lock_expand --report checkpoints/extrap/blrE4_expand
+python -m looped_lm.extrap.lock_split --report checkpoints/extrap/blrE4_split
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -6075,4 +6115,10 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     step and its per-key summary; the decomposition with the prompt's term sums to the decision vector
     and, in z units, to the correct and wrong exits' z; the sweep and the swap code with the prompt (the
     prompt doesn't depend on the key); runs, the report against an E3 baseline, the checks; prediction
-    4's lock line in compare; refusals (the full context with one layer).
+    4's lock line in compare; refusals (the full context with one layer);
+  - stage E4's diagnosis: the nested masks; forward's prompt mask is the block's, and the sweep and the
+    decomposition keep it; at 0 prompt positions the expansion reproduces the E3 run's recorded score
+    (the sweep, layer 1's mass on O, the swaps); the masses sum to 1; E4 runs refused; the reading. The
+    split: A + B is the loss and the terms' gradients on O's logit add up to the loss's; the rerun
+    reproduces the original runs exactly on CPU (layer 1's mass on O at their logged checks) and refuses
+    an existing checkpoint; the run conditions and the verdict on hand-set values; the reports.

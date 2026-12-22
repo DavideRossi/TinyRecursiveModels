@@ -402,6 +402,12 @@
     - the full context brings back the candidates-without-the-key minimum that E2's open objective had removed;
     - main s0's interlude shows the head finding the keyed step for one key only, at the 3 + 1 accuracy. It is a different run from E3 main s0: it shows the mechanism exists, not that it is E3 s0's.
 
+**Stage E4's diagnosis: two measurements before any new training**
+1. **Context expansion (no training).** The passing E3 checkpoints (main s1 and s2, oracles s0–s2), loaded unchanged into the full-context block (no new parameters). Both layers attend to O, the lock and a nested random subset of the prompt's positions: per sample, a permutation drawn once (a fixed seed), its first k positions attended, k = 0, 16, 64, 256, 495. At k = 0 this is E3's computation, and it must reproduce E3's recorded score. On the scoring set (seed 90123), over the labelled samples, at each size: open-vocabulary accuracy over the sweep, layer 1's mass on O (and on the lock and the prompt), and the layer-1 / layer-2 swaps with exact donors (E3's donors). The walk runs once per batch; only the block is recomputed per size.
+   - **The reading, set before results:** an established reader handles the distractors if, at 495, accuracy is ≥ 0.90 and the layer-1 swap is followed in ≥ 0.9.
+2. **The gradient split.** E4's and E3's oracles (seeds 0–2) rerun from their own configs (same seed, initialization, data stream and schedule) for the first 200 steps; the regular checks are off (they don't touch training). After steps 10, 25, 50, 100 and 200, on the checks' set (seed 12345, 1,000 per w), the loss is split into A = −log P(any exit) and B = −log P(correct exit | any exit), A + B the loss. Per sample, each term's gradient on layer 1's attention logit for O (before the softmax); a positive value means gradient descent lowers O's score. Reported: each gradient's batch mean, std and share above 0; layer 1's mass on O and on the lock; and layer 1's mass on O as the original run logged it at the same check (a reproduction check; GPU runs aren't bit-exact).
+   - **The reading, set before results:** the competition hypothesis is supported if, in E4, A's gradient lowers O's score and outweighs B's at steps 10–100, while in E3 B's dominates. Fixed now: "lowers" is a positive batch-mean gradient; "outweighs" and "dominates" compare the batch means' sizes; each must hold at every one of steps 10, 25, 50 and 100, in 3 of 3 runs of that stage.
+
 ## Evaluation
 
 - **Loop disabled, keys visible:** each marked node shows its key in the prompt (C1 `b3 [e3]`, C2 `b3 [K3]`). Distractor marks carry decoy keys from the same set (in C1, the other exits), so the lookup is non-trivial. Measures whether the task can be solved directly.
@@ -454,6 +460,7 @@
 7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the criterion holds (the oracle 3 of 3, main 2 of 3: s1 and s2), by retrieval with the division of labour predicted; prediction 3 not met.
 8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference. **Done:** s0, neither reading by the rule (a 3 + 1 merge, already in f, the embeddings distinct); s2, the split encodes the key.
 9. **Stage E4 (the revised state in the full context):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the precondition fails (the oracle 1 of 3, s2), main not read (at chance in 3 of 3); the fallback not triggered.
+10. **Stage E4's diagnosis (before any new training):** context expansion on the passing E3 checkpoints (one evaluation job), and the gradient split over the first 200 steps of E4's and E3's oracles (one job).
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

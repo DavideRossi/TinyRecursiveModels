@@ -298,12 +298,14 @@ def lock_of(table: torch.Tensor, header: torch.Tensor, sigma: torch.Tensor, list
 
 def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int, amp: bool, edges: int,
             force_visit: bool = False, mask_keyed: bool = False, gate_off: bool = False, detach: str = None,
-            sigma: torch.Tensor = None, listing: torch.Tensor = None) -> dict:
+            sigma: torch.Tensor = None, listing: torch.Tensor = None, prompt_valid: torch.Tensor = None) -> dict:
     """Walk 1 (no gradient), the arm's o', the lock and the block: {scores [B, 4], choice [B] (a candidate),
     visited, labelled, outcome, node, stop, o, f, o2, a1, a2 [B, 1 + LOCK] (the first and the last layer's
     weights: the same layer with layers 1), z1, z2 (their logits), table, header, cand, x2 (the block's output),
     x1 (D's state after the first layer), lock, prompt (context full: the prompt's iteration-1 core outputs [B, p0 + 1,
-    W], else None), fb_attn (main: the feedback head's weights [B, n + 1], else None)}. Tests:
+    W], else None), prompt_valid (the prompt positions attended, [B, p0 + 1], None: all), fb_attn (main: the feedback
+    head's weights [B, n + 1], else None)}. prompt_valid: with the full context, only these prompt positions are
+    attended (lock_expand.py). Tests:
     force_visit, mask_keyed (the keyed entry left out of the record), gate_off (o' = o), detach ("record": the
     key's gradient through the record cut; "lock": through the lock's tokens), sigma and listing (the lock
     built under these instead of the sample's)."""
@@ -341,13 +343,13 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
     table, header = table.float(), header.float()
     lock = lock_of(table, header, bt["sigma"] if sigma is None else sigma, bt["listing"] if listing is None else listing)
     prompt = keep["context"].float() if getattr(heads, "context", "lock") == "full" else None
-    x2, attn, z, xs = heads.block(o2, lock, return_states=True, prompt=prompt)
+    x2, attn, z, xs = heads.block(o2, lock, return_states=True, prompt=prompt, prompt_valid=prompt_valid)
     cand = model.embed.weight.detach().float()[bt["exits"]]
     scores = heads.decide(x2, cand)
     return {"scores": scores, "choice": scores.argmax(-1), "visited": visited, "labelled": labelled,
             "outcome": out3, "node": node, "stop": stop, "dec": dec, "o": o, "f": f, "o2": o2, "a1": attn[0],
             "a2": attn[-1], "z1": z[0], "z2": z[-1], "table": table, "header": header, "cand": cand, "x2": x2,
-            "x1": xs[0], "lock": lock, "prompt": prompt, "fb_attn": fa}
+            "x1": xs[0], "lock": lock, "prompt": prompt, "prompt_valid": prompt_valid, "fb_attn": fa}
 
 
 def decision_loss(r: dict, bt: dict) -> torch.Tensor:

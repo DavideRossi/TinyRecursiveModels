@@ -4866,6 +4866,129 @@ def test_lock_open_full_context():
         assert set(cc["first_vs_e2"]) == {"oraclefull0", "oraclefull1", "oraclefull2", "mainfull0"} and cc["pred3_met"] == 3
 
 
+def test_lock_e4_diagnosis():
+    """Stage E4's diagnosis. Context expansion: the nested masks; forward's prompt mask is the block's; at 0 prompt
+    positions the expansion reproduces the E3 run's recorded score (the sweep, layer 1's mass on O, the swaps); the
+    masses sum to 1; E4 runs refused; the reading. The gradient split: A + B is the loss, the terms' gradients on O's
+    logit add up to the loss's; the rerun reproduces the original run (layer 1's mass on O at its logged checks); the
+    run conditions and the verdict on hand-set values; the reports."""
+    import contextlib
+    import io
+    from looped_lm.extrap import lock_expand as lx
+    from looped_lm.extrap import lock_mech as lm
+    from looped_lm.extrap import lock_open as lo
+    from looped_lm.extrap import lock_split as ls
+    from looped_lm.extrap import lock_use as lu
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention import MAPPINGS
+    from looped_lm.extrap.retention_data import lock_batch
+    # the nested masks
+    ms = lx.nested_masks(5, 20, (0, 3, 8, 20, 495), torch.Generator().manual_seed(0))
+    assert [int(ms[k][0].sum()) for k in (0, 3, 8, 20, 495)] == [0, 3, 8, 20, 20]
+    assert bool((ms[3] <= ms[8]).all()) and bool((ms[8] <= ms[20]).all()) and not torch.equal(ms[8][0], ms[8][1])
+    assert lx.reading(0.95, 0.92) == "handles the distractors" and lx.reading(0.95, 0.5).startswith("doesn't")
+    assert lx.reading(0.85, 0.95).startswith("doesn't") and lx.reading(None, None).startswith("doesn't")
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = load_walker(wd, "cpu")
+        iso, E, nt = isolation(t), t["edges"], data.num_targets
+        En = lm.node_embeddings(model)
+        bt = lock_batch("eval", 90123, 0, 8, E, nt, stream=1, listing=True)
+        torch.manual_seed(2)
+        hf = lu.new_heads(model, "oracle", layers=2, context="full")
+        hf.eval()
+        with torch.no_grad():
+            m = lx.nested_masks(8, bt["tok"].shape[1], (7,), torch.Generator().manual_seed(1))[7]
+            r = lu.forward(model, hf, bt, n, iso, nt, False, E, force_visit=True, prompt_valid=m)
+            x, a, _ = hf.block(r["o2"], r["lock"], prompt=r["prompt"], prompt_valid=m)
+            assert torch.equal(x, r["x2"]) and float(a[0][:, 1 + lu.LOCK:][~m].abs().max()) == 0
+            assert torch.allclose(a[0][:, 1 + lu.LOCK:].sum(-1), a[0][:, 1 + lu.LOCK:][m].view(8, 7).sum(-1))
+            imp, _ = lo.open_sweep(hf, r, bt, En)                              # the sweep keeps the mask
+            sig = torch.tensor(MAPPINGS[3]).expand(8, -1)
+            x3, _, _ = hf.block(r["o2"], lu.lock_of(r["table"], r["header"], sig, bt["listing"]), prompt=r["prompt"],
+                                prompt_valid=m)
+            assert torch.equal(imp[:, 3], lo.implied_keys(lo.open_logits(hf, x3, En).argmax(-1), bt["exits"], sig))
+            terms, _, xx, _ = lm.terms_of(hf, r["o2"], r["lock"], r["prompt"], m)
+            assert torch.allclose(xx, r["x2"]) and torch.allclose(terms.sum(1), hf.w_o(hf.o_norm(xx)), atol=1e-5, rtol=1e-4)
+        # tiny runs: an E3 oracle (expansion and split), an E4 oracle (split)
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, dense_until=2, dense_interval=2, check_samples=3,
+                  score_samples=3, log_interval=1, ckpt_interval=100, num_workers=0, device="cpu", batch_size=4,
+                  warmup_steps=2, eval_bs=8, layers=2, early_checks="1")
+        with contextlib.redirect_stdout(io.StringIO()):
+            r3 = lo.train(lo.LockOpenConfig(run_name="e3o", arm="oracle", **kw))
+            lo.train(lo.LockOpenConfig(run_name="e4o", arm="oracle", context="full", **kw))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = lx.evaluate([os.path.join(d, "e3o")], os.path.join(d, "expand"), "cpu", 3, 90123, 8, sizes=(0, 5, 495))
+            lx.main(["--report", os.path.join(d, "expand")])
+        rx = res["runs"][0]
+        b0, p3 = rx["by_size"]["0"], r3["score"]["pooled"]
+        for k in ("sweep", "l1_o", "swap_layer1_follow", "swap_layer1_same", "swap_layer2_follow", "swap_layer2_same"):
+            assert abs(b0[k] - p3[k]) < 1e-6, k                                # 0 prompt positions: E3's score
+        assert b0["l1_prompt"] == 0 and rx["by_size"]["495"]["l1_prompt"] > 0 and rx["prompt_len"] == bt["tok"].shape[1]
+        for k in ("0", "5", "495"):
+            bb = rx["by_size"][k]
+            assert abs(bb["l1_o"] + bb["l1_lock"] + bb["l1_prompt"] - 1) < 1e-5
+        assert rx["by_size"]["5"]["l1_prompt"] < rx["by_size"]["495"]["l1_prompt"]
+        for want in ("context expansion", "| e3o | 495 |", "Handles the distractors:"):
+            assert want in out.getvalue(), want
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                lx.evaluate([os.path.join(d, "e4o")], os.path.join(d, "x"), "cpu", 3, 90123, 8)
+            raise AssertionError("expanded an E4 run")
+        except ValueError:
+            pass
+        # the gradient split: the terms and their gradients add up
+        torch.manual_seed(3)
+        h = lu.new_heads(model, "oracle", layers=2, context="full")
+        with torch.enable_grad():
+            r = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+            logits = lo.open_logits(h, r["x2"], En)
+            A, B = ls.split_terms(logits, bt)
+            ce = torch.nn.functional.cross_entropy(logits, lo.gold_of(bt), reduction="none")
+            assert torch.allclose(A + B, ce, atol=1e-5) and bool((A >= 0).all()) and bool((B >= 0).all())
+            ga = torch.autograd.grad(A.sum(), r["z1"], retain_graph=True)[0][:, 0]
+            gb = torch.autograd.grad(B.sum(), r["z1"], retain_graph=True)[0][:, 0]
+            gc = torch.autograd.grad(ce.sum(), r["z1"])[0][:, 0]
+            assert torch.allclose(ga + gb, gc, atol=1e-6) and float(ga.abs().max()) > 0
+        # the rerun reproduces the original runs (CPU: exactly) and leaves them untouched
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = ls.evaluate([os.path.join(d, "e4o"), os.path.join(d, "e3o")], os.path.join(d, "split"), "cpu", 3, 8,
+                              steps=(1, 2))
+            ls.main(["--report", os.path.join(d, "split")])
+        for rr in res["runs"]:
+            assert set(rr["by_step"]) == {"1", "2"} and rr["context"] == ("full" if rr["run"] == "e4o" else "lock")
+            for s_ in ("1", "2"):
+                assert abs(rr["by_step"][s_]["l1_o"] - rr["original_l1_o"][s_]) < 1e-5, (rr["run"], s_)
+            b = rr["by_step"]["2"]
+            assert b["n"] == 12 and b["gA"]["mean"] is not None and 0 <= b["gA"]["above0"] <= 1
+        assert res["runs"][0]["by_step"]["2"]["l1_prompt"] > 0 and res["runs"][1]["by_step"]["2"]["l1_prompt"] == 0
+        assert os.path.exists(os.path.join(d, "e4o", "result.json"))                  # the original run untouched
+        for want in ("the gradient split", "| e4o | 1 |", "The competition hypothesis:"):
+            assert want in out.getvalue(), want
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ls.evaluate([os.path.join(d, "e3o")], os.path.join(d, "split"), "cpu", 3, 8, steps=(1, 2))
+            raise AssertionError("reran over an existing checkpoint")
+        except SystemExit:
+            pass
+    # the run conditions and the verdict on hand-set values
+    st = lambda ga, gb: {"gA": {"mean": ga}, "gB": {"mean": gb}}  # noqa: E731
+    yes4 = {str(s_): st(2e-3, -1e-3) for s_ in ls.READ_STEPS}
+    assert ls.run_condition("full", yes4)["all"] and not ls.run_condition("lock", yes4)["all"]
+    no4 = dict(yes4, **{"50": st(-2e-3, 1e-3)})                                # A's gradient raises O's score
+    assert not ls.run_condition("full", no4)["all"] and ls.run_condition("full", no4)["per_step"]["50"] is False
+    small = dict(yes4, **{"25": st(1e-3, -2e-3)})
+    assert not ls.run_condition("full", small)["all"]
+    yes3 = {str(s_): st(1e-4, -1e-3) for s_ in ls.READ_STEPS}
+    assert ls.run_condition("lock", yes3)["all"]
+    fake = lambda ctx, ok: {"context": ctx, "condition": {"all": ok}}  # noqa: E731
+    assert ls.verdict([fake("full", True)] * 3 + [fake("lock", True)] * 3) == ls.SUPPORTED
+    assert ls.verdict([fake("full", True)] * 3 + [fake("lock", True)] * 2 + [fake("lock", False)]) == ls.NOT_SUPPORTED
+    assert ls.verdict([fake("full", True)] * 3) == ls.NOT_SUPPORTED
+
+
 def test_lock_keys():
     """Stage E3's key check (no training): the pairings and readings on hand-set matrices; the sweep's confusion
     matrix by k* with the invalid column; the probe's confusion matrix agrees with its accuracy; layer 1 by key; runs
