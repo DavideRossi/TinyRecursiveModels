@@ -143,6 +143,9 @@ four nodes; S-TF snapped and chain of thought):
   **test 4 holds**, main 2 of 3 (s0 reads the correct entry's exit; s2 ends on the oracles' elimination
   pattern; s1 saturates inside the cap). Reading the lock is easy when the key is clean; retaining and
   using the key together, from the use signal alone, trained in 2 of 3 seeds, only with capped attention.
+  A mechanism check (no training) shows two algorithms, as predicted: main s0 and oracle s1 retrieve
+  the correct exit (z 6.6–6.8, top-1 among all 2,048 node names in every unit); main s2 and oracles s0
+  and s2 eliminate (each attended wrong exit pushed down to z −3.7 to −4.0, the correct exit at z ≈ 0).
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4971,7 +4974,7 @@ alongside, 3 of 3):
   attention, after three failed attempts.
 - **The stopping rule is not triggered:** this attempt passed.
 
-### Mechanism check: retrieval or elimination? (no training; built, result pending)
+### Mechanism check: retrieval or elimination? (no training; two algorithms: main s0 and oracle s1 retrieve, main s2 and oracles s0, s2 eliminate)
 
 Did the passing models learn different algorithms for reading the lock? Main s0 puts 0.946 of its
 attention on the correct exit's token; main s2 puts 0.004 there and 0.764 on the other three exits.
@@ -5016,6 +5019,59 @@ sbatch -p "${PART:-l40s}" -J extrap_blrE_mech --time=01:00:00 slurm/extrap.sbatc
     --out checkpoints/extrap/blrE_mech
 python -m looped_lm.extrap.lock_mech --report checkpoints/extrap/blrE_mech
 ```
+
+#### Result
+
+As produced (`--report`; 191,184–192,000 units per model, the labelled samples × 24 mappings; median
+[q1, q3] over units, z against the absent node names):
+
+| run | sweep accuracy | rank of the correct exit (of 2,048) | full-vocab top-1 | z correct | z wrong exits | z walk and query | z other graph nodes | reading (predicted) |
+|---|---|---|---|---|---|---|---|---|
+| main s0 | 1.000 | 1 [1, 1] | 1.000 | **6.61** [6.47, 6.76] | 0.01 [−0.39, 0.40] | 0.01 [−0.32, 0.33] | −0.00 [−0.06, 0.06] | **positive retrieval** (met) |
+| oracle s1 | 1.000 | 1 [1, 1] | 1.000 | **6.77** [6.66, 6.90] | 0.01 [−0.38, 0.40] | −0.00 [−0.33, 0.33] | 0.00 [−0.06, 0.06] | **positive retrieval** (met) |
+| main s2 | 0.994 | 1,078 [553, 1,576] | 0.000 | −0.07 [−0.75, 0.62] | **−3.73** [−3.96, −3.48] | −0.01 [−0.33, 0.32] | −0.00 [−0.06, 0.06] | **elimination** (met) |
+| oracle s0 | 0.996 | 1,082 [561, 1,588] | 0.001 | −0.08 [−0.77, 0.61] | **−3.99** [−4.23, −3.74] | −0.01 [−0.33, 0.32] | 0.00 [−0.06, 0.06] | **elimination** (met) |
+| oracle s2 | 0.991 | 1,101 [578, 1,597] | 0.000 | −0.10 [−0.79, 0.58] | **−3.73** [−3.98, −3.49] | −0.01 [−0.33, 0.32] | −0.00 [−0.06, 0.06] | **elimination** (met) |
+| main s1 | 0.250 | 1,023 [503, 1,542] | 0.000 | 0.01 [−0.66, 0.69] | 0.00 [−0.39, 0.40] | −0.01 [−0.33, 0.31] | −0.00 [−0.06, 0.06] | **neither** (met) |
+
+The decomposition (the mean over units, z units; the attention mass in parentheses). Only the e tokens'
+terms are away from 0: every other term (K, >, `lock:`, O, the residual e_D) is within 0.01 of 0 in
+every model.
+
+| run | the correct exit: from its own e | a wrong exit (mean of 3): from its own e | own e term < 0 | from the other two wrong entries' e | from the correct entry's e |
+|---|---|---|---|---|---|
+| main s0 | **+6.61** (0.946) | +0.01 (0.002) | 0.000 | −0.00 | −0.01 |
+| oracle s1 | **+6.79** (1.000) | 0.00 (0.000) | 0.000 | 0.00 | 0.00 |
+| main s2 | −0.06 (0.004) | **−3.78** (0.255) | **1.000** | +0.05 | −0.00 |
+| oracle s0 | −0.09 (0.005) | **−4.04** (0.231) | **1.000** | +0.06 | 0.00 |
+| oracle s2 | −0.09 (0.005) | **−3.78** (0.208) | **1.000** | +0.05 | −0.00 |
+| main s1 | 0.00 (0.000) | 0.00 (0.000) | 0.498 | −0.00 | 0.00 |
+
+- **By the readings: all six predictions are met.** Main s0 and oracle s1 show positive retrieval;
+  main s2 and oracles s0 and s2 show elimination; main s1 shows neither. No model is a hybrid. The
+  sweep accuracies match `lock_use`'s report (1.000 / 0.994 / 0.996 / 1.000 / 0.991 / 0.250).
+- **Retrieval (main s0, oracle s1):** the correct exit is the single highest of all 2,048 node names in
+  every unit, at z 6.6–6.8. That z comes entirely from the attended correct e token (+6.61, +6.79);
+  the wrong exits sit at z ≈ 0, like any absent node.
+- **Elimination (main s2, oracles s0 and s2):**
+  - the three wrong exits are pushed down to z −3.7 to −4.0, each by its own attended e token (−3.78
+    to −4.04);
+  - that term is negative in every unit (1.000), so attending to a wrong exit's token lowers that
+    exit's own score;
+  - the attention is spread about evenly over the three wrong e tokens (0.21–0.26 each);
+  - a wrong exit's score barely moves with the other wrong entries' e tokens (+0.05 to +0.06) or with
+    the correct entry's (≈ 0).
+- **The correct exit is never raised in elimination models.** It stays at z ≈ −0.1, a median rank of
+  about 1,080 of 2,048, and is top-1 among all node names in at most 0.001 of the units. It wins only
+  because the choice is restricted to the four exits.
+- **Main s1:** its attention sits on the arrows (0.251 on the correct entry's, 0.748 on the others'),
+  whose terms are 0. Its decision vector carries no exit, and every group sits at z ≈ 0.
+- **Nothing leaks to other nodes:** the walk and query nodes and the other graph nodes sit at z ≈ 0 in
+  every model.
+- **Untested reading:** the block's value path maps an attended e token to a vector along its exit's
+  embedding, with a positive sign in the retrieval models and a negative sign in the elimination
+  models. The K, > and `lock:` tokens contribute nothing through the values, so they act only through
+  where the attention goes.
 
 ## Open directions
 
