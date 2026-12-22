@@ -4335,6 +4335,119 @@ def test_lock_use_training_and_report():
         assert lu.parse_args(["--walker", wd]).attn == "dot" and lu.parse_args(["--walker", wd, "--attn", "qknorm"]).attn == "qknorm"
 
 
+def test_lock_mech():
+    """Stage E's mechanism check (no training): the terms sum to the decision vector; full-vocabulary scoring of the
+    four exits reproduces the trained logits; the decomposition by position sums to each exit's score, and in z
+    units to its z; the roles sum to the correct exit's z and the wrong exits' mean z, the attention groups to 1;
+    the node groups; rank and top-1 on hand-set scores; the readings on hand-set medians; the sweep's accuracy
+    equals lock_use's; a run evaluated end to end, the report; two-layer runs refused."""
+    import contextlib
+    import io
+    from looped_lm.extrap import lock_mech as lm
+    from looped_lm.extrap import lock_use as lu
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention import MAPPINGS
+    from looped_lm.extrap.retention_data import EXITS, FIRST_NODE, lock_batch
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = load_walker(wd, "cpu")
+        iso, E, nt = isolation(t), t["edges"], data.num_targets
+        bt = lock_batch("eval", 90123, 0, 16, E, nt, stream=2, listing=True)
+        En = lm.node_embeddings(model)
+        sq = math.sqrt(En.shape[1])
+        in_tok, walk = lm.node_masks(bt)
+        for i in range(len(bt["tok"])):
+            toks = {int(x) - FIRST_NODE for x in bt["tok"][i] if FIRST_NODE <= int(x) < FIRST_NODE + 2048}
+            assert set(torch.nonzero(in_tok[i])[:, 0].tolist()) == toks
+            w = int(bt["w"][i])
+            want = {int(bt["x"][i]), int(bt["a1"][i])} | {int(v) for v in bt["b"][i][:w]}
+            assert set((torch.nonzero(walk[i])[:, 0] + FIRST_NODE).tolist()) == want and len(want) == w + 2
+            assert all(int(e) - FIRST_NODE in toks for e in bt["exits"][i]) and not walk[i][bt["exits"][i] - FIRST_NODE].any()
+        for arm, attn in (("main", "dot"), ("main", "qknorm"), ("oracle", "dot")):
+            torch.manual_seed(1)
+            h = lu.new_heads(model, arm, layers=1, attn=attn)
+            with torch.no_grad():                    # a non-trivial norm gain and residual
+                h.o_norm.weight.mul_(1 + 0.5 * torch.rand_like(h.o_norm.weight))
+                h.e_d.add_(torch.randn_like(h.e_d))
+                for p in h.b_q.parameters():
+                    p.mul_(20)
+            h.eval()
+            with torch.no_grad():
+                r = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+                for k in (0, 7, 23):
+                    sig = torch.tensor(MAPPINGS[k]).expand(len(bt["tok"]), -1)
+                    lock = lu.lock_of(r["table"], r["header"], sig, bt["listing"])
+                    terms, a, x = lm.terms_of(h, r["o2"], lock)
+                    x2, attn_, _ = h.block(r["o2"], lock)
+                    assert torch.equal(x, x2) and torch.equal(a, attn_[0]) and float(a[:, 0].abs().max()) == 0
+                    q = h.w_o(h.o_norm(x))
+                    assert torch.allclose(terms.sum(1), q, atol=1e-5, rtol=1e-4)                  # the terms sum
+                    scores = q @ En.T / sq
+                    ex_scores = scores.gather(1, bt["exits"] - FIRST_NODE)
+                    assert torch.allclose(ex_scores, h.decide(x, r["cand"]), atol=1e-5, rtol=1e-4)  # = the trained logits
+                    if k == 0:
+                        rs = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True, sigma=sig)
+                        assert torch.allclose(ex_scores, rs["scores"], atol=1e-5, rtol=1e-4)
+                    cstar = (sig == bt["kstar"][:, None]).float().argmax(1)
+                    u = lm.unit_stats(scores, bt["exits"], cstar, in_tok, walk)
+                    contrib = torch.einsum("btw,bcw->btc", terms, En[bt["exits"] - FIRST_NODE]) / sq
+                    assert torch.allclose(contrib.sum(1), ex_scores, atol=1e-5, rtol=1e-4)        # the decomposition sums
+                    absent = (~in_tok).float()
+                    base = torch.einsum("btw,bw->bt", terms, absent @ En / absent.sum(-1, keepdim=True)) / sq
+                    assert torch.allclose(base.sum(1), u["mu"], atol=1e-5, rtol=1e-4)
+                    cz = (contrib - base[..., None]) / u["sd"][:, None, None]
+                    zx = (ex_scores - u["mu"][:, None]) / u["sd"][:, None]
+                    assert torch.allclose(cz.sum(1), zx, atol=1e-4, rtol=1e-4)
+                    i = torch.arange(len(cstar))
+                    assert torch.allclose(u["z_correct"], zx[i, cstar], atol=1e-5)
+                    rr = lm.roles(cz, a, bt["listing"], cstar)
+                    c_sum = sum(rr[f"c_{g}_{tk}"] for g in ("correct", "wrongents") for tk in lm.TOKENS) + rr["c_header"] + rr["c_o"] + rr["c_residual"]
+                    w_sum = sum(rr[f"w_{g}_{tk}"] for g in ("own", "correct", "otherwrong") for tk in lm.TOKENS) + rr["w_header"] + rr["w_o"] + rr["w_residual"]
+                    assert torch.allclose(c_sum, u["z_correct"], atol=1e-4) and torch.allclose(w_sum, u["z_wrong"], atol=1e-4)
+                    a_sum = sum(rr[f"a_{g}_{tk}"] for g in ("correct", "wrongents") for tk in lm.TOKENS) + rr["a_header"]
+                    assert torch.allclose(a_sum, torch.ones_like(a_sum), atol=1e-5)
+                    same = cstar == bt["istar"]          # where the mapping's correct candidate is the drawn one's
+                    assert bool(same.any())
+                    st = lu.attention_stats(a, a, bt["sstar"])
+                    assert torch.allclose(rr["a_correct_e"][same], st["l2_e"][same])
+                    assert torch.allclose(rr["a_correct_K"][same], st["l2_k"][same])
+        # rank and top-1 on hand-set scores; the readings
+        sc = torch.zeros(1, 2048)
+        ex = torch.tensor([[FIRST_NODE + 5, FIRST_NODE + 6, FIRST_NODE + 7, FIRST_NODE + 8]])
+        sc[0, 5], sc[0, 100], sc[0, 6] = 2.0, 3.0, -1.0
+        tk = torch.zeros(1, 2048, dtype=torch.bool)
+        tk[0, 5:9] = True
+        u = lm.unit_stats(sc, ex, torch.tensor([0]), tk, torch.zeros_like(tk))
+        assert int(u["rank"]) == 2 and abs(float(u["mu"]) - 3.0 / 2044) < 1e-6
+        assert lm.reading(3.5, 0.0, 0.8) == "positive retrieval" and lm.reading(3.5, -3.2, 0.8) == "hybrid"
+        assert lm.reading(0.5, -3.5, 0.0) == "elimination" and lm.reading(1.5, -3.5, 0.0) == "neither"
+        assert lm.reading(3.5, 0.0, 0.3) == "neither" and lm.reading(0.0, 0.0, 0.0) == "neither"
+        # a trained run end to end: the sweep's accuracy equals lock_use's; the report; two layers refused
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, check_samples=3, score_samples=3, log_interval=1,
+                  ckpt_interval=100, num_workers=0, device="cpu", batch_size=4, warmup_steps=2, eval_bs=8)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ro = lu.train(lu.LockUseConfig(run_name="o1", arm="oracle", layers=1, **kw))
+            lu.train(lu.LockUseConfig(run_name="o2", arm="oracle", **kw))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = lm.evaluate([os.path.join(d, "o1")], os.path.join(d, "mech"), "cpu", 3, 90123, 8)
+            lm.main(["--report", os.path.join(d, "mech")])
+        r1 = res["runs"][0]
+        assert r1["units"] == 12 * 24 and abs(r1["sweep_accuracy"] - ro["score"]["pooled"]["sweep"]) < 1e-6
+        assert r1["reading"] in ("positive retrieval", "elimination", "hybrid", "neither") and r1["predicted"] == "elimination"
+        assert 1 <= r1["rank"][1] <= 2048 and 0 <= r1["top1"] <= 1 and len(r1["z_correct"]) == 3
+        with open(os.path.join(d, "mech", "result.json")) as f:
+            assert json.load(f)["runs"][0]["run"] == "o1"
+        for want in ("the mechanism check", "z wrong exits", "own entry K / > / e", "| o1 |", "own e term < 0"):
+            assert want in out.getvalue(), want
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                lm.evaluate([os.path.join(d, "o2")], os.path.join(d, "mech2"), "cpu", 3, 90123, 8)
+            raise AssertionError("a two-layer run accepted")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

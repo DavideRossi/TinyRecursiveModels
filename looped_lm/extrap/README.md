@@ -167,6 +167,7 @@ extrap/retention_data.py stage C's graphs: the locked fork, the marked hop, the 
 extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retention, test 2): the precondition, the key in the record, the 4-way decision, the oracle and pooling arms; training, scoring and the report: python -m looped_lm.extrap.retention
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
 extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; --wf_init o_rms (the third attempt): W_f at o's scale, with probes for K on o′ and f at each check; --attn qknorm (the fourth attempt): logits 5·cos(q, k) in the block and the feedback head; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
+extrap/lock_mech.py     stage E's mechanism check (no training): the one-layer models' decision scored against every node name over the 24-mapping sweep, z-scores by node group against the absent nodes, the exact decomposition of each exit's score by attended position, and the readings (retrieval, elimination, hybrid, neither): python -m looped_lm.extrap.lock_mech
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -4970,6 +4971,52 @@ alongside, 3 of 3):
   attention, after three failed attempts.
 - **The stopping rule is not triggered:** this attempt passed.
 
+### Mechanism check: retrieval or elimination? (no training; built, result pending)
+
+Did the passing models learn different algorithms for reading the lock? Main s0 puts 0.946 of its
+attention on the correct exit's token; main s2 puts 0.004 there and 0.764 on the other three exits.
+The hypothesis: s0 retrieves the correct exit, s2 suppresses the wrong ones.
+
+- **Models:** main s0 and s2 (the fourth attempt); fallback (i)'s oracles s0, s1 and s2 (the same
+  one-layer block); main s1 (the fourth attempt) as the at-chance reference.
+- **Procedure,** on the held-out set (split eval seed 90123, 2,000 per w), over the full 24-mapping
+  sweep, with the lock, o′ and the attention as the trained model computes them. A unit is a (sample,
+  mapping) pair, over the labelled samples (main: visited; the oracle: all):
+  1. the decision vector scored against all 2,048 node names, as the exits are scored:
+     (W_o norm(x))·E(n)/√W;
+  2. the nodes grouped per unit: the correct exit (its key under the mapping is k*), the three wrong
+     exits, the walk and query nodes (x, a1, b_1 … b_w), the other nodes in the sample's tokens, the
+     absent nodes;
+  3. per model: the correct exit's rank among all node names (median and quartiles); full-vocabulary
+     top-1; per unit, each group's mean z-score against the absent nodes' scores (median and
+     quartiles); the accuracy over the sweep, as a check against `lock_use`'s report;
+  4. the decomposition: norm(x) = g ⊙ x / r with r one scalar per unit, so each score splits exactly
+     into a term from the residual e_D and one from each attended position (a_j W_v norm(s_j)). In z
+     units (each term minus its mean over the absent nodes, over the absent nodes' std) the terms sum
+     to the candidate's z. Averaged by role:
+     - the correct exit's score: from the correct entry's K, > and e, the wrong entries' K, > and e,
+       `lock:`, O (never attended by a one-layer block) and the residual;
+     - a wrong exit's score (the mean over the three): from its own entry's K, > and e, the correct
+       entry's, the other two wrong entries', `lock:`, O and the residual;
+     - the attention mass on each group, and how often a wrong exit's own e term is below 0. The key
+       question: does attending to a wrong exit's token lower that exit's own score?
+- **Readings, set before results** (the medians over units):
+  - positive retrieval: the correct exit's z ≥ 3 and full-vocabulary top-1 ≥ 0.5;
+  - elimination: the wrong exits' z ≤ −3, with |the correct exit's z| < 1;
+  - hybrid: retrieval's two conditions and the wrong exits' z ≤ −3. Taken literally, "both" can't
+    happen, because the two readings' conditions on the correct exit (≥ 3 and < 1) exclude each other;
+  - neither: otherwise.
+- **Predictions:** main s0 and oracle s1 show positive retrieval; main s2 and oracles s0 and s2 show
+  elimination; main s1 shows neither.
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrE_mech --time=01:00:00 slurm/extrap.sbatch lock_mech \
+    --runs checkpoints/extrap/blrE1q_main_s0 checkpoints/extrap/blrE1q_main_s2 checkpoints/extrap/blrE1_oracle_s0 \
+           checkpoints/extrap/blrE1_oracle_s1 checkpoints/extrap/blrE1_oracle_s2 checkpoints/extrap/blrE1q_main_s1 \
+    --out checkpoints/extrap/blrE_mech
+python -m looped_lm.extrap.lock_mech --report checkpoints/extrap/blrE_mech
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -5516,4 +5563,10 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     block's and the feedback head's attention unchanged by scaling W_q and W_k (unlike the dot product);
     gradients reach every piece; a run (the probe counted by step 2,000), the report's counts over
     main's seeds, the report refusing to mix attention types among main runs; refusals (qknorm for the
-    oracle).
+    oracle);
+  - the mechanism check: the terms sum to the decision vector; full-vocabulary scoring of the four
+    exits reproduces the trained logits; the decomposition by position sums to each exit's score, and
+    in z units to its z; the roles sum to the correct exit's z and the wrong exits' mean z, the
+    attention groups to 1; the node groups; rank and top-1 on hand-set scores; the readings on
+    hand-set medians; the sweep's accuracy equals `lock_use`'s on a trained run; the report;
+    two-layer runs refused.
