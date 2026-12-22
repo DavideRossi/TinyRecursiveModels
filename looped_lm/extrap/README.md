@@ -160,9 +160,12 @@ four nodes; S-TF snapped and chain of thought):
   Main s0 is stuck at 0.50, the key lost upstream of the block. A key check (no training): s0 merges
   K1–K3 and keeps K4 (3 + 1, not pairs), already in f, with the key embeddings distinct; main s2's
   layer-1 split encodes the key (K2 to `lock:`, the others to O).
-- **Bounded latent reasoning, stage E4** (the revised state in the full context, built): E3 with the
-  block attending over the whole prompt too (509 positions); main and oracle × 3 seeds, with the
-  feedback head's mass on the keyed step by key.
+- **Bounded latent reasoning, stage E4** (the revised state in the full context): E3 with the
+  block attending over the whole prompt too (509 positions); main and oracle × 3 seeds. **The
+  precondition fails:** the oracle passes 1 of 3 (s2), so main isn't read; main is at chance in 3 of 3.
+  Five runs settle on copying the four lock exits without the key; in main the feedback head drops the
+  keyed step and the key leaves o′ (untested reading: the full context brings back the
+  candidates-without-the-key minimum that E2's open objective had removed).
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -5241,7 +5244,7 @@ for s in 0 1 2; do
             --run_name blrE3_${arm}_s$s
     done
 done
-python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE3_* \
+python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE3_main_s* checkpoints/extrap/blrE3_oracle_s* \
     --baseline checkpoints/extrap/blrE2_main_dot_* checkpoints/extrap/blrE2_oracle_dot_* \
     --checks checkpoints/extrap/blrE3_main_s0
 ```
@@ -5388,7 +5391,7 @@ Layer 1's attention by k* (the drawn mapping; mean mass on O / on `lock:` / shar
     is a constant. The key is then recognizable as "none of the other three", an exclusion code at
     layer 1 feeding retrieval at layer 2.
 
-## Bounded latent reasoning, stage E4: the revised state in the full context (built)
+## Bounded latent reasoning, stage E4: the revised state in the full context (the precondition fails: the oracle 1 of 3; main not read)
 
 E3 with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E4). In E3 the block at D
 attended only to O and the lock. Here it also sees the whole prompt, so O is one position among 509.
@@ -5428,8 +5431,70 @@ for s in 0 1 2; do
     done
 done
 python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE4_* \
-    --baseline checkpoints/extrap/blrE3_* --checks checkpoints/extrap/blrE4_main_s0
+    --baseline checkpoints/extrap/blrE3_main_s* checkpoints/extrap/blrE3_oracle_s* \
+    --checks checkpoints/extrap/blrE4_main_s0
 ```
+
+`--report` skips result files of another kind (such as `blrE3_keys`, which `blrE3_*` also matches).
+
+### Result (the precondition fails: the oracle 1 of 3; main not read, at chance in 3 of 3)
+
+As produced (`--report` with the E3 baseline, and the check timelines; split eval seed 90123, 2,000
+per w):
+
+| run | open-vocab accuracy over the sweep | z correct / z wrong exits | layer 1: O / lock / prompt | layer 2: lock's correct e / other lock e / prompt (its exit tokens) | layer-1 swap followed / layer-2 swap unchanged | probes at the end: o′ / f / x₁ | first check ≥ 0.98 (E4 vs E3) |
+|---|---|---|---|---|---|---|---|
+| main s0 | 0.240 | 3.66 / 3.65 | 0.000 / 0.945 / 0.055 | 0.235 / 0.703 / 0.062 (0.000) | 0.249 / 1.000 | 0.274 / 0.248 / 0.241 | none |
+| main s1 | 0.242 | 3.57 / 3.53 | 0.000 / 0.860 / 0.140 | 0.250 / 0.750 / 0.000 (0.000) | 0.247 / 1.000 | 0.244 / 0.236 / 0.249 | none |
+| main s2 | 0.239 | 3.45 / 3.41 | 0.000 / 1.000 / 0.000 | 0.223 / 0.670 / 0.076 (0.001) | 0.235 / 1.000 | 0.273 / 0.451 / 0.264 | none |
+| oracle s0 | 0.245 | 3.68 / 3.64 | 0.000 / 0.924 / 0.076 | 0.251 / 0.749 / 0.000 (0.000) | 0.247 / 1.000 | 1.000 / – / 0.247 | none |
+| oracle s1 | 0.499 | 4.33 / 2.58 | 0.143 / 0.679 / 0.178 | 0.412 / 0.342 / 0.229 (0.002) | 0.493 / 0.978 | 1.000 / – / 0.498 | none |
+| oracle s2 | **1.000** | 6.09 / 0.00 | 1.000 / 0.000 / 0.000 | 1.000 / 0.000 / 0.000 (0.000) | 1.000 / 1.000 | 1.000 / – / 1.000 | 1,700 vs 200 |
+
+- **By the rule: the precondition fails.** The oracle passes 1 of 3 (s2), so main isn't read. Main is at
+  chance in 3 of 3 (0.239–0.242 over the sweep). The walks were fine (visit rate 0.996–0.998). The
+  fallback (QK-norm for main) was set for main failing while the oracle passes, so it isn't triggered.
+- **The predictions:**
+  1. the oracle passes 3 of 3: not met (1 of 3);
+  2. main passes in ≥ 2 of 3: not read (main 0 of 3);
+  3. the first check at ≥ 0.98 later than E3's: met only in oracle s2, the one passing run (1,700 vs 200);
+  4. retrieval from the lock and the swap lines: met only in oracle s2 (correct exit z 6.09,
+     full-vocabulary top-1 1.000; layer 2 1.000 on the lock's correct e, 0.000 on the prompt; the
+     layer-1 swap followed in 1.000, the layer-2 swap unchanged in 1.000).
+- **The course:**
+  - Steps 10–50: layer 1 is near uniform, about 0.97 on the prompt and 0.002 on O (about 1/509). The
+    key is weak in x₁: its probe at step 10 is 0.36–0.54 in main and 0.90–0.97 in the oracles (E3:
+    0.975–1.000).
+  - By step 200: layer 1 is on the lock in five runs (0.93–1.00), on the prompt in oracle s2 (1.000);
+    O gets 0.000 in all six, and the probe on x₁ is at chance (0.23–0.27).
+  - Then layer 2 spreads over the lock's four e tokens, about 1/4 on the correct one (0.22–0.25 at the
+    end, 0.67–0.75 on the others). The exit mass grows to 0.58–0.68 and the loss falls to 2.4–3.0, while
+    accuracy stays at about 0.25. The prompt's exit tokens get at most 0.002.
+  - Oracle s2: layer 1 sat on the prompt (0.75–1.00) from step 200 to 1,500. Between steps 1,600 and
+    1,700 it escaped (O 0.391, accuracy 0.999 at 1,700; O 0.994 at 2,000).
+  - Oracle s1: at chance through step 9,000; at step 9,500 accuracy 0.497, layer 1 0.128 on O.
+  - Oracle s0 never left chance. The oracles' probe on o′ is 1.000 throughout.
+- **Main loses the key upstream.** The feedback head's mass on the keyed step falls to 0.00 for every
+  key: from step 200 in s1, from step 300 in s2, from step 2,500 in s0. The probes on o′ and f fall to
+  chance with it (s1 0.24 / 0.24 at step 200, s2 0.26 / 0.24 at step 300, s0 0.25 / 0.25 at step 2,500;
+  s2's f 0.451 at the end).
+- **Main s0's interlude (steps 800–2,000):** accuracy 0.46–0.50; layer 1 0.17–0.23 on O; the probes on
+  o′, f and x₁ about 0.50 (o′ 0.50–0.53 and f 0.50–0.53 from step 900; 0.70 and 0.74 at step 800). The
+  feedback head attends to the keyed step for K1 only: 0.77–1.00 for K1, 0.00–0.12 for K2–K4. One key
+  of four retained gives 0.25 · 1 + 0.75 · 1/3 = 0.50. By step 2,500 it is back at chance: layer 1
+  0.000 on O, the head's keyed mass 0.00 for every key.
+- **Untested:**
+  - the shortcut is the plateau: with O at about 1/509, layer 1's early gradient favours the lock, and
+    copying the four lock exits without the key takes the loss from 7.6 to about 2.5–3. Once layer 1
+    ignores O, almost no gradient reaches o′. In main the feedback head then drops the keyed step and
+    the key leaves o′ and f, which makes the plateau permanent; the oracle's o′ keeps the key by
+    construction, so it can still escape, late and only sometimes (s2 at step 1,700, s1 starting at
+    9,500);
+  - the full context brings back the candidates-without-the-key minimum that E2's open objective had
+    removed;
+  - main s0's interlude shows the feedback head finding the keyed step for one key only, with accuracy
+    at the 3 + 1 value. It is a different run from E3 main s0, so it shows the mechanism exists, not that
+    it is E3 s0's.
 
 ## Open directions
 

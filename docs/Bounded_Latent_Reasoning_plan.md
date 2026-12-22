@@ -384,6 +384,23 @@
   3. in every passing seed, the first check at ≥ 0.98 comes later than E3's for the same seed and arm (dilution: O starts at about 1/509 of layer 1);
   4. passing seeds use retrieval from the lock: the correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5, and layer 2's mass mostly on the lock's correct e (≥ 0.5, and above its mass on the exits' tokens in the prompt); the layer-1 swap followed ≥ 0.9; the layer-2 swap unchanged ≥ 0.9.
 - **The fallback, set now:** if main fails while the oracle passes, read layer 1's mass on O over training first, then rerun main with QK-norm (τ = 5).
+- **Stage E4, as produced: the precondition fails.** The oracle passes 1 of 3 (s2 1.000; s1 0.499; s0 0.245), so main isn't read. Main is at chance in 3 of 3 (0.239–0.242 over the sweep). The walks were fine (visit rate 0.996–0.998). The fallback was set for main failing while the oracle passes, so it isn't triggered.
+  - **The predictions:**
+    1. the oracle passes 3 of 3: not met (1 of 3);
+    2. main passes in ≥ 2 of 3: not read (main 0 of 3);
+    3. later than E3: met only in oracle s2, the one passing run (1,700 vs 200);
+    4. retrieval from the lock and the swap lines: met only in oracle s2 (correct exit z 6.09, top-1 1.000; layer 2 1.000 on the lock's correct e, 0.000 on the prompt; the layer-1 swap followed 1.000, the layer-2 swap unchanged 1.000).
+  - **The course:**
+    - Steps 10–50: layer 1 near uniform, about 0.97 on the prompt and 0.002 on O. The key is weak in x₁: its probe at step 10 is 0.36–0.54 in main and 0.90–0.97 in the oracles (E3: 0.975–1.000).
+    - By step 200: layer 1 on the lock in five runs (0.93–1.00), on the prompt in oracle s2 (1.000); O at 0.000 in all six; the probe on x₁ at chance (0.23–0.27).
+    - Then layer 2 spreads over the lock's four e tokens, about 1/4 on the correct one (0.22–0.25 at the end). The exit mass grows to 0.58–0.68 and the loss falls to 2.4–3.0, accuracy about 0.25. The prompt's exit tokens get at most 0.002.
+    - Oracle s2 sat on the prompt (0.75–1.00) from step 200 to 1,500 and escaped between steps 1,600 and 1,700 (O 0.391, accuracy 0.999 at 1,700; O 0.994 at 2,000). Oracle s1 was at chance through step 9,000, at 0.497 from step 9,500 (O 0.128). Oracle s0 never left chance. The oracles' probe on o′ stays 1.000.
+  - **Main loses the key upstream:** the feedback head's mass on the keyed step falls to 0.00 for every key (s1 from step 200, s2 from 300, s0 from 2,500), and the probes on o′ and f fall to chance with it (s2's f 0.451 at the end).
+  - **Main s0's interlude (steps 800–2,000):** accuracy 0.46–0.50; layer 1 0.17–0.23 on O; the probes on o′, f and x₁ about 0.50. The feedback head attends to the keyed step for K1 only (0.77–1.00 for K1, 0.00–0.12 for K2–K4): one key of four gives 0.25 + 0.75 · 1/3 = 0.50. By step 2,500 it is back at chance, the head's keyed mass 0.00 for every key.
+  - **Untested:**
+    - the shortcut is the plateau: with O at about 1/509, layer 1's early gradient favours the lock, and copying the four lock exits without the key takes the loss from 7.6 to about 2.5–3. Once layer 1 ignores O, almost no gradient reaches o′. In main the feedback head then drops the keyed step and the key leaves o′ and f, which makes the plateau permanent; the oracle keeps the key by construction and can still escape, late and only sometimes;
+    - the full context brings back the candidates-without-the-key minimum that E2's open objective had removed;
+    - main s0's interlude shows the head finding the keyed step for one key only, at the 3 + 1 accuracy. It is a different run from E3 main s0: it shows the mechanism exists, not that it is E3 s0's.
 
 ## Evaluation
 
@@ -436,7 +453,7 @@
 6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3. **Done:** the criterion holds for both attention types (main 3 of 3 each, the oracles 3 of 3), by retrieval in every run.
 7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the criterion holds (the oracle 3 of 3, main 2 of 3: s1 and s2), by retrieval with the division of labour predicted; prediction 3 not met.
 8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference. **Done:** s0, neither reading by the rule (a 3 + 1 merge, already in f, the embeddings distinct); s2, the split encodes the key.
-9. **Stage E4 (the revised state in the full context):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3.
+9. **Stage E4 (the revised state in the full context):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the precondition fails (the oracle 1 of 3, s2), main not read (at chance in 3 of 3); the fallback not triggered.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

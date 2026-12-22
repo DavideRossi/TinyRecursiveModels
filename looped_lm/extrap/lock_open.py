@@ -81,7 +81,7 @@ NM = len(MAPPINGS)
 EPS = 1e-9
 SUMMED = ("loss", "exit_mass", "acc4", "acc_open", "offlist", "l2_k", "l2_arrow", "l2_e", "l2_other", "l2_header",
           "l2_other_k", "l2_other_arrow", "l2_other_e", "ent_2", "scale_2", "l1_o", "l1_header", "ent_1", "l1_lock",
-          "l1_prompt", "l2_prompt", "l2_prompt_correct", "l2_prompt_other", "fb_keyed")
+          "l1_prompt", "l2_prompt", "l2_prompt_correct", "l2_prompt_other", "fb_keyed", "l2_o")
 
 
 @dataclasses.dataclass
@@ -672,6 +672,9 @@ def load_results(run_dirs: list) -> list:
             continue
         with open(path) as f:
             r = json.load(f)
+        if r.get("kind") != "lock_open":                  # e.g. lock_keys' output matched by a run glob
+            print(f"{d}: not a lock_open run (kind {r.get('kind')!r}); skipped\n")
+            continue
         if r.get("first_open_at") is None:
             r["first_open_at"] = first_open_from(d)
         runs.append(r)

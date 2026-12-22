@@ -4829,6 +4829,13 @@ def test_lock_open_full_context():
         assert p["l1_prompt"] > 0 and p["l2_prompt"] > 0 and p["l2_prompt_correct"] is not None
         assert abs(p["l1_o"] + p["l1_lock"] + p["l1_prompt"] - 1) < 1e-5
         assert "c_prompt" in r4["score"]["mech"]["decomposition"] and p.get("fb_keyed") is None     # the oracle: no head
+        assert p["l2_o"] is not None and 0 <= p["l2_o"] <= 1
+        os.makedirs(os.path.join(d, "keys_like"))
+        with open(os.path.join(d, "keys_like", "result.json"), "w") as f:
+            json.dump({"kind": "lock_keys", "runs": []}, f)
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = lo.load_results([os.path.join(d, "e3"), os.path.join(d, "keys_like")])
+        assert [x["run"] for x in got] == ["e3"]                                  # another kind's result is skipped
         with open(os.path.join(d, "e4", "metrics.jsonl")) as f:
             ck = [x for x in (json.loads(line) for line in f) if "check" in x]
         assert [x["step"] for x in ck] == [1, 2, 4] and all(x["check"]["pooled"]["l1_prompt"] > 0 for x in ck)
