@@ -300,6 +300,24 @@
     - the caveat: the checks start at step 100, and by then the copying was already selective (the wrong exits at z ≈ 0), so a non-selective phase, if there was one, isn't seen;
     - prediction 2's failure: the exit mass tracks the logits' scale, not candidate identification.
 
+**Stage E3: a later position uses the revised state**
+- **The question:** can a later position, not o′ itself, carry out the use? In E2 the query came from o′. Here the decision position D starts from a learned embedding and has to fetch the key from o′ before finding the exit.
+- **The one change from E2:** D starts from a learned embedding e_D (initialized as the `?` row) and passes through a two-layer block, ordinary attention, one head per layer, each layer over [o′; the 13 lock tokens]. This is stage E's first-attempt block: layer 1's query is W_q norm(e_D), the same for every sample, and layer 2's is W_q norm(x₁). Layer 1 is meant to fetch the key from o′, layer 2 to find the matching exit. The decision is (W_o norm(x₂))·E(n)/√W over all 2,048 node names.
+- **Unchanged from E2:** the frozen walkers, W_f scaled to o's RMS (main), open-vocabulary cross-entropy, the schedule (10,000 steps), the scoring set (split eval seed 90123, 2,000 per w), the 24-mapping sweep. Fresh heads.
+- **Runs (6):** main and oracle × seeds 0–2.
+- **The criterion, as E2:** the oracle's open-vocabulary accuracy over the sweep ≥ 0.98 in 3 of 3 (the precondition); main passes with it ≥ 0.90 on visited samples in ≥ 2 of 3; main is read only if the oracle passes 3 of 3.
+- **Measurements:**
+  - checks at steps 10, 25, 50 and 100, then every 100 to 2,000, then every 500 (39 checks), on split eval seed 12345 (1,000 per w, the drawn mapping);
+  - at each check: the ranking (correct exit z, full-vocabulary top-1) and the probability mass; the probes for K on o′, on f and on D's state after layer 1 (x₁); layer 1's mass on O and its entropy; layer 2's mass by token type and its entropy; the gradient norms on each layer's W_q and W_k (the mean over the training steps since the previous check);
+  - at the end: the retrieval/elimination decomposition as in E2, each position's terms summed over the two layers, with each layer's total part alongside;
+  - the swap test at the end, on the scoring set's labelled samples under the drawn mapping, with exact donors. A donor is the same sample with another key, drawn uniformly from the other three (a fixed generator); the tokens, the lock and the mapping are the sample's own. The donor's o′ goes to layer 1 only, then to layer 2 only (and to both, as a reference). Reported per swap: how often the open-vocabulary decision follows the donor's key (names the exit whose key under the sample's mapping is the donor's) and how often it is unchanged (equals the sample's own unswapped decision).
+- **Predictions, set before results:**
+  1. the oracle passes 3 of 3;
+  2. main passes in ≥ 2 of 3;
+  3. in every passing seed, the first check with open-vocabulary accuracy ≥ 0.98 comes later than E2's for the same seed (E2's run with ordinary attention, the same arm). E2's checks started at step 100, so equal at step 100 counts as not later;
+  4. passing seeds use positive retrieval (correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5); the layer-1 swap is followed ≥ 0.9; the layer-2 swap leaves ≥ 0.9 unchanged. Counted over the passing runs of both arms.
+- **The fallback, set now:** if main fails while the oracle passes, read the layer-1 probe and layer 1's mass on O first, then rerun main with QK-norm (τ = 5). If the oracle fails, main isn't read.
+
 ## Evaluation
 
 - **Loop disabled, keys visible:** each marked node shows its key in the prompt (C1 `b3 [e3]`, C2 `b3 [K3]`). Distractor marks carry decoy keys from the same set (in C1, the other exits), so the lookup is non-trivial. Measures whether the task can be solved directly.
@@ -349,6 +367,7 @@
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
 5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. **Done:** test 4 holds (main 2 of 3, s0 and s2; the oracle 3 of 3 from fallback (i)); the stopping rule is not triggered.
 6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3. **Done:** the criterion holds for both attention types (main 3 of 3 each, the oracles 3 of 3), by retrieval in every run.
+7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

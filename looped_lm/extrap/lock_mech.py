@@ -5,8 +5,9 @@ three exits. The hypothesis: s0 retrieves the correct exit, s2 suppresses the wr
     python -m looped_lm.extrap.lock_mech --runs RUN_DIR [RUN_DIR ...] --out OUT_DIR
     python -m looped_lm.extrap.lock_mech --report OUT_DIR
 
-One-layer runs only (fallback (i)'s block: x = e_D + sum_j a_j W_v norm(s_j), the decision (W_o norm(x)) . E(n) /
-sqrt(W)). On the held-out set (split eval seed 90123, 2,000 per w), over the full 24-mapping sweep (o', the lock's
+Fallback (i)'s one-layer block (x = e_D + sum_j a_j W_v norm(s_j)) or the two-layer block (stage E3: x = e_D + the
+two layers' sums), the decision (W_o norm(x)) . E(n) / sqrt(W). With two layers each position's terms are summed over
+the layers, and each layer's total part is reported alongside (c_layer1, c_layer2, w_...). On the held-out set (split eval seed 90123, 2,000 per w), over the full 24-mapping sweep (o', the lock's
 states and the attention as in the trained model; the lock rebuilt under each mapping with the sample's own listing
 order), each (sample, mapping) is a unit, over the labelled samples (main: visited; the oracle: all):
 1. The decision vector scored against every node name (NODE_POOL of them), as the exits are scored.
@@ -64,18 +65,17 @@ def node_embeddings(model) -> torch.Tensor:
 
 
 def terms_of(heads, o2: torch.Tensor, lock: torch.Tensor) -> tuple:
-    """(the terms [B, 2 + LOCK, W]: (W_o (g * c_t)) / r for the residual e_D, O, "lock:" and the lock's tokens,
-    summing to the decision vector W_o norm(x); the attention [B, 1 + LOCK]; x [B, W])."""
-    if heads.layers != 1:
-        raise ValueError("the decomposition is for the one-layer block")
+    """(the terms [B, 2 + LOCK, W]: (W_o (g * c_t)) / r for the residual e_D, O, "lock:" and the lock's tokens
+    (each position's terms summed over the layers), summing to the decision vector W_o norm(x); the last layer's
+    attention [B, 1 + LOCK]; x [B, W]; per layer its total term [B, layers, W])."""
     x, attn, _ = heads.block(o2, lock)
-    a = attn[0]
     s_all = torch.cat([o2.float()[:, None], lock.float()], 1)
-    v = heads.b_v[0](heads.n_s[0](s_all))                                         # [B, 1 + LOCK, W]
+    per = [a[..., None] * heads.b_v[li](heads.n_s[li](s_all)) for li, a in enumerate(attn)]   # [B, 1 + LOCK, W]
     rinv = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + heads.o_norm.eps)  # [B, 1]
     g = heads.o_norm.weight.float()
-    c = torch.cat([heads.e_d.float().expand(len(x), -1)[:, None], a[..., None] * v], 1)
-    return heads.w_o(c * g) * rinv[:, :, None], a, x
+    proj = lambda c: heads.w_o(c * g) * rinv[..., None] if c.dim() == 3 else heads.w_o(c * g) * rinv  # noqa: E731
+    c = torch.cat([heads.e_d.float().expand(len(x), -1)[:, None], sum(per)], 1)
+    return proj(c), attn[-1], x, proj(torch.stack([p.sum(1) for p in per], 1))
 
 
 def node_masks(bt: dict) -> tuple:
@@ -172,14 +172,23 @@ def mech_batch(model, heads, bt: dict, n: int, isolate, num_targets: int, amp: b
         sigmas = [torch.tensor(m, device=lab.device).expand(len(lab), -1) for m in MAPPINGS]
     for sig in sigmas:
         cstar = (sig == bt["kstar"][:, None]).float().argmax(1)
-        terms, a, x = terms_of(heads, r["o2"], lock_of(r["table"], r["header"], sig, bt["listing"]))
+        terms, a, x, lt = terms_of(heads, r["o2"], lock_of(r["table"], r["header"], sig, bt["listing"]))
         q = terms.sum(1)
         scores = q @ E_nodes.T / sq                                               # [B, NODE_POOL]
         u = unit_stats(scores, bt["exits"], cstar, in_tok, walk)
         contrib = torch.einsum("btw,bcw->btc", terms, E_ex) / sq                  # [B, 2 + LOCK, 4]
         base = torch.einsum("btw,bw->bt", terms, e_bar) / sq                      # [B, 2 + LOCK]
         cz = (contrib - base[..., None]) / u["sd"][:, None, None]
-        row = {**u, **roles(cz, a, bt["listing"], cstar),
+        lz = (torch.einsum("blw,bcw->blc", lt, E_ex) - torch.einsum("blw,bw->bl", lt, e_bar)[..., None]) / sq \
+            / u["sd"][:, None, None]                                              # [B, layers, 4]: each layer's part
+        i = torch.arange(len(cstar), device=cstar.device)
+        wrong = torch.ones_like(lz[:, 0], dtype=torch.bool)
+        wrong[i, cstar] = False
+        layer_parts = {}
+        for li in range(lz.shape[1]):
+            layer_parts[f"c_layer{li + 1}"] = lz[i, li, cstar]
+            layer_parts[f"w_layer{li + 1}"] = (lz[:, li] * wrong).sum(-1) / (EXITS - 1)
+        row = {**u, **roles(cz, a, bt["listing"], cstar), **layer_parts,
                "hit": (scores.gather(1, bt["exits"] - FIRST_NODE).argmax(-1) == cstar).float()}
         out.append({k: v[lab].float().cpu() for k, v in row.items()})
     return {k: torch.cat([o[k] for o in out]) for k in out[0]}

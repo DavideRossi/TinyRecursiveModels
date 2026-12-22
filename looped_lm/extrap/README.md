@@ -152,6 +152,9 @@ four nodes; S-TF snapped and chain of thought):
   the oracles 3 of 3, all by retrieval, the first check at or above 0.98 at step 100–300. This revises
   stage E's reading (a dated note there): the fragility belonged to the four-way objective, not to
   retaining and using the key as such.
+- **Bounded latent reasoning, stage E3** (a later position uses the revised state, built): E2 with D
+  starting from a learned embedding and a two-layer block over o′ and the lock (layer 1 to fetch the
+  key, layer 2 to find the exit); main and oracle × 3 seeds, with a swap test per layer.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -177,7 +180,7 @@ extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retent
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
 extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; --wf_init o_rms (the third attempt): W_f at o's scale, with probes for K on o′ and f at each check; --attn qknorm (the fourth attempt): logits 5·cos(q, k) in the block and the feedback head; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
 extrap/lock_mech.py     stage E's mechanism check (no training): the one-layer models' decision scored against every node name over the 24-mapping sweep, z-scores by node group against the absent nodes, the exact decomposition of each exit's score by attended position, and the readings (retrieval, elimination, hybrid, neither): python -m looped_lm.extrap.lock_mech
-extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type: python -m looped_lm.extrap.lock_open
+extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline): python -m looped_lm.extrap.lock_open
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -5187,6 +5190,53 @@ As produced (`--report` and `--checks`; split eval seed 90123, 2,000 per w):
     non-selective phase, if there was one, isn't seen;
   - prediction 2's failure: the exit mass tracks the logits' scale, not candidate identification.
 
+## Bounded latent reasoning, stage E3: a later position uses the revised state (built)
+
+E2 with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E3). In E2 the query came
+from o′ itself. Here the decision position D starts from a learned embedding and has to fetch the key
+from o′ before it can find the exit.
+
+- **The change:** D starts from e_D (initialized as the `?` row) and passes through a two-layer block,
+  ordinary attention, one head per layer, each over [o′; the 13 lock tokens]. Layer 1's query is
+  W_q norm(e_D), the same for every sample; layer 2's is W_q norm(x₁). Layer 1 is meant to fetch the key
+  from o′, layer 2 to find the matching exit. This is stage E's first-attempt block, now with E2's
+  open-vocabulary decision.
+- **Unchanged from E2:** the frozen walkers, W_f scaled to o's RMS (main), cross-entropy over all 2,048
+  node names, the schedule, the scoring set (seed 90123), the 24-mapping sweep. Fresh heads.
+- **Runs (6):** main and oracle × seeds 0–2. **The criterion, as E2:** main ≥ 0.90 open-vocabulary
+  accuracy over the sweep (visited samples) in ≥ 2 of 3, read only if the oracle reaches ≥ 0.98 in 3 of 3.
+- **Measured:**
+  - checks at steps 10, 25, 50, 100, then every 100 to 2,000, then every 500 (39);
+  - at each check: the ranking and the probability mass; the probes for K on o′, f and x₁ (D's state
+    after layer 1); layer 1's mass on O and its entropy; layer 2's mass by token type; each layer's
+    W_q and W_k gradient norms (the mean since the previous check);
+  - at the end: the decomposition as in E2, with each layer's part;
+  - the swap test, with exact donors (the same sample, another key drawn from the other three): the
+    donor's o′ in layer 1 only, then in layer 2 only (and in both, as a reference); how often the
+    decision follows the donor's key and how often it is unchanged.
+- **Predictions, set before results:**
+  1. the oracle passes 3 of 3;
+  2. main passes in ≥ 2 of 3;
+  3. in every passing seed, the first check at ≥ 0.98 comes later than E2's for the same seed (E2's
+     ordinary-attention run, same arm);
+  4. passing seeds use positive retrieval (correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5); the
+     layer-1 swap is followed ≥ 0.9; the layer-2 swap leaves ≥ 0.9 unchanged.
+- **The fallback, set now:** if main fails while the oracle passes, read the layer-1 probe and its mass
+  on O first, then rerun main with QK-norm (τ = 5). If the oracle fails, main isn't read.
+
+```bash
+for s in 0 1 2; do
+    for arm in main oracle; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrE3_${arm}_s$s --time=01:00:00 slurm/extrap.sbatch lock_open \
+            --layers 2 --early_checks 10,25,50 --arm $arm --walker checkpoints/extrap/blrA_s$s --seed $s \
+            --run_name blrE3_${arm}_s$s
+    done
+done
+python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE3_* \
+    --baseline checkpoints/extrap/blrE2_main_dot_* checkpoints/extrap/blrE2_oracle_dot_* \
+    --checks checkpoints/extrap/blrE3_main_s0
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -5745,4 +5795,11 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     prediction is invalid in the sweep and an exit implies its key, as recomputing each mapping gives;
     the sweep's stats (hits, the invalid share, consistency over the valid ones) on hand-set values;
     the check schedule (36 checks); runs of both arms and both attention types, an interruption and
-    resume, the checks, the report per attention type; refusals.
+    resume, the checks, the report per attention type; refusals;
+  - stage E3: the block with the same o′ in both layers is the block; the swap code with the sample's
+    own o′ as the donor reproduces the unswapped decision in every swap, and with the donor's o′ in both
+    layers gives the donor's own decision; a layer-2 swap leaves layer 1 untouched; the donors' keys
+    differ from k*; the early checks (39 in 10,000 steps) and a run's check steps; a two-layer run (the
+    probe on x₁, per-layer gradients at each check, the swap test, each layer's part of the score), the
+    report against an E2 baseline, prediction 3 and the swap lines; the decomposition with two layers
+    (the terms sum to the decision vector, the positions' parts to the layers' parts).

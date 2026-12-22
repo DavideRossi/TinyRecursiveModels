@@ -24,6 +24,17 @@ W_q and W_k (the training rows), the probes for K on o' and f.
 The criteria, per attention type: the oracle's precondition, the open-vocabulary accuracy over the sweep >= 0.98 in
 3 of 3; main passes with it >= 0.90 in >= 2 of 3, read only if that type's oracle holds 3 of 3. The predictions and
 the reading: the plan.
+
+Stage E3 (--layers 2 --early_checks 10,25,50): a later position uses the revised state. D starts from e_D (the "?"
+row) and passes through stage E's two-layer block over [o'; the 13 lock tokens] (layer 1's query from e_D, layer 2's
+from x_1); everything else as E2. Added: checks at steps 10, 25 and 50; the probe for K on D's state after layer 1
+(x_1); layer 1's mass on O and entropy; per check, the gradient norms on each layer's W_q and W_k (the mean over the
+steps since the previous check). At the end, the swap test with exact donors (the same sample with another key,
+drawn uniformly from the other three; everything else, the tokens and the lock included, is the sample's own): the
+donor's o' given to layer 1 only, to layer 2 only, and to both; per swap, how often the open-vocabulary decision
+follows the donor's key (the exit whose key under the sample's mapping is the donor's) and how often it is
+unchanged. --report ... --baseline E2_RUN_DIR ...: each run's first check at or above 0.98 against E2's run of the
+same arm, attention and seed.
 """
 import argparse
 import dataclasses
@@ -48,19 +59,24 @@ from .retention import MAPPINGS, _rate, _verdict, lr_at, param_groups, walk2_ok
 from .retention_data import DEPTHS, EXITS, FIRST_NODE, LockStream, lock_batch, lock_set
 
 LN_V, LN_4 = math.log(NODE_POOL), math.log(EXITS)
-MASS_LINE, ACC4_LINE = 0.9, 0.5            # prediction 2
+MASS_LINE, ACC4_LINE = 0.9, 0.5            # E2's prediction 2
+FIRST_LINE = 0.98                          # E3's prediction 3: the first check at or above this (open vocabulary)
+SWAP_LINE = 0.9                            # E3's prediction 4: the layer-1 swap followed, the layer-2 swap unchanged
+SWAP_SEED = 4242
+SWAPS = {"layer1": (True, False), "layer2": (False, True), "both": (True, True)}   # which layers read the donor's o'
 STALL_MASS, STALL_TOL = 0.95, 0.1          # the reading: exit mass near 1, the loss near ln 4
 NM = len(MAPPINGS)
 EPS = 1e-9
 SUMMED = ("loss", "exit_mass", "acc4", "acc_open", "offlist", "l2_k", "l2_arrow", "l2_e", "l2_other", "l2_header",
-          "l2_other_k", "l2_other_arrow", "l2_other_e", "ent_2", "scale_2")
+          "l2_other_k", "l2_other_arrow", "l2_other_e", "ent_2", "scale_2", "l1_o", "l1_header", "ent_1")
 
 
 @dataclasses.dataclass
 class LockOpenConfig(LockUseConfig):
-    layers: int = 1
+    layers: int = 1            # 2: stage E3, the two-layer block
     dense_until: int = 2000    # checks every dense_interval steps up to here, every check_interval after
     dense_interval: int = 100
+    early_checks: str = ""     # extra check steps, comma-separated (stage E3: "10,25,50")
 
     def __post_init__(self):
         self.wf_init = "o_rms" if self.arm == "main" else "default"    # W_f at o's RMS: main (the oracle has none)
@@ -72,8 +88,14 @@ class LockOpenConfig(LockUseConfig):
             raise ValueError("--walker is required")
         if not self.run_name and not self.bench_steps:
             raise ValueError("--run_name is required")
-        if self.layers != 1:
-            raise ValueError(f"stage E2 is the one-layer block, got layers {self.layers}")
+        if self.layers not in (1, 2):
+            raise ValueError(f"layers must be 1 (stage E2) or 2 (stage E3), got {self.layers}")
+        try:
+            early = [int(x) for x in self.early_checks.split(",") if x.strip()]
+        except ValueError:
+            raise ValueError(f"early_checks must be comma-separated steps, got {self.early_checks!r}") from None
+        if any(x < 1 or x > self.steps for x in early):
+            raise ValueError(f"early_checks must lie in 1 ... steps, got {self.early_checks!r}")
         if self.score_seed == EVAL_SEED:
             raise ValueError(f"score_seed must differ from the checks' seed {EVAL_SEED}")
         if (self.steps < 1 or self.check_interval < 1 or self.dense_interval < 1 or self.steps % self.check_interval
@@ -82,6 +104,8 @@ class LockOpenConfig(LockUseConfig):
 
 
 def is_check(cfg: LockOpenConfig, step: int) -> bool:
+    if str(step) in {x.strip() for x in cfg.early_checks.split(",")}:
+        return True
     return step % (cfg.dense_interval if step <= cfg.dense_until else cfg.check_interval) == 0
 
 
@@ -136,12 +160,29 @@ def sweep_stats(imp: torch.Tensor, kstar: torch.Tensor) -> dict:
     return {"hits": hits, "invalid": (NM - valid).float() / NM, "cons_valid": cons, "modal_ok": (hits > others) & (hits > 0)}
 
 
+def donor_keys(kstar: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
+    """[B]: a key drawn uniformly from the three other than k*."""
+    return (kstar + 1 + torch.randint(0, EXITS - 1, kstar.shape, generator=gen).to(kstar.device)) % EXITS
+
+
+def swap_decisions(heads, r: dict, o2_donor: torch.Tensor, E_nodes: torch.Tensor) -> dict:
+    """{swap: [B] the open-vocabulary decision (an index among the node names) with the donor's o' in the swap's
+    layers and the sample's own elsewhere}, the lock the sample's own (r["lock"])."""
+    out = {}
+    for name, (l1, l2) in SWAPS.items():
+        o2l = [o2_donor if use else r["o2"] for use in (l1, l2)][:heads.layers]
+        x2, _, _ = heads.block(r["o2"], r["lock"], o2_layers=o2l)
+        out[name] = open_logits(heads, x2, E_nodes).argmax(-1)
+    return out
+
+
 @torch.no_grad()
 def evaluate_set(model, heads, batch: dict, n: int, isolate, num_targets: int, amp: bool, edges: int, bs: int,
-                 full: bool, E_nodes: torch.Tensor, states: bool = False) -> tuple:
+                 full: bool, E_nodes: torch.Tensor, states: bool = False, gen: torch.Generator = None) -> tuple:
     """(per sample: w, j, kstar, visited, labelled, the loss, the exit mass, acc4, acc_open, offlist, the attention;
-    with full, the sweep's stats, end to end and the ceiling; with states, o' and (main) f), (per unit, lock_mech's
-    measures: with full over the 24 mappings, else on the drawn mapping)."""
+    with full, the sweep's stats, end to end and the ceiling, and with two layers the swap test (gen: the donors'
+    keys); with states, o', (main) f and (two layers) x_1), (per unit, lock_mech's measures: with full over the 24
+    mappings, else on the drawn mapping)."""
     was = heads.training
     heads.eval()
     dev = heads.e_d.device
@@ -162,6 +203,15 @@ def evaluate_set(model, heads, batch: dict, n: int, isolate, num_targets: int, a
             row["o2"] = r["o2"].float()
             if r["f"] is not None:
                 row["f"] = r["f"].float()
+            if heads.layers == 2:
+                row["x1"] = r["x1"].float()
+        if full and heads.layers == 2:
+            kd = donor_keys(bt["kstar"], gen)
+            rd = forward(model, heads, {**bt, "kstar": kd}, n, isolate, num_targets, amp, edges)
+            follow_node = bt["exits"].gather(1, (bt["sigma"] == kd[:, None]).float().argmax(1)[:, None])[:, 0] - FIRST_NODE
+            for name, dec in swap_decisions(heads, r, rd["o2"], E_nodes).items():
+                row[f"swap_{name}_follow"] = (dec == follow_node).float()
+                row[f"swap_{name}_same"] = (dec == top).float()
         if full:
             imp, four = open_sweep(heads, r, bt, E_nodes)
             st = sweep_stats(imp, bt["kstar"])
@@ -182,6 +232,9 @@ def summarize(s: dict) -> dict:
     out = {"n": len(lab), "n_labelled": int(lab.sum()), "visit_rate": _rate(s["visited"])}
     for k in SUMMED:
         out[k] = _rate(s[k][lab]) if k in s else None
+    for k in s:
+        if k.startswith("swap_"):
+            out[k] = _rate(s[k][lab])
     if "hits" in s:
         cv = s["cons_valid"][lab]
         cv = cv[~torch.isnan(cv)]
@@ -205,19 +258,20 @@ def score(model, heads, seed: int, samples: int, edges: int, num_targets: int, n
     """{"by_w": {w: summarize}, "pooled": summarize, "mech": lock_mech's summary over the pooled units; with probes,
     "probes": K on o' and f}."""
     per, units = {}, []
+    gen = torch.Generator().manual_seed(SWAP_SEED)
     for w in DEPTHS:
         per[w], u = evaluate_set(model, heads, lock_set(seed, w, samples, edges, num_targets, listing=True), n, isolate,
-                                 num_targets, amp, edges, bs, full, E_nodes, probes)
+                                 num_targets, amp, edges, bs, full, E_nodes, probes, gen)
         units.append(u)
     pooled = {k: torch.cat([p[k] for p in per.values()]) for k in next(iter(per.values()))}
     extra = {}
     if probes:
         lab = pooled["labelled"]
         extra["probes"] = {k: linear_probe(pooled[k][lab], pooled["kstar"][lab]) if k in pooled else None
-                           for k in ("o2", "f")}
+                           for k in ("o2", "f", "x1")}
         for p in list(per.values()) + [pooled]:
-            p.pop("o2", None)
-            p.pop("f", None)
+            for k in ("o2", "f", "x1"):
+                p.pop(k, None)
     u = {k: torch.cat([x[k] for x in units]) for k in units[0]}
     return {"seed": seed, "samples": samples, "by_w": {str(w): summarize(p) for w, p in per.items()},
             "pooled": summarize(pooled), "mech": mech_summary(u), **extra}
@@ -303,7 +357,7 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
                         num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
                         prefetch_factor=4 if cfg.num_workers > 0 else None)
     it = iter(loader)
-    losses, accs, opens, times, grads = [], [], [], [], []
+    losses, accs, opens, times, grads, since = [], [], [], [], [], []
     heads.train()
     total = cfg.bench_steps if bench else cfg.steps
     while step < total:
@@ -316,8 +370,9 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
         loss = open_loss(lo, bt, r["labelled"])
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        grads.append([float(m[0].weight.grad.norm()) if m[0].weight.grad is not None else 0.0
-                      for m in (heads.b_q, heads.b_k)])
+        grads.append([float(m[li].weight.grad.norm()) if m[li].weight.grad is not None else 0.0
+                      for li in range(cfg.layers) for m in (heads.b_q, heads.b_k)])
+        since.append(grads[-1])
         torch.nn.utils.clip_grad_norm_(heads.parameters(), cfg.grad_clip)
         opt.step()
         step += 1
@@ -334,18 +389,24 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
             log({"step": step, "train/loss": statistics.mean(losses), "train/acc4": statistics.mean(accs),
                  "train/acc_open": statistics.mean(opens), "lr": lr_at(step - 1, cfg),
                  "time/step_ms": 1000 * statistics.median(times),
-                 "grad/q1": statistics.mean(x[0] for x in grads), "grad/k1": statistics.mean(x[1] for x in grads)})
+                 **{f"grad/{nm}{li + 1}": statistics.mean(x[2 * li + c] for x in grads)
+                    for li in range(cfg.layers) for c, nm in enumerate(("q", "k"))}})
             losses, accs, opens, times, grads = [], [], [], [], []
         if is_check(cfg, step):
             c = score(model, heads, EVAL_SEED, cfg.check_samples, edges, nt, n, isolate, amp, cfg.eval_bs, False,
                       E_nodes, True)
             p, m = c["pooled"], c["mech"] or {}
+            c["grads"] = {f"{nm}{li + 1}": statistics.mean(x[2 * li + ci] for x in since)
+                          for li in range(cfg.layers) for ci, nm in enumerate(("q", "k"))} if since else None
+            since = []
             log({"step": step, "check": c})
             print(f"step {step}: check loss {_f(p['loss'])} (ln 2048 {LN_V:.3f}, ln 4 {LN_4:.3f}), exit mass "
                   f"{_f(p['exit_mass'])}, within four {_f(p['acc4'])}, open {_f(p['acc_open'])}, off-list "
                   f"{_f(p['offlist'])}; entropy {_f(p['ent_2'])}, logit scale {_f(p['scale_2'])}; z correct "
                   f"{_f((m.get('z_correct') or [None] * 3)[1], 2)}, z wrong {_f((m.get('z_wrong') or [None] * 3)[1], 2)}; "
-                  f"the probes for K on o' {_f(c['probes']['o2'])}, on f {_f(c['probes']['f'])}", flush=True)
+                  f"the probes for K on o' {_f(c['probes']['o2'])}, on f {_f(c['probes']['f'])}"
+                  + (f", on x_1 {_f(c['probes']['x1'])}; layer 1 on O {_f(p['l1_o'])}" if cfg.layers == 2 else ""),
+                  flush=True)
         if step % cfg.ckpt_interval == 0:
             save()
         if stop_after is not None and step >= stop_after and step < total:
@@ -364,11 +425,13 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
         wf = json.load(f).get("wf_scale")
     checks = [r for r in rows if "check" in r]
     fm, fa = first_at(checks, "exit_mass", MASS_LINE), first_at(checks, "acc4", ACC4_LINE)
+    fo = first_at(checks, "acc_open", FIRST_LINE)
     pred2 = None if fa is None else (fm is not None and fm <= fa)
     res = {"run": cfg.run_name, "kind": "lock_open", "arm": cfg.arm, "attn": cfg.attn, "layers": cfg.layers,
            "seed": cfg.seed, "walker": cfg.walker, "walker_step": wstep, "status": "completed", "end_step": step,
            "num_params": num_params, "n_max": n, "wf_init": cfg.wf_init, "wf_scale": wf,
-           "first_mass_at": fm, "first_acc4_at": fa, "prediction2": pred2,
+           "first_mass_at": fm, "first_acc4_at": fa, "prediction2": pred2, "first_open_at": fo,
+           "early_checks": cfg.early_checks,
            "collapse": collapse_measures(rows, 1),
            "stalled": stalled(s["pooled"]), "last_check_probes": checks[-1]["check"].get("probes") if checks else None,
            "score": s, **run_case(cfg.arm, s)}
@@ -384,7 +447,8 @@ def print_run(r: dict) -> None:
     s = r["score"]
     p = s["pooled"]
     over = "visited" if r["arm"] == "main" else "all"
-    print(f"## {r['run']} (stage E2, open vocabulary; arm {r['arm']}, attention {r['attn']}, seed {r['seed']}; walker "
+    stage = "E3, two layers" if r.get("layers", 1) == 2 else "E2"
+    print(f"## {r['run']} (stage {stage}, open vocabulary; arm {r['arm']}, attention {r['attn']}, seed {r['seed']}; walker "
           f"{r['walker']} at step {r['walker_step']}; step {r['end_step']}; {r['num_params']:,} trainable parameters; "
           f"split eval seed {s['seed']}, {s['samples']} per w; over the {over} samples)\n")
     print(f"| w | n | visit rate | over the sweep (open) | within four | invalid | consistency over valid, median | "
@@ -405,10 +469,19 @@ def print_run(r: dict) -> None:
               f"and query {lm._qs(m['z_walk'])}, z other graph nodes {lm._qs(m['z_other'])}; the correct exit from its "
               f"own e {_f(d['c_correct_e'], 2)}, a wrong exit from its own e {_f(d['w_own_e'], 2)} (below 0 in "
               f"{_f(d['w_own_e_negative'])}); **{m['reading']}**")
+        if "c_layer2" in d:
+            print(f"- each layer's part of the score (z units): the correct exit, layer 1 {_f(d['c_layer1'], 2)}, layer 2 "
+                  f"{_f(d['c_layer2'], 2)}; a wrong exit, layer 1 {_f(d['w_layer1'], 2)}, layer 2 {_f(d['w_layer2'], 2)}")
     print(f"- the attention, on the correct entry: K {_f(p['l2_k'])}, > {_f(p['l2_arrow'])}, e {_f(p['l2_e'])}; the "
           f"other entries {_f(p['l2_other'])} (K {_f(p['l2_other_k'])}, > {_f(p['l2_other_arrow'])}, e "
           f"{_f(p['l2_other_e'])}); \"lock:\" {_f(p['l2_header'])}; entropy {_f(p['ent_2'])} (uniform "
           f"{_f(math.log(13))}), logit scale {_f(p['scale_2'])}")
+    if r.get("layers", 1) == 2:
+        print(f"- layer 1 (query from e_D): on O {_f(p['l1_o'])}, on \"lock:\" {_f(p['l1_header'])}; entropy "
+              f"{_f(p['ent_1'])} (uniform {_f(math.log(14))})")
+        print("- the swap test (exact donors: the same sample, another key; the drawn mapping): " + "; ".join(
+            f"donor's o' in {nm.replace('layer', 'layer ')}{' only' if nm != 'both' else ' layers'}: follows the donor "
+            f"{_f(p.get(f'swap_{nm}_follow'))}, unchanged {_f(p.get(f'swap_{nm}_same'))}" for nm in SWAPS))
     if r.get("wf_scale"):
         w = r["wf_scale"]
         print(f"- W_f at o's scale (the step-0 batch): factor {w['factor']:.3f}; rms(o) {w['rms_o']:.4f}, the update's "
@@ -417,7 +490,9 @@ def print_run(r: dict) -> None:
     print(f"- through step 1000: the lowest entropy {_f(c.get('min_entropy'))}, the lowest gradient norm on W_q "
           f"{_e(c.get('min_grad_q'))}; the probe for K on o' first above 0.9 at {c.get('first_probe_above') or 'none'}")
     lc = r.get("last_check_probes") or {}
-    print(f"- the probes at the last check: K on o' {_f(lc.get('o2'))}, on f {_f(lc.get('f'))}")
+    print(f"- the probes at the last check: K on o' {_f(lc.get('o2'))}, on f {_f(lc.get('f'))}"
+          + (f", on x_1 {_f(lc.get('x1'))}" if r.get("layers", 1) == 2 else ""))
+    print(f"- the first check at or above {FIRST_LINE} (open vocabulary, the drawn mapping): {r.get('first_open_at') or 'none'}")
     pred2 = {None: "within four never reached 0.5", True: "met", False: "not met"}[r["prediction2"]]
     print(f"- the first check with exit mass >= {MASS_LINE}: {r['first_mass_at'] or 'none'}; with within-four "
           f"accuracy >= {ACC4_LINE}: {r['first_acc4_at'] or 'none'} (prediction 2: {pred2})")
@@ -430,11 +505,14 @@ def print_checks(run_dir: str) -> None:
     with open(os.path.join(run_dir, "metrics.jsonl")) as f:
         rows = [json.loads(line) for line in f]
     train_rows = {row["step"]: row for row in rows if "train/loss" in row}
+    two = any("x1" in (row["check"].get("probes") or {}) for row in rows if "check" in row)
     print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED}, the drawn mapping; "
           f"the loss against ln 2048 {LN_V:.3f} and ln 4 {LN_4:.3f})\n")
     print("| step | loss | exit mass | within four | open | off-list | z correct | z wrong | top-1 (all) | correct from "
-          "its e | wrong from its e | on the correct e | entropy | logit scale | grad W_q | grad W_k | probe o' | probe f |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "its e | wrong from its e | on the correct e | entropy | logit scale | grad W_q | grad W_k | probe o' | probe f |"
+          + (" layer 1 on O | layer 1 entropy | layer 2 on K / > / e (correct entry) | grad W_q1 | grad W_q2 | probe x_1 |"
+             if two else ""))
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|" + ("---|" * 6 if two else ""))
     for row in rows:
         if "check" not in row:
             continue
@@ -446,19 +524,28 @@ def print_checks(run_dir: str) -> None:
               f"{_f(p['offlist'])} | {_f((m.get('z_correct') or [None] * 3)[1], 2)} | "
               f"{_f((m.get('z_wrong') or [None] * 3)[1], 2)} | {_f(m.get('top1'))} | {_f(d.get('c_correct_e'), 2)} | "
               f"{_f(d.get('w_own_e'), 2)} | {_f(p['l2_e'])} | {_f(p['ent_2'])} | {_f(p['scale_2'])} | "
-              f"{_e(g.get('grad/q1'))} | {_e(g.get('grad/k1'))} | {_f(pr.get('o2'))} | {_f(pr.get('f'))} |")
+              f"{_e(g.get('grad/q1'))} | {_e(g.get('grad/k1'))} | {_f(pr.get('o2'))} | {_f(pr.get('f'))} |"
+              + (f" {_f(p.get('l1_o'))} | {_f(p.get('ent_1'))} | {_f(p['l2_k'])} / {_f(p['l2_arrow'])} / {_f(p['l2_e'])} | "
+                 f"{_e((row['check'].get('grads') or {}).get('q1'))} | {_e((row['check'].get('grads') or {}).get('q2'))} | "
+                 f"{_f(pr.get('x1'))} |" if two else ""))
     print()
 
 
-def compare(runs: list) -> dict:
-    """Per attention type: the oracle's precondition (3 of 3) and main's verdict (>= SEEDS_NEEDED of 3), read only if
-    the precondition holds; prediction 1 over the passing runs (positive retrieval or hybrid), prediction 2 over the
-    runs."""
+def group_of(r: dict) -> str:
+    """The report's group: the attention type (E2), with ", two layers" for E3."""
+    return r.get("attn", "dot") + (", two layers" if r.get("layers", 1) == 2 else "")
+
+
+def compare(runs: list, baseline: list = None) -> dict:
+    """Per group (attention type and number of layers): the oracle's precondition (3 of 3) and main's verdict (>=
+    SEEDS_NEEDED of 3), read only if the precondition holds; prediction 1 (E2) / 4 (E3) over the passing runs
+    (positive retrieval or hybrid), E2's prediction 2 over the runs; for E3, the swap lines over the passing runs and
+    prediction 3 (each passing run's first check at or above FIRST_LINE later than its baseline's: the E2 run of the
+    same arm, attention and seed)."""
+    base = {(b["arm"], b.get("attn", "dot"), b["seed"]): b for b in baseline or [] if b.get("layers", 1) == 1}
     out = {}
-    for attn in ATTNS:
-        rs = [r for r in runs if r.get("attn", "dot") == attn]
-        if not rs:
-            continue
+    for key in sorted({group_of(r) for r in runs}):
+        rs = [r for r in runs if group_of(r) == key]
         arms = {a: {r["seed"]: r for r in rs if r["arm"] == a} for a in ARMS}
         orc = arms["oracle"]
         o_passed = sum(r["case"] == "pass" for r in orc.values())
@@ -466,37 +553,76 @@ def compare(runs: list) -> dict:
         passed, verdict = _verdict({s: r["case"] for s, r in arms["main"].items()})
         passing = [r for r in rs if r["case"] == "pass"]
         retr = sum((r["score"].get("mech") or {}).get("reading") in ("positive retrieval", "hybrid") for r in passing)
-        out[attn] = {"oracle_passed": o_passed, "oracle_runs": len(orc), "oracle": oracle, "main_passed": passed,
-                     "main_runs": len(arms["main"]), "verdict": verdict,
-                     "reading": {"holds": verdict, "fails": "not read", "incomplete": "pending"}[oracle],
-                     "passing": len(passing), "passing_retrieval": retr,
-                     "pred2_met": sum(r["prediction2"] is True for r in rs),
-                     "pred2_not_met": sum(r["prediction2"] is False for r in rs),
-                     "pred2_na": sum(r["prediction2"] is None for r in rs),
-                     "stalled": sorted(r["run"] for r in rs if r["stalled"])}
+        c = {"oracle_passed": o_passed, "oracle_runs": len(orc), "oracle": oracle, "main_passed": passed,
+             "main_runs": len(arms["main"]), "verdict": verdict,
+             "reading": {"holds": verdict, "fails": "not read", "incomplete": "pending"}[oracle],
+             "passing": len(passing), "passing_retrieval": retr,
+             "pred2_met": sum(r.get("prediction2") is True for r in rs),
+             "pred2_not_met": sum(r.get("prediction2") is False for r in rs),
+             "pred2_na": sum(r.get("prediction2") is None for r in rs),
+             "stalled": sorted(r["run"] for r in rs if r.get("stalled")), "layers": rs[0].get("layers", 1)}
+        if c["layers"] == 2:
+            sp = lambda r, k: (r["score"]["pooled"].get(k) or 0)  # noqa: E731
+            c["swap1_follow"] = sum(sp(r, "swap_layer1_follow") >= SWAP_LINE - EPS for r in passing)
+            c["swap2_same"] = sum(sp(r, "swap_layer2_same") >= SWAP_LINE - EPS for r in passing)
+            later = {}
+            for r in passing:
+                b = base.get((r["arm"], r.get("attn", "dot"), r["seed"]))
+                if b is not None:
+                    e3, e2 = r.get("first_open_at"), b.get("first_open_at")
+                    later[r["run"]] = {"e3": e3, "e2": e2, "later": e3 is not None and e2 is not None and e3 > e2}
+            c["first_vs_e2"] = later
+            c["pred3_met"] = sum(v["later"] for v in later.values())
+        out[key] = c
     return out
 
 
-def report(run_dirs: list) -> dict:
+def first_open_from(run_dir: str):
+    """A run's first check at or above FIRST_LINE (open vocabulary), from its metrics (E2's results predate the
+    field)."""
+    with open(os.path.join(run_dir, "metrics.jsonl")) as f:
+        checks = [r for r in (json.loads(line) for line in f) if "check" in r]
+    return first_at(checks, "acc_open", FIRST_LINE)
+
+
+def load_results(run_dirs: list) -> list:
     runs = []
-    for d in run_dirs:
+    for d in run_dirs or []:
         path = os.path.join(d, "result.json")
         if not os.path.exists(path):
             print(f"{d}: no result.json\n")
             continue
         with open(path) as f:
-            runs.append(json.load(f))
-    runs.sort(key=lambda r: (ATTNS.index(r.get("attn", "dot")), ARMS.index(r["arm"]), r["seed"]))
+            r = json.load(f)
+        if r.get("first_open_at") is None:
+            r["first_open_at"] = first_open_from(d)
+        runs.append(r)
+    return runs
+
+
+def report(run_dirs: list, baseline_dirs: list = None) -> dict:
+    runs = load_results(run_dirs)
+    runs.sort(key=lambda r: (r.get("layers", 1), ATTNS.index(r.get("attn", "dot")), ARMS.index(r["arm"]), r["seed"]))
     for r in runs:
         print_run(r)
-    c = compare(runs)
-    for attn, v in c.items():
-        print(f"**{attn}: the oracle (>= {ORACLE_LINE} in 3 of 3): {v['oracle']}** ({v['oracle_passed']} of "
-              f"{v['oracle_runs']}); **main: passes in {v['main_passed']} of {v['main_runs']} ({v['verdict']}); read: "
-              f"{v['reading']}**. Prediction 1: positive retrieval or hybrid in {v['passing_retrieval']} of "
-              f"{v['passing']} passing runs. Prediction 2: met in {v['pred2_met']}, not met in {v['pred2_not_met']}, "
-              f"within four never at 0.5 in {v['pred2_na']}. Found the candidates, never used the key: "
-              f"{', '.join(v['stalled']) or 'none'}")
+    c = compare(runs, load_results(baseline_dirs) if baseline_dirs else None)
+    for key, v in c.items():
+        line = (f"**{key}: the oracle (>= {ORACLE_LINE} in 3 of 3): {v['oracle']}** ({v['oracle_passed']} of "
+                f"{v['oracle_runs']}); **main: passes in {v['main_passed']} of {v['main_runs']} ({v['verdict']}); read: "
+                f"{v['reading']}**. ")
+        if v["layers"] == 1:
+            line += (f"Prediction 1: positive retrieval or hybrid in {v['passing_retrieval']} of {v['passing']} passing "
+                     f"runs. Prediction 2: met in {v['pred2_met']}, not met in {v['pred2_not_met']}, within four never "
+                     f"at 0.5 in {v['pred2_na']}. ")
+        else:
+            pairs = ", ".join(f"{k} {x['e3'] or 'none'} vs {x['e2'] or 'none'}" for k, x in v["first_vs_e2"].items())
+            line += (f"Prediction 3 (the first check at or above {FIRST_LINE} later than E2's, same arm and seed): "
+                     f"{v['pred3_met']} of {len(v['first_vs_e2'])} passing runs with a baseline ({pairs or 'no baseline'}). "
+                     f"Prediction 4, over the {v['passing']} passing runs: positive retrieval or hybrid in "
+                     f"{v['passing_retrieval']}; the layer-1 swap followed >= {SWAP_LINE} in {v['swap1_follow']}; the "
+                     f"layer-2 swap unchanged >= {SWAP_LINE} in {v['swap2_same']}. ")
+        line += f"Found the candidates, never used the key: {', '.join(v['stalled']) or 'none'}"
+        print(line)
     return c
 
 
@@ -504,6 +630,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
     p.add_argument("--checks", nargs="+", default=None)
+    p.add_argument("--baseline", nargs="+", default=None)
     for f in dataclasses.fields(LockOpenConfig):
         p.add_argument(f"--{f.name}", type=type(f.default), default=f.default)
     return p.parse_args(argv)
@@ -513,7 +640,7 @@ def main(argv=None):
     a = parse_args(argv)
     if a.report or a.checks:
         if a.report:
-            report(a.report)
+            report(a.report, a.baseline)
         for d in a.checks or []:
             print_checks(d)
         return

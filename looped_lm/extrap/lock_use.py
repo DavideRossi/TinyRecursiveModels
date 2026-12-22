@@ -195,26 +195,28 @@ class LockHeads(Heads):
         f = (a[..., None] * self.fb_v(rec)).sum(1)
         return (f, a) if return_attn else f
 
-    def block(self, o2: torch.Tensor, lock: torch.Tensor) -> tuple:
+    def block(self, o2: torch.Tensor, lock: torch.Tensor, o2_layers: list = None, return_states: bool = False) -> tuple:
         """(the last layer's x [B, W], per layer the weights a [B, 1 + LOCK], per layer the logits (self.logits)
-        [B, 1 + LOCK], -inf where not attended): over [o'; lock [B, LOCK, W]] (O first). layers 1: the query from
-        o', O not attended (its weight 0)."""
-        o2 = o2.float()
-        s_all = torch.cat([o2[:, None], lock.float()], 1)
-        valid = torch.ones(s_all.shape[:2], dtype=torch.bool, device=s_all.device)
+        [B, 1 + LOCK], -inf where not attended; with return_states, per layer x): over [o'; lock [B, LOCK, W]] (O
+        first). layers 1: the query from o', O not attended (its weight 0). o2_layers: per layer the o' it reads (the
+        swap test; default o2 in every layer)."""
+        o2l = [o2.float()] * self.layers if o2_layers is None else [t.float() for t in o2_layers]
+        lock = lock.float()
+        valid = torch.ones(lock.shape[0], 1 + lock.shape[1], dtype=torch.bool, device=lock.device)
         if self.layers == 1:
             valid[:, 0] = False
-        x = self.e_d.expand(len(s_all), -1)
-        attn, logits = [], []
-        for q_, k_, v_, nx, ns in zip(self.b_q, self.b_k, self.b_v, self.n_x, self.n_s):
-            s = ns(s_all)
-            q = q_(nx(o2 if self.layers == 1 else x))
+        x = self.e_d.expand(len(lock), -1)
+        attn, logits, xs = [], [], []
+        for li, (q_, k_, v_, nx, ns) in enumerate(zip(self.b_q, self.b_k, self.b_v, self.n_x, self.n_s)):
+            s = ns(torch.cat([o2l[li][:, None], lock], 1))
+            q = q_(nx(o2l[li] if self.layers == 1 else x))
             z = self.logits(k_(s), q).masked_fill(~valid, float("-inf"))
             a = z.softmax(-1)
             x = x + (a[..., None] * v_(s)).sum(1)
             attn.append(a)
             logits.append(z)
-        return x, attn, logits
+            xs.append(x)
+        return (x, attn, logits, xs) if return_states else (x, attn, logits)
 
     def decide(self, x2: torch.Tensor, cand: torch.Tensor) -> torch.Tensor:
         """The decision's logits [B, 4]: (W_o norm(x_2)) . E(e_i) / sqrt(W), cand [B, 4, W] the exits' embeddings."""
@@ -289,7 +291,8 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
             sigma: torch.Tensor = None, listing: torch.Tensor = None) -> dict:
     """Walk 1 (no gradient), the arm's o', the lock and the block: {scores [B, 4], choice [B] (a candidate),
     visited, labelled, outcome, node, stop, o, f, o2, a1, a2 [B, 1 + LOCK] (the first and the last layer's
-    weights: the same layer with layers 1), z1, z2 (their logits), table, header, cand, x2 (the block's output)}. Tests:
+    weights: the same layer with layers 1), z1, z2 (their logits), table, header, cand, x2 (the block's output),
+    x1 (D's state after the first layer), lock}. Tests:
     force_visit, mask_keyed (the keyed entry left out of the record), gate_off (o' = o), detach ("record": the
     key's gradient through the record cut; "lock": through the lock's tokens), sigma and listing (the lock
     built under these instead of the sample's)."""
@@ -326,12 +329,13 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
         header = header_state(model, heads, edges)
     table, header = table.float(), header.float()
     lock = lock_of(table, header, bt["sigma"] if sigma is None else sigma, bt["listing"] if listing is None else listing)
-    x2, attn, z = heads.block(o2, lock)
+    x2, attn, z, xs = heads.block(o2, lock, return_states=True)
     cand = model.embed.weight.detach().float()[bt["exits"]]
     scores = heads.decide(x2, cand)
     return {"scores": scores, "choice": scores.argmax(-1), "visited": visited, "labelled": labelled,
             "outcome": out3, "node": node, "stop": stop, "dec": dec, "o": o, "f": f, "o2": o2, "a1": attn[0],
-            "a2": attn[-1], "z1": z[0], "z2": z[-1], "table": table, "header": header, "cand": cand, "x2": x2}
+            "a2": attn[-1], "z1": z[0], "z2": z[-1], "table": table, "header": header, "cand": cand, "x2": x2,
+            "x1": xs[0], "lock": lock}
 
 
 def decision_loss(r: dict, bt: dict) -> torch.Tensor:

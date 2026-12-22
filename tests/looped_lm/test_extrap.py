@@ -4338,7 +4338,8 @@ def test_lock_mech():
     four exits reproduces the trained logits; the decomposition by position sums to each exit's score, and in z
     units to its z; the roles sum to the correct exit's z and the wrong exits' mean z, the attention groups to 1;
     the node groups; rank and top-1 on hand-set scores; the readings on hand-set medians; the sweep's accuracy
-    equals lock_use's; a run evaluated end to end, the report; two-layer runs refused."""
+    equals lock_use's; a run evaluated end to end, the report; two layers (stage E3): the terms sum to the decision
+    vector, the positions' parts to the layers' parts, a run evaluated."""
     import contextlib
     import io
     from looped_lm.extrap import lock_mech as lm
@@ -4375,7 +4376,7 @@ def test_lock_mech():
                 for k in (0, 7, 23):
                     sig = torch.tensor(MAPPINGS[k]).expand(len(bt["tok"]), -1)
                     lock = lu.lock_of(r["table"], r["header"], sig, bt["listing"])
-                    terms, a, x = lm.terms_of(h, r["o2"], lock)
+                    terms, a, x, _ = lm.terms_of(h, r["o2"], lock)
                     x2, attn_, _ = h.block(r["o2"], lock)
                     assert torch.equal(x, x2) and torch.equal(a, attn_[0]) and float(a[:, 0].abs().max()) == 0
                     q = h.w_o(h.o_norm(x))
@@ -4438,12 +4439,22 @@ def test_lock_mech():
             assert json.load(f)["runs"][0]["run"] == "o1"
         for want in ("the mechanism check", "z wrong exits", "own entry K / > / e", "| o1 |", "own e term < 0"):
             assert want in out.getvalue(), want
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                lm.evaluate([os.path.join(d, "o2")], os.path.join(d, "mech2"), "cpu", 3, 90123, 8)
-            raise AssertionError("a two-layer run accepted")
-        except ValueError:
-            pass
+        with contextlib.redirect_stdout(io.StringIO()):                   # two layers (stage E3): decomposed too
+            r2 = lm.evaluate([os.path.join(d, "o2")], os.path.join(d, "mech2"), "cpu", 3, 90123, 8)["runs"][0]
+        assert r2["units"] == 12 * 24 and {"c_layer1", "c_layer2", "w_layer1", "w_layer2"} <= set(r2["decomposition"])
+        dd = r2["decomposition"]
+        c_sum = sum(dd[f"c_{g}_{tk}"] for g in ("correct", "wrongents") for tk in lm.TOKENS) + dd["c_header"] + dd["c_o"]
+        assert abs(c_sum - (dd["c_layer1"] + dd["c_layer2"])) < 1e-4      # the positions' parts = the layers' parts
+        torch.manual_seed(3)
+        h2 = lu.new_heads(model, "main", layers=2)
+        with torch.no_grad():
+            h2.o_norm.weight.mul_(1.5)
+            r = lu.forward(model, h2, bt, n, iso, nt, False, E, force_visit=True)
+            terms, a, x, lt = lm.terms_of(h2, r["o2"], r["lock"])
+            assert torch.allclose(terms.sum(1), h2.w_o(h2.o_norm(x)), atol=1e-5, rtol=1e-4)
+            assert torch.allclose(terms[:, 1:].sum(1), lt.sum(1), atol=1e-5, rtol=1e-4) and lt.shape[1] == 2
+            assert torch.allclose((terms.sum(1) @ En.T / sq).gather(1, bt["exits"] - FIRST_NODE), r["scores"],
+                                  atol=1e-5, rtol=1e-4)
 
 
 def test_lock_open():
@@ -4530,7 +4541,8 @@ def test_lock_open():
         assert [x["step"] for x in rows if "check" in x] == [1, 2, 4]
         assert all({"grad/q1", "grad/k1", "train/acc4", "train/acc_open"} <= set(x) for x in rows if "train/loss" in x)
         ck = [x["check"] for x in rows if "check" in x]
-        assert all(set(c["probes"]) == {"o2", "f"} and c["mech"]["units"] == 12 for c in ck)    # the oracle: all, drawn
+        assert all(set(c["probes"]) == {"o2", "f", "x1"} and c["probes"]["x1"] is None and c["mech"]["units"] == 12
+                   for c in ck)                                                    # the oracle: all, drawn
         for r_ in (r_od, r_oq, r_mq):
             p = r_["score"]["pooled"]
             assert r_["kind"] == "lock_open" and r_["case"] in ("pass", "fail") and set(r_["score"]["by_w"]) == {"1", "2", "3", "4"}
@@ -4567,7 +4579,7 @@ def test_lock_open():
         assert c["qknorm"]["passing"] == 5 and c["qknorm"]["passing_retrieval"] == 4
         assert (c["qknorm"]["pred2_met"], c["qknorm"]["pred2_not_met"], c["qknorm"]["pred2_na"]) == (4, 1, 1)
         assert c["dot"]["oracle"] == "fails" and c["dot"]["reading"] == "not read"
-        for bad in (dict(layers=2), dict(attn="x"), dict(arm="pooling"), dict(score_seed=12345), dict(steps=5),
+        for bad in (dict(layers=3), dict(attn="x"), dict(arm="pooling"), dict(score_seed=12345), dict(steps=5),
                     dict(dense_until=3), dict(walker="")):
             try:
                 lo.LockOpenConfig(**dict(kw, run_name="x", **bad)).validate()
@@ -4577,6 +4589,108 @@ def test_lock_open():
         lo.LockOpenConfig(**dict(kw, run_name="x", arm="oracle", attn="qknorm")).validate()
         a = lo.parse_args(["--walker", wd, "--run_name", "r", "--attn", "qknorm"])
         assert a.layers == 1 and a.steps == 10000 and a.check_interval == 500 and a.dense_until == 2000 and a.dense_interval == 100
+
+
+def test_lock_open_two_layers():
+    """Stage E3 (lock_open with two layers): the block with the same o' in both layers is the block; the swap code
+    with the sample's own o' as the donor reproduces the unswapped decision in every swap; with the donor's o' in both
+    layers it is the donor's own decision; the donors' keys differ from k*; x_1 is the first layer's state; the
+    early checks (10, 25, 50; 39 checks in 10,000 steps) and a run's check steps; a two-layer run: the probe on x_1,
+    layer 1's mass on O, the gradient norms per layer at each check, the swap test, the decomposition per layer, the
+    report against an E2 baseline; prediction 3 and the swap lines in compare; refusals."""
+    import contextlib
+    import io
+    from looped_lm.extrap import lock_mech as lm
+    from looped_lm.extrap import lock_open as lo
+    from looped_lm.extrap import lock_use as lu
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention_data import FIRST_NODE, lock_batch
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = load_walker(wd, "cpu")
+        iso, E, nt = isolation(t), t["edges"], data.num_targets
+        bt = lock_batch("eval", 90123, 0, 12, E, nt, stream=1, listing=True)
+        En = lm.node_embeddings(model)
+        for arm in ("main", "oracle"):
+            torch.manual_seed(4)
+            h = lu.new_heads(model, arm, layers=2)
+            with torch.no_grad():
+                for p_ in list(h.b_q.parameters()) + list(h.b_k.parameters()):
+                    p_.mul_(30)                       # sharp attention, so a swapped o' matters
+                r = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+                x, attn, _, xs = h.block(r["o2"], r["lock"], return_states=True)
+                assert torch.equal(x, r["x2"]) and torch.equal(xs[0], r["x1"]) and torch.equal(xs[1], x)
+                x_same, _, _ = h.block(r["o2"], r["lock"], o2_layers=[r["o2"], r["o2"]])
+                assert torch.equal(x_same, x)
+                top = lo.open_logits(h, r["x2"], En).argmax(-1)
+                for name, dec in lo.swap_decisions(h, r, r["o2"], En).items():
+                    assert torch.equal(dec, top), name                       # identical o': the unswapped decision
+                kd = lo.donor_keys(bt["kstar"], torch.Generator().manual_seed(0))
+                assert not (kd == bt["kstar"]).any() and set(kd.tolist()) <= {0, 1, 2, 3}
+                rd = lu.forward(model, h, {**bt, "kstar": kd}, n, iso, nt, False, E, force_visit=True)
+                assert not torch.allclose(rd["o2"], r["o2"])
+                sw = lo.swap_decisions(h, r, rd["o2"], En)
+                assert torch.equal(sw["both"], lo.open_logits(h, rd["x2"], En).argmax(-1))   # the donor's own decision
+                x_l1, a_l1, _ = h.block(r["o2"], r["lock"], o2_layers=[rd["o2"], r["o2"]])
+                assert not torch.allclose(a_l1[0], attn[0])                    # layer 1 reads the donor's o'
+                _, _, z_ref = h.block(r["o2"], r["lock"])
+                _, a_l2, z_l2 = h.block(r["o2"], r["lock"], o2_layers=[r["o2"], rd["o2"]])
+                assert torch.equal(a_l2[0], attn[0]) and torch.equal(z_l2[0], z_ref[0])   # layer 2 only: layer 1 untouched
+                assert not torch.allclose(z_l2[1][:, 0], z_ref[1][:, 0])          # layer 2's key at O is the donor's
+        # the early checks
+        cfg = lo.LockOpenConfig(walker=wd, run_name="x", layers=2, early_checks="10,25,50")
+        cfg.validate()
+        steps = [s_ for s_ in range(1, 10001) if lo.is_check(cfg, s_)]
+        assert steps[:5] == [10, 25, 50, 100, 200] and len(steps) == 39 and not lo.is_check(cfg, 20)
+        for bad in (dict(early_checks="0"), dict(early_checks="a,b"), dict(layers=3), dict(early_checks="20000")):
+            try:
+                lo.LockOpenConfig(**dict(dict(walker=wd, run_name="x"), **bad)).validate()
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        # runs: an E2 baseline and an E3 run (oracle: every sample labelled)
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, dense_until=2, dense_interval=2, check_samples=3,
+                  score_samples=3, log_interval=1, ckpt_interval=100, num_workers=0, device="cpu", batch_size=4,
+                  warmup_steps=2, eval_bs=8)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            lo.train(lo.LockOpenConfig(run_name="e2", arm="oracle", **kw))
+            r3 = lo.train(lo.LockOpenConfig(run_name="e3", arm="oracle", layers=2, early_checks="1,3", **kw))
+            r3m = lo.train(lo.LockOpenConfig(run_name="e3m", arm="main", layers=2, early_checks="1,3", **kw))
+        assert "on x_1" in out.getvalue() and "layer 1 on O" in out.getvalue()
+        with open(os.path.join(d, "e3", "metrics.jsonl")) as f:
+            rows = [json.loads(line) for line in f]
+        ck = [x for x in rows if "check" in x]
+        assert [x["step"] for x in ck] == [1, 2, 3, 4]
+        assert all(set(x["check"]["grads"]) == {"q1", "k1", "q2", "k2"} and x["check"]["grads"]["q1"] > 0 for x in ck)
+        assert all(x["check"]["probes"]["x1"] is not None and "l1_o" in x["check"]["pooled"] for x in ck)
+        assert all({"grad/q1", "grad/k1", "grad/q2", "grad/k2"} <= set(x) for x in rows if "train/loss" in x)
+        p = r3["score"]["pooled"]
+        for nm in lo.SWAPS:
+            assert 0 <= p[f"swap_{nm}_follow"] <= 1 and 0 <= p[f"swap_{nm}_same"] <= 1
+        assert r3["layers"] == 2 and "first_open_at" in r3 and r3["early_checks"] == "1,3"
+        assert {"c_layer1", "c_layer2"} <= set(r3["score"]["mech"]["decomposition"]) and r3m["layers"] == 2
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            c = lo.report([os.path.join(d, "e3"), os.path.join(d, "e3m")], [os.path.join(d, "e2")])
+            lo.main(["--checks", os.path.join(d, "e3")])
+            lo.main(["--report", os.path.join(d, "e3"), "--baseline", os.path.join(d, "e2")])
+        for want in ("stage E3, two layers", "the swap test", "layer 1 (query from e_D): on O", "on x_1",
+                     "Prediction 3", "Prediction 4", "**dot, two layers:", "each layer's part", "probe x_1",
+                     "the first check at or above 0.98"):
+            assert want in out.getvalue(), want
+        assert set(c) == {"dot, two layers"}
+        fake = lambda a, seed, case, fo, f1, s2, layers=2: {  # noqa: E731
+            "run": f"{a}{layers}{seed}", "arm": a, "attn": "dot", "seed": seed, "case": case, "layers": layers,
+            "first_open_at": fo, "stalled": False,
+            "score": {"mech": {"reading": "positive retrieval"}, "pooled": {"swap_layer1_follow": f1, "swap_layer2_same": s2}}}
+        runs = [fake("oracle", k, "pass", 500, 0.95, 0.97) for k in range(3)] + [
+            fake("main", 0, "pass", 600, 0.95, 0.5), fake("main", 1, "pass", 100, 0.5, 0.95), fake("main", 2, "fail", None, 0, 0)]
+        base = [fake("main", k, "pass", 100, 0, 0, layers=1) for k in range(3)] + [fake("oracle", 0, "pass", 500, 0, 0, layers=1)]
+        c = lo.compare(runs, base)["dot, two layers"]
+        assert c["oracle"] == "holds" and c["main_passed"] == 2 and c["passing"] == 5
+        assert c["swap1_follow"] == 4 and c["swap2_same"] == 4
+        assert set(c["first_vs_e2"]) == {"main20", "main21", "oracle20"} and c["pred3_met"] == 1   # 600 > 100 only
 
 
 if __name__ == "__main__":
