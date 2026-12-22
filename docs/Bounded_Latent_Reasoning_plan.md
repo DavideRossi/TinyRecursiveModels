@@ -317,6 +317,46 @@
   3. in every passing seed, the first check with open-vocabulary accuracy ≥ 0.98 comes later than E2's for the same seed (E2's run with ordinary attention, the same arm). E2's checks started at step 100, so equal at step 100 counts as not later;
   4. passing seeds use positive retrieval (correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5); the layer-1 swap is followed ≥ 0.9; the layer-2 swap leaves ≥ 0.9 unchanged. Counted over the passing runs of both arms.
 - **The fallback, set now:** if main fails while the oracle passes, read the layer-1 probe and layer 1's mass on O first, then rerun main with QK-norm (τ = 5). If the oracle fails, main isn't read.
+- **Stage E3, as produced: the criterion holds.** The oracle passes 3 of 3 (1.000 each); main passes 2 of 3 (s1 and s2 at 1.000, s0 at 0.499). The walks were fine (visit rate 0.996–0.998; in the passing runs end to end equals its ceiling, 0.992–0.998). The fallback isn't triggered.
+  - **The predictions:**
+    1. the oracle passes 3 of 3: met;
+    2. main passes in ≥ 2 of 3: met (s1, s2);
+    3. the first check at ≥ 0.98 later than E2's in every passing seed: not met. It is later in only 3 of 5 passing runs (main s2 200 vs 100, oracle s0 200 vs 100, oracle s2 200 vs 100), earlier in main s1 (200 vs 300) and equal in oracle s1 (100 vs 100);
+    4. positive retrieval, the layer-1 swap followed ≥ 0.9, the layer-2 swap unchanged ≥ 0.9: met in 5 of 5. Correct exit z 6.23–7.29, full-vocabulary top-1 1.000, the wrong exits at z 0.00–0.01; the layer-1 swap followed in 0.998–1.000; the layer-2 swap unchanged in 0.999–1.000 (followed 0.000); the donor's o′ in both layers followed in 1.000.
+  - **A division of labour in every passing run:** layer 1's direct part of the correct exit's score is 0.00 (z units), layer 2's +6.23 to +7.30; layer 2 ends on the correct e (0.987–1.000). Layer 1 ends on O (0.971–1.000) in four runs; main s2's layer 1 ends 0.750 on O and 0.250 on `lock:`, entropy 0.000.
+  - **The course:**
+    - Steps 10–25: nothing moves (loss 7.623–7.625, near-uniform attention). Yet the probe for K on x₁ is already 0.975–1.000 at step 10 in every run.
+    - Step 50: the loss starts to fall (7.598–7.616); the probe on x₁ dips in main (s0 0.259, s1 0.66, s2 0.748; the oracles 0.96–1.00).
+    - Steps 100–200: the passing runs reach ≥ 0.98 open-vocabulary accuracy, x₁'s probe back at 0.99–1.00; the loss is below 0.01 by step 700 in all five.
+    - Layer 1's mass on O stays low while the task is learned: 0.05–0.25 at steps 100–500. It first reaches 0.9 only after the loss is near 0: step 900 (main s1, oracle s0), 1,000 (oracle s1), 1,800 (oracle s2); never in main s2.
+    - Main s2: layer 1's mass on O rose to 0.69 at step 800 and fell to 0.18 by 1,600. At step 1,700 the loss jumped to 1.464 (accuracy 0.916); from then on layer 1 holds 0.70–0.76 on O and 0.16–0.30 on `lock:`, its entropy falling to 0.000 at the end.
+  - **Main s0, stuck at half:**
+    - the probes for K on o′ and f are 1.000 at steps 10–25 (o′ 0.996 at step 50, f 0.996 at step 100). The probe on o′ falls to 0.624 at step 100 and to 0.483 at step 200; f to 0.483 at step 200. Both stay near there to the end (o′ 0.47–0.53, f 0.482 at every check from step 300), as does x₁ (0.49–0.51 from step 200);
+    - accuracy (open and within four) 0.48–0.51 from step 200 to the end. The exit mass grows to 0.873 and the loss falls to 1.29;
+    - at the end, over the sweep: the correct exit's median rank 2, z 4.43 against 2.74 for the wrong exits (reading: neither). Layer 2 puts 0.358 on the correct e and 0.270 on the other entries' e tokens; layer 1 0.21–0.31 on O from step 200 on (0.253 at the end), entropy 2.04;
+    - the swap test: layer 1 followed 0.504, unchanged 0.504; layer 2 followed 0.175, unchanged 0.896;
+    - the gradients stay large (W_q after step 300: layer 1 0.21–0.66, layer 2 0.55–1.96), so this isn't stage E's collapse. The fallback's first step reads 0.504 for the layer-1 probe and 0.253 for its mass on O, but the key is already lost in o′.
+  - **Untested:**
+    - s0's failure: a 4-way probe stuck near 0.5 in o′, f and x₁ together fits the four keys having merged into two indistinguishable pairs. Training would then split the mass between the correct exit and its pair-mate. K1–K4 are shared between the record and the lock, so merged key embeddings would blur both at once. If so, QK-norm on the block (the pre-set fallback) wouldn't address it;
+    - main s2's 0.750 / 0.250 split in layer 1 may encode the key: one key of four sending layer 1 to `lock:`, the others to O;
+    - layer 1 needs little mass on O: at the start its near-uniform attention (about 1/14 on O) already puts the key in x₁, so layer 2 can use it before layer 1 concentrates;
+    - prediction 3: the step-100 resolution is too coarse to show a cost of 2 steps reliably.
+
+**Stage E3, the key check (no training)**
+- **The question:** where did main s0's key merge, and does main s2's layer-1 split encode the key?
+- **One evaluation job** on the existing checkpoints: E3 main s0, E3 main s2, and E2 main s0 (ordinary attention) as the reference. On the scoring set (split eval seed 90123, 2,000 per w), over the labelled samples.
+- **Measured, per run:**
+  - the pairwise cosine similarities of K1–K4 (and their norms);
+  - the 4×4 confusion matrix of implied keys over the 24-mapping sweep (rows the sample's key, columns the implied key, with the invalid share alongside);
+  - per-key 4-way probes for K on o′ and f (stage E's probe, fit on half, scored on the other half), with their confusion matrices: which keys the probe confuses;
+  - two layers: layer 1's attention on O and on `lock:` per key (the drawn mapping), with the share of samples putting more on `lock:` than on O.
+- **The pairings, fixed now:**
+  - a confusion matrix *pairs keys* when each key's most-confused other key is mutual (two pairs), that partner holds ≥ 0.25 of the row, and the diagonal plus the partner ≥ 0.9;
+  - K1–K4 *form two pairs* when the pairing with the largest summed cosine has both within-pair cosines ≥ 0.9;
+  - they are *distinct* when every off-diagonal |cosine| < 0.5.
+- **Readings, set before results:**
+  - s0: if K1–K4 form two pairs (cosine ≥ 0.9 within a pair) and the sweep's confusion matrix shows the same pairs, the merge is in the key embeddings. If K1–K4 are distinct (all |cosine| < 0.5) but the confusion still pairs keys, the merge is in the feedback/gate path. Otherwise neither reading applies;
+  - s2: if one key sends layer 1 mostly to `lock:` (mean mass > 0.5) and the other three mostly to O (each > 0.5), the split encodes the key.
 
 ## Evaluation
 
@@ -367,7 +407,8 @@
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
 5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. **Done:** test 4 holds (main 2 of 3, s0 and s2; the oracle 3 of 3 from fallback (i)); the stopping rule is not triggered.
 6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3. **Done:** the criterion holds for both attention types (main 3 of 3 each, the oracles 3 of 3), by retrieval in every run.
-7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3.
+7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the criterion holds (the oracle 3 of 3, main 2 of 3: s1 and s2), by retrieval with the division of labour predicted; prediction 3 not met.
+8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

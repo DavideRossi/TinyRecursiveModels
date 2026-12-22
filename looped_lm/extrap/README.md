@@ -152,9 +152,12 @@ four nodes; S-TF snapped and chain of thought):
   the oracles 3 of 3, all by retrieval, the first check at or above 0.98 at step 100–300. This revises
   stage E's reading (a dated note there): the fragility belonged to the four-way objective, not to
   retaining and using the key as such.
-- **Bounded latent reasoning, stage E3** (a later position uses the revised state, built): E2 with D
+- **Bounded latent reasoning, stage E3** (a later position uses the revised state): E2 with D
   starting from a learned embedding and a two-layer block over o′ and the lock (layer 1 to fetch the
-  key, layer 2 to find the exit); main and oracle × 3 seeds, with a swap test per layer.
+  key, layer 2 to find the exit); main and oracle × 3 seeds, with a swap test per layer. **The
+  criterion holds:** the oracle 3 of 3, main 2 of 3 (s1, s2), by retrieval with the predicted division
+  of labour (the layer-1 swap followed in 0.998–1.000, the layer-2 swap unchanged in 0.999–1.000).
+  Main s0 is stuck at 0.50, the key lost upstream of the block; a key check (no training) is built.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -180,6 +183,7 @@ extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retent
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
 extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; --wf_init o_rms (the third attempt): W_f at o's scale, with probes for K on o′ and f at each check; --attn qknorm (the fourth attempt): logits 5·cos(q, k) in the block and the feedback head; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
 extrap/lock_mech.py     stage E's mechanism check (no training): the one-layer models' decision scored against every node name over the 24-mapping sweep, z-scores by node group against the absent nodes, the exact decomposition of each exit's score by attended position, and the readings (retrieval, elimination, hybrid, neither): python -m looped_lm.extrap.lock_mech
+extrap/lock_keys.py     stage E3's key check (no training): K1–K4's cosine similarities, the confusion matrix of implied keys over the sweep, per-key probes on o′ and f with their confusion matrices, layer 1's attention on O and on lock: by key, and the readings (where the key merged; whether a layer-1 split encodes the key): python -m looped_lm.extrap.lock_keys
 extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline): python -m looped_lm.extrap.lock_open
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -5190,7 +5194,7 @@ As produced (`--report` and `--checks`; split eval seed 90123, 2,000 per w):
     non-selective phase, if there was one, isn't seen;
   - prediction 2's failure: the exit mass tracks the logits' scale, not candidate identification.
 
-## Bounded latent reasoning, stage E3: a later position uses the revised state (built)
+## Bounded latent reasoning, stage E3: a later position uses the revised state (holds: the oracle 3 of 3, main 2 of 3, by retrieval)
 
 E2 with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E3). In E2 the query came
 from o′ itself. Here the decision position D starts from a learned embedding and has to fetch the key
@@ -5235,6 +5239,105 @@ done
 python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE3_* \
     --baseline checkpoints/extrap/blrE2_main_dot_* checkpoints/extrap/blrE2_oracle_dot_* \
     --checks checkpoints/extrap/blrE3_main_s0
+```
+
+### Result (the criterion holds: the oracle 3 of 3, main 2 of 3)
+
+As produced (`--report` with the E2 baseline, and `--checks`; split eval seed 90123, 2,000 per w):
+
+| run | open-vocab accuracy over the sweep | z correct / z wrong exits | full-vocab top-1 | layer 1 on O | layer 2 on the correct e | layer-1 swap: follows / unchanged | layer-2 swap: follows / unchanged | first check ≥ 0.98 (E3 vs E2) | probes at the end: o′ / f / x₁ |
+|---|---|---|---|---|---|---|---|---|---|
+| main s0 | **0.499** (fail) | 4.43 / 2.74 | 0.499 | 0.253 | 0.358 | 0.504 / 0.504 | 0.175 / 0.896 | none vs 100 | 0.487 / 0.482 / 0.504 |
+| main s1 | **1.000** | 7.12 / 0.01 | 1.000 | 0.989 | 0.999 | 0.998 / 0.000 | 0.000 / 0.999 | 200 vs 300 | 1.000 / 1.000 / 1.000 |
+| main s2 | **1.000** | 6.23 / 0.00 | 1.000 | 0.750 | 1.000 | 1.000 / 0.000 | 0.000 / 1.000 | 200 vs 100 | 1.000 / 1.000 / 1.000 |
+| oracle s0 | **1.000** | 7.29 / 0.01 | 1.000 | 0.971 | 0.987 | 1.000 / 0.000 | 0.000 / 1.000 | 200 vs 100 | 1.000 / – / 1.000 |
+| oracle s1 | **1.000** | 7.12 / 0.01 | 1.000 | 1.000 | 0.998 | 1.000 / 0.000 | 0.000 / 1.000 | 100 vs 100 | 1.000 / – / 1.000 |
+| oracle s2 | **1.000** | 6.75 / 0.01 | 1.000 | 1.000 | 0.995 | 1.000 / 0.000 | 0.000 / 1.000 | 200 vs 100 | 1.000 / – / 1.000 |
+
+- **By the rule: the criterion holds.** The oracle passes 3 of 3; main passes 2 of 3 (s1, s2). The
+  walks were fine (visit rate 0.996–0.998; in the passing runs end to end equals its ceiling,
+  0.992–0.998). The fallback isn't triggered.
+- **The predictions:**
+  1. the oracle passes 3 of 3: met;
+  2. main passes in ≥ 2 of 3: met;
+  3. the first check at ≥ 0.98 later than E2's in every passing seed: not met. It is later in only 3
+     of 5 passing runs (main s2, oracles s0 and s2: 200 vs 100), earlier in main s1 (200 vs 300) and
+     equal in oracle s1 (100 vs 100);
+  4. positive retrieval, the layer-1 swap followed ≥ 0.9, the layer-2 swap unchanged ≥ 0.9: met in 5 of
+     5. The donor's o′ in both layers is followed in 1.000.
+- **A division of labour in every passing run.** Layer 1 fetches the key from o′: the decision follows
+  a donor's o′ there. Layer 2's own read of o′ is unused: a donor's o′ there changes nothing. The whole
+  score comes from layer 2 (the correct exit +6.23 to +7.30 in z units); layer 1's direct part is
+  0.00, so it acts only through layer 2's query. Layer 2 ends on the correct e (0.987–1.000): retrieval,
+  as in E2. Layer 1 ends on O (0.971–1.000) in four runs; main s2's ends 0.750 on O and 0.250 on
+  `lock:`, entropy 0.000.
+- **The course:**
+  - Steps 10–25: nothing moves (loss 7.623–7.625, attention near uniform). Yet the probe for K on x₁ is
+    already 0.975–1.000 at step 10 in every run.
+  - Step 50: the loss starts to fall (7.598–7.616); the probe on x₁ dips in main (s0 0.259, s1 0.66,
+    s2 0.748; the oracles 0.96–1.00).
+  - Steps 100–200: the passing runs reach ≥ 0.98, the probe on x₁ back at 0.99–1.00. The loss is below
+    0.01 by step 700 in all five.
+  - Layer 1's mass on O stays low while the task is learned (0.05–0.25 at steps 100–500). It first
+    reaches 0.9 only after the loss is near 0: step 900 (main s1, oracle s0), 1,000 (oracle s1), 1,800
+    (oracle s2); never in main s2.
+  - Main s2: layer 1's mass on O rose to 0.69 at step 800 and fell to 0.18 by step 1,600. At step 1,700
+    the loss jumped to 1.464 (accuracy 0.916); from then on layer 1 holds 0.70–0.76 on O and 0.16–0.30
+    on `lock:`, its entropy 0.000 at the end.
+- **Main s0, stuck at half:**
+  - the probes for K on o′ and f are 1.000 at steps 10–25 (o′ 0.996 at step 50, f 0.996 at step 100).
+    The probe on o′ falls to 0.624 at step 100 and to 0.483 at step 200, f to 0.483 at step 200. Both
+    stay there to the end (o′ 0.47–0.53, f 0.482 at every check from step 300), as does x₁ (0.49–0.51
+    from step 200);
+  - accuracy (open and within four) 0.48–0.51 from step 200 to the end; the exit mass grows to 0.873,
+    the loss falls to 1.29;
+  - at the end, over the sweep: the correct exit's median rank 2, z 4.43 against 2.74 for the wrong
+    exits (reading: neither). Layer 2 puts 0.358 on the correct e and 0.270 on the other entries' e
+    tokens; layer 1 0.21–0.31 on O from step 200 on, entropy 2.04;
+  - the gradients stay large (W_q after step 300: layer 1 0.21–0.66, layer 2 0.55–1.96): not stage E's
+    collapse. The fallback's first step reads 0.504 for the layer-1 probe and 0.253 for its mass on O,
+    but the key is already lost in o′.
+- **Untested:**
+  - s0's failure: a 4-way probe stuck near 0.5 in o′, f and x₁ together fits the four keys having
+    merged into two indistinguishable pairs; training would then split the mass between the correct
+    exit and its pair-mate. K1–K4 are shared between the record and the lock, so merged key embeddings
+    would blur both at once. If so, QK-norm on the block (the pre-set fallback) wouldn't address it;
+  - main s2's 0.750 / 0.250 split in layer 1 may encode the key: one key of four sending layer 1 to
+    `lock:`, the others to O;
+  - layer 1 needs little mass on O: at the start its near-uniform attention (about 1/14 on O) already
+    puts the key in x₁, so layer 2 can use it before layer 1 concentrates;
+  - prediction 3: the step-100 resolution is too coarse to show a cost of 2 steps reliably.
+
+### Key check: where did s0's key merge? (no training; built)
+
+Set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E3, the key check). One evaluation job
+(`lock_keys.py`) on the existing checkpoints: E3 main s0 and s2, with E2 main s0 (ordinary attention)
+as the reference. On the scoring set (split eval seed 90123, 2,000 per w), over the labelled samples.
+
+- **Measured, per run:**
+  - the pairwise cosine similarities of K1–K4 (and their norms);
+  - the 4×4 confusion matrix of implied keys over the 24-mapping sweep (rows k*, columns the implied
+    key, the invalid share alongside);
+  - per-key 4-way probes for K on o′ and f (stage E's probe), with their confusion matrices: which keys
+    the probe confuses;
+  - two layers: layer 1's attention on O and on `lock:` per key (the drawn mapping), with the share of
+    samples putting more on `lock:` than on O.
+- **The pairings, fixed now:** a confusion matrix *pairs keys* when each key's most-confused other key
+  is mutual (two pairs), that partner holds ≥ 0.25 of the row, and the diagonal plus the partner ≥ 0.9.
+  K1–K4 *form two pairs* when the pairing with the largest summed cosine has both within-pair cosines
+  ≥ 0.9; they are *distinct* when every off-diagonal |cosine| < 0.5.
+- **Readings, set before results:**
+  - s0: if K1–K4 form two pairs and the sweep's confusion matrix shows the same pairs, the merge is in
+    the key embeddings. If K1–K4 are distinct but the confusion still pairs keys, the merge is in the
+    feedback/gate path. Otherwise neither reading applies;
+  - s2: if one key sends layer 1 mostly to `lock:` (mean mass > 0.5) and the other three mostly to O
+    (each > 0.5), the split encodes the key.
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrE3_keys --time=00:30:00 slurm/extrap.sbatch lock_keys \
+    --runs checkpoints/extrap/blrE3_main_s0 checkpoints/extrap/blrE3_main_s2 checkpoints/extrap/blrE2_main_dot_s0 \
+    --out checkpoints/extrap/blrE3_keys
+python -m looped_lm.extrap.lock_keys --report checkpoints/extrap/blrE3_keys
 ```
 
 ## Open directions
@@ -5802,4 +5905,10 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     differ from k*; the early checks (39 in 10,000 steps) and a run's check steps; a two-layer run (the
     probe on x₁, per-layer gradients at each check, the swap test, each layer's part of the score), the
     report against an E2 baseline, prediction 3 and the swap lines; the decomposition with two layers
-    (the terms sum to the decision vector, the positions' parts to the layers' parts).
+    (the terms sum to the decision vector, the positions' parts to the layers' parts);
+  - stage E3's key check: the pairings and readings on hand-set cosine and confusion matrices (an
+    accurate matrix with small mutual errors doesn't pair; an invalid share counts against a row); the
+    sweep's confusion matrix by k* with the invalid column; the probe's confusion matrix agrees with its
+    accuracy; layer 1's attention by key; runs evaluated end to end (the cosines are the checkpoint's
+    keys', the sweep's diagonal equals `lock_open`'s sweep accuracy, a main run with no visited sample,
+    a one-layer run), the report.

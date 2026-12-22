@@ -4693,6 +4693,100 @@ def test_lock_open_two_layers():
         assert set(c["first_vs_e2"]) == {"main20", "main21", "oracle20"} and c["pred3_met"] == 1   # 600 > 100 only
 
 
+def test_lock_keys():
+    """Stage E3's key check (no training): the pairings and readings on hand-set matrices; the sweep's confusion
+    matrix by k* with the invalid column; the probe's confusion matrix agrees with its accuracy; layer 1 by key; runs
+    evaluated end to end (the cosines are the heads' keys', the sweep's diagonal is lock_open's sweep accuracy, a main
+    run with no visited sample), the report."""
+    import contextlib
+    import io
+    from looped_lm.extrap import lock_keys as lk
+    from looped_lm.extrap import lock_open as lo
+    from looped_lm.extrap import lock_use as lu
+    # pairings: cosines
+    cos = torch.eye(4).tolist()
+    cos[0][2] = cos[2][0] = 0.95
+    cos[1][3] = cos[3][1] = 0.92
+    assert lk.cos_pairs(cos) == ((0, 2), (1, 3)) and not lk.distinct(cos)
+    cos[1][3] = cos[3][1] = 0.85
+    assert lk.cos_pairs(cos) is None and lk.cos_matching(cos)[0] == ((0, 2), (1, 3))
+    flat = [[1.0 if a == b else 0.1 * (-1) ** (a + b) for b in range(4)] for a in range(4)]
+    assert lk.distinct(flat) and lk.cos_pairs(flat) is None
+    # pairings: confusion matrices (rows k*, columns K1-K4 and invalid)
+    paired = [[50, 1, 49, 0, 0], [0, 48, 2, 50, 0], [47, 0, 53, 0, 0], [1, 50, 0, 49, 0]]
+    assert lk.conf_pairs(paired) == ((0, 2), (1, 3)) and lk.conf_pairs([r[:4] for r in paired]) == ((0, 2), (1, 3))
+    assert lk.conf_pairs([[50, 20, 30, 0, 0], [0, 48, 2, 50, 0], [47, 0, 53, 0, 0], [1, 50, 0, 49, 0]]) is None  # 0.8
+    assert lk.conf_pairs([[50, 1, 49, 0, 0], [0, 50, 0, 50, 0], [0, 50, 50, 0, 0], [1, 50, 0, 49, 0]]) is None  # not mutual
+    assert lk.conf_pairs([[50, 0, 40, 0, 10], [0, 50, 0, 50, 0], [50, 0, 50, 0, 0], [0, 50, 0, 50, 0]]) == ((0, 2), (1, 3))
+    assert lk.conf_pairs([[50, 0, 30, 0, 20], [0, 50, 0, 50, 0], [50, 0, 50, 0, 0], [0, 50, 0, 50, 0]]) is None  # invalid
+    assert lk.conf_pairs([[0] * 5] + paired[1:]) is None
+    assert lk.conf_pairs([[95, 0, 5, 0, 0], [0, 96, 0, 4, 0], [3, 0, 97, 0, 0], [0, 2, 0, 98, 0]]) is None  # accurate
+    pairs_cos = torch.eye(4).tolist()
+    pairs_cos[0][2] = pairs_cos[2][0] = pairs_cos[1][3] = pairs_cos[3][1] = 0.95
+    assert lk.merge_reading(pairs_cos, paired) == lk.READ_EMB
+    assert lk.merge_reading(flat, paired) == lk.READ_PATH
+    other = [[50, 49, 1, 0, 0], [48, 50, 2, 0, 0], [0, 0, 53, 47, 0], [1, 0, 50, 49, 0]]          # K1-K2, K3-K4
+    assert lk.conf_pairs(other) == ((0, 1), (2, 3)) and lk.merge_reading(pairs_cos, other) == lk.READ_NONE
+    diag = [[100 if a == b else 0 for b in range(5)] for a in range(4)]
+    assert lk.merge_reading(flat, diag) == lk.READ_NONE and lk.merge_reading(pairs_cos, diag) == lk.READ_NONE
+    # the split by key
+    bk = lambda os_, hs: [{"o": o, "header": h} for o, h in zip(os_, hs)]  # noqa: E731
+    assert lk.split_reading(bk([0.9, 0.1, 0.95, 0.99], [0.05, 0.85, 0.0, 0.0])) == lk.SPLIT_YES
+    assert lk.split_reading(bk([0.9, 0.1, 0.1, 0.99], [0.05, 0.85, 0.85, 0.0])) == lk.SPLIT_NO
+    assert lk.split_reading(bk([0.75] * 4, [0.25] * 4)) == lk.SPLIT_NO
+    assert lk.split_reading(bk([0.9, 0.1, 0.4, 0.99], [0.05, 0.85, 0.0, 0.0])) == lk.SPLIT_NO
+    assert lk.split_reading(bk([None] * 4, [None] * 4)) == lk.SPLIT_NO
+    kst = torch.tensor([0, 0, 1, 3])
+    by = lk.layer1_by_key(kst, torch.tensor([0.9, 0.7, 0.1, 0.5]), torch.tensor([0.0, 0.2, 0.8, 0.5]))
+    assert by[0]["n"] == 2 and abs(by[0]["o"] - 0.8) < 1e-6 and abs(by[0]["header"] - 0.1) < 1e-6
+    assert by[1]["header_over_o"] == 1.0 and by[2]["n"] == 0 and by[2]["o"] is None and by[3]["header_over_o"] == 0.0
+    # the sweep's confusion matrix
+    imp = torch.tensor([[0, 0, 2, -1], [1, 1, 1, 1], [3, -1, -1, 0]])
+    sc = lk.sweep_confusion(torch.tensor([0, 1, 0]), imp)
+    assert sc[0] == [3, 0, 1, 1, 3] and sc[1] == [0, 4, 0, 0, 0] and sc[2] == [0] * 5 and sum(map(sum, sc)) == 12
+    # the probe's confusion matrix agrees with its accuracy
+    g = torch.Generator().manual_seed(0)
+    y = torch.randint(0, 4, (200,), generator=g)
+    x = torch.randn(200, 8, generator=g) + 0.8 * torch.nn.functional.one_hot(y, 8).float()
+    cm = lu.linear_probe(x, y, confusion=True)
+    acc = lu.linear_probe(x, y)
+    assert len(cm) == 4 and sum(map(sum, cm)) == 100 and abs(sum(cm[i][i] for i in range(4)) / 100 - acc) < 1e-9
+    assert [sum(r) for r in cm] == torch.bincount(y[1::2], minlength=4).tolist()
+    assert lu.linear_probe(x[:2], y[:2], confusion=True) is None
+    # runs end to end
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, dense_until=2, dense_interval=2, check_samples=3,
+                  score_samples=3, log_interval=1, ckpt_interval=100, num_workers=0, device="cpu", batch_size=4,
+                  warmup_steps=2, eval_bs=8)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ro = lo.train(lo.LockOpenConfig(run_name="o3", arm="oracle", layers=2, **kw))
+            lo.train(lo.LockOpenConfig(run_name="m3", arm="main", layers=2, **kw))
+            lo.train(lo.LockOpenConfig(run_name="m2", arm="main", **kw))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = lk.evaluate([os.path.join(d, x) for x in ("o3", "m3", "m2")], os.path.join(d, "keys"), "cpu", 3,
+                              90123, 8)
+            lk.main(["--report", os.path.join(d, "keys")])
+        r3, rm, r2 = res["runs"]
+        ck = torch.load(os.path.join(d, "o3", "ckpt_latest.pt"), weights_only=False)
+        kv = torch.nn.functional.normalize(ck["heads"]["keys.weight"].float(), dim=-1)
+        assert torch.allclose(torch.tensor(r3["key_cos"]), kv @ kv.T, atol=1e-6)
+        assert r3["n_labelled"] == 12 and sum(map(sum, r3["sweep_confusion"])) == 12 * 24
+        diag_share = sum(r3["sweep_confusion"][i][i] for i in range(4)) / (12 * 24)
+        assert abs(diag_share - ro["score"]["pooled"]["sweep"]) < 1e-6
+        assert set(r3["probes"]) == {"o2"} and len(r3["layer1_by_key"]) == 4
+        assert sum(b["n"] for b in r3["layer1_by_key"]) == 12 and r3["split_reading"] in (lk.SPLIT_YES, lk.SPLIT_NO)
+        assert r3["merge_reading"] in (lk.READ_EMB, lk.READ_PATH, lk.READ_NONE)
+        assert set(rm["probes"]) == {"o2", "f"} and "layer1_by_key" in rm and rm["layers"] == 2
+        assert "layer1_by_key" not in r2 and r2["layers"] == 1
+        with open(os.path.join(d, "keys", "result.json")) as f:
+            assert [x["run"] for x in json.load(f)["runs"]] == ["o3", "m3", "m2"]
+        for want in ("the key check", "cosine similarities", "the best pairing by cosine", "implied keys over the "
+                     "sweep", "the probe on o'", "**the merge:", "Layer 1's attention by k*", "more on lock: than on O"):
+            assert want in out.getvalue(), want
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

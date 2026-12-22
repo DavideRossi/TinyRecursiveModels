@@ -407,9 +407,10 @@ def wf_scale(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: in
     return {"factor": factor, "rms_o": ro, "rms_update_before": before, "rms_update_after": update()[1]}
 
 
-def linear_probe(x: torch.Tensor, y: torch.Tensor, steps: int = 100, l2: float = 1e-3):
+def linear_probe(x: torch.Tensor, y: torch.Tensor, steps: int = 100, l2: float = 1e-3, confusion: bool = False):
     """The accuracy of a 4-way logistic regression for y from x [N, D] (standardized on the fit half, L2 l2, LBFGS
-    from zero), fit on the even-indexed samples and scored on the odd ones; None with fewer than 2 in either."""
+    from zero), fit on the even-indexed samples and scored on the odd ones; None with fewer than 2 in either.
+    confusion: instead, the scored half's counts [4 true, 4 predicted] (a list of lists)."""
     fit = torch.arange(len(x), device=x.device) % 2 == 0
     if int(fit.sum()) < 2 or int((~fit).sum()) < 2:
         return None
@@ -428,7 +429,10 @@ def linear_probe(x: torch.Tensor, y: torch.Tensor, steps: int = 100, l2: float =
             return loss
         opt.step(closure)
     with torch.no_grad():
-        return float(((x[~fit] @ W + b).argmax(-1) == y[~fit]).double().mean())
+        pred = (x[~fit] @ W + b).argmax(-1)
+        if confusion:
+            return torch.bincount(y[~fit] * EXITS + pred, minlength=EXITS * EXITS).view(EXITS, EXITS).tolist()
+        return float((pred == y[~fit]).double().mean())
 
 
 # ---------------------------------------------------------------- evaluation
