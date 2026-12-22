@@ -237,6 +237,25 @@
   - **Unchanged:** the W_f initialization at o's RMS (computed with QK-norm in place), fallback (i)'s one-layer block, the seeds (0, 1, 2), 10,000 steps, the criteria and the scoring, both probes. The logged logit scale is now the std of τ·cos.
   - **Predictions, set before results:** main passes in ≥ 2 of 3, with consistency near 24/24; the gradient norm reaching W_q stays above 1e-4 through step 1,000; the probe for K on o′ is above 0.9 by step 2,000. The last two are counted over main's three seeds.
   - **The stopping rule:** if this attempt fails, the auxiliary arm decoding K from o′ (counted as a training benefit only). If that also fails, stage E stops and is written up as: the lock can be read when the key is clean (the oracle, 3 of 3), but retention and use didn't train together in this setup.
+- **The fourth attempt, as produced: test 4 holds.** Main passes in 2 of 3 (s0, s2); the oracle holds in 3 of 3 (fallback (i)'s runs).
+  - **Main:** 1.000 / 0.250 / 0.994 over the sweep (s0 / s1 / s2); consistency median 24 / 6 / 24 of 24, with 1.000 / 0.000 / 0.956 of the visited states at 24/24; the drawn mapping 1.000 for every key in s0, 0.992–0.997 in s2, 0.243–0.254 in s1. The first check at or above 0.98 at steps 1,500 (s0) and 3,000 (s2). The walks were fine (visit rate 0.996–0.998).
+  - **The W_f factors:** 22.556 / 79.037 / 26.150 (close to the third attempt's; the feedback head's attention now uses QK-norm).
+  - **The predictions:**
+    - main passes in ≥ 2 of 3: met (s0, s2);
+    - consistency near 24/24: met in both passing seeds;
+    - the gradient norm reaching W_q above 1e-4 through step 1,000: partly met, 1 of 3 (s0, lowest 1.4e-3). s2 dipped to 4.1e-5 (the interval ending at step 700) and recovered; s1 fell to 1.2e-6;
+    - the probe for K on o′ above 0.9 by step 2,000: partly met, 2 of 3 (s0 at step 1,000, s2 at step 1,500; s1 never, its highest 0.830).
+  - **s0:** the training loss falls from step 300–400 and the training accuracy reaches 0.98 by step 1,100; the checks read 0.358 at step 500, 0.899 at 1,000 and 1.000 from 1,500 on. The lowest entropy through step 1,000 is 1.218. By the reading rule it **read the binding**: 0.946 of the attention on the correct entry's e token (entropy 0.333). The probe for K on o′ is 0.868 at step 500 and 1.000 from step 1,000. Its gradient on W_q falls to about 1e-8 after step 1,500, with the loss at 0.000: convergence, not a collapse.
+  - **s2:** a near-collapse first (entropy 0.846 at step 500, the gradient on W_q down to 4.1e-5 at step 700), then the loss falls from step 1,400, as the probe on o′ passes 0.9 (0.937 at step 1,500). The checks read 0.461 at step 1,500, 0.962 at 2,500 and 0.99 from 3,000. Its final attention is spread (entropy 1.821): 0.764 on the other entries' e tokens and about 0.01 on the correct entry, the pattern of fallback (i)'s oracles s0 and s2.
+  - **s1:** near one-hot on one arrow per sample from step 500 (entropy 0.032 at step 500, at most 0.15 at every check), the logit scale about 2.5, the gradient on W_q 1e-7 from step 1,500, the loss at ln 4 throughout. The key is in o′ (0.79–0.83 through step 1,500) but isn't read; the probe on o′ then drifts down to 0.463 at step 6,500 and back to 0.64–0.71, ending at 0.675 (o′) and 0.710 (f).
+  - **The unvisited samples** (34 in s0, 18 in s2; no key in the record, outside the loss and the criteria) get confident wrong answers in the passing seeds: loss 16.8 (s0) and 8.2 (s2).
+  - **Untested:**
+    - the cap likely made the difference against the third attempt: the same seeds, the same W_f initialization and the same block, QK-norm the only change;
+    - s1 saturated inside the cap: τ = 5 still allows about 0.9995 of the mass on one position;
+    - s2 escaped a near-collapse and ended on the elimination pattern (reading the other entries' exits and choosing the remaining one; the mechanism is untested);
+    - the unvisited samples' confident wrong answers: nothing in training asks for an uncertain answer when the record carries no key.
+  - **The reading:** reading the lock is easy when the key is clean (the oracle, 3 of 3). Retaining and using the key together, from the use signal alone, trained in 2 of 3 seeds, only with capped attention, after three failed attempts.
+  - **The stopping rule is not triggered:** this attempt passed.
 
 ## Evaluation
 
@@ -285,7 +304,7 @@
 2. **Stage B:** 3 arms (main, outcome flag only, the control) × 3 seeds, one per frozen walker: 9 runs of about 5 minutes. Continue only if test 1 holds. **Done:** test 1 holds on the third attempt (the binary decision).
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
-5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. If it fails, the auxiliary arm; if that also fails, stage E stops (the stopping rule in stage E).
+5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. **Done:** test 4 holds (main 2 of 3, s0 and s2; the oracle 3 of 3 from fallback (i)); the stopping rule is not triggered.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

@@ -139,7 +139,10 @@ four nodes; S-TF snapped and chain of thought):
   one-layer block with its query from o′: the oracle holds in 3 of 3, so **test 4 is read, and it
   doesn't hold**: main passes in 0 of 3, at chance, its attention collapsing within the first 500
   steps. Third attempt, main with W_f initialized at o's scale: 0 of 3, at chance, the same collapse,
-  every prediction missed. Fourth attempt built: QK-norm (logits 5·cos) in the block and the feedback head.
+  every prediction missed. Fourth attempt, QK-norm (logits 5·cos) in the block and the feedback head:
+  **test 4 holds**, main 2 of 3 (s0 reads the correct entry's exit; s2 ends on the oracles' elimination
+  pattern; s1 saturates inside the cap). Reading the lock is easy when the key is clean; retaining and
+  using the key together, from the use signal alone, trained in 2 of 3 seeds, only with capped attention.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4670,7 +4673,7 @@ seed 89012, 2,000 per w.
   them; `--checks` now prints "–" in both columns for pooling. Only the display changed, and the
   metrics files are as produced.
 
-## Bounded latent reasoning, stage E: using the fact (test 4: doesn't hold, main 0 of 3 with fallback (i) and with W_f at o's scale; a fourth attempt built)
+## Bounded latent reasoning, stage E: using the fact (test 4 holds on the fourth attempt, capped attention: main 2 of 3; the first three, 0 of 3)
 
 Test 4 of `docs/Bounded_Latent_Reasoning_plan.md` (the reference copy: the lock, the block, the
 scoring, the criteria and the reading rule). In C2 the harness scored o′ against the mapping entries'
@@ -4922,6 +4925,50 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.lock_use --report checkpoints/extrap/blrE1_oracle_* checkpoints/extrap/blrE1q_main_* --checks checkpoints/extrap/blrE1q_main_s0
 ```
+
+### Result: the fourth attempt (test 4 holds: main 2 of 3)
+
+As produced (`--report` and `--checks`, split eval seed 90123, 2,000 per w; fallback (i)'s oracle runs
+alongside, 3 of 3):
+
+| run | over the sweep | consistency, median | at 24/24 | first check ≥ 0.98 | W_f factor | lowest grad W_q ≤ 1,000 | lowest entropy ≤ 1,000 | probe o′ first > 0.9 | probes at the end (o′ / f) | final attention: correct entry (K / > / e) | other entries' e | entropy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| main s0 | **1.000** | 24 | 1.000 | 1,500 | 22.556 | 1.4e-3 | 1.218 | 1,000 | 1.000 / 1.000 | 0.006 / 0.007 / **0.946** | 0.005 | 0.333 |
+| main s1 | 0.250 | 6 | 0.000 | none | 79.037 | 1.2e-6 | 0.013 | none (highest 0.830) | 0.675 / 0.710 | 0 / 0.251 / 0 | 0 | 0.014 |
+| main s2 | **0.994** | 24 | 0.956 | 3,000 | 26.150 | 4.1e-5 | 0.846 | 1,500 | 1.000 / 1.000 | 0.008 / 0.002 / 0.004 | **0.764** | 1.821 |
+
+- **By the rule: test 4 holds.** Main passes in 2 of 3 (s0, s2); the oracle holds in 3 of 3 (fallback
+  (i)'s runs). Per key, s0 is at 1.000 and s2 at 0.992–0.997 for every key; s1 at about 0.25. The walks
+  were fine (visit rate 0.996–0.998).
+- **The predictions:** main passes in ≥ 2 of 3: met. Consistency near 24/24: met in both passing seeds.
+  The gradient on W_q above 1e-4 through step 1,000: partly met, 1 of 3 (s0; s2 dipped to 4.1e-5 at
+  step 700 and recovered). The probe for K on o′ above 0.9 by step 2,000: partly met, 2 of 3 (s0 at
+  1,000, s2 at 1,500).
+- **s0:** the loss falls from step 300–400, the checks read 0.358 / 0.899 / 1.000 at steps 500 / 1,000 /
+  1,500, and the probe on o′ is 1.000 from step 1,000. By the reading rule it **read the binding**: 0.946
+  on the correct entry's e token. Its gradient on W_q falls to about 1e-8 after step 1,500 with the loss
+  at 0.000: convergence, not a collapse.
+- **s2:** a near-collapse first (entropy 0.846 at step 500, the gradient down to 4.1e-5 at step 700);
+  the loss falls from step 1,400 as the probe on o′ passes 0.9 (0.937 at step 1,500); the checks read
+  0.461 at 1,500, 0.962 at 2,500 and 0.99 from 3,000. It ends spread over the other entries' e tokens
+  (0.764), the pattern of fallback (i)'s oracles s0 and s2.
+- **s1:** near one-hot on one arrow per sample from step 500 (entropy at most 0.15 at every check),
+  the logit scale about 2.5, the gradient 1e-7 from step 1,500, the loss at ln 4. The key is in o′
+  (0.79–0.83 through step 1,500) but isn't read; the probe on o′ then drifts down to 0.463 at step 6,500
+  and ends at 0.675 (0.710 on f).
+- **The unvisited samples** (34 in s0, 18 in s2; no key in the record, outside the loss and the
+  criteria) get confident wrong answers in the passing seeds: loss 16.8 and 8.2.
+- **Untested:**
+  - the cap likely made the difference against the third attempt: the same seeds, W_f initialization and
+    block, QK-norm the only change;
+  - s1 saturated inside the cap: τ = 5 still allows about 0.9995 of the mass on one position;
+  - s2 escaped a near-collapse and ended on the elimination pattern (the mechanism untested);
+  - the unvisited samples' confident wrong answers: nothing in training asks for uncertainty when the
+    record carries no key.
+- **The reading:** reading the lock is easy when the key is clean (the oracle, 3 of 3). Retaining and
+  using the key together, from the use signal alone, trained in 2 of 3 seeds, only with capped
+  attention, after three failed attempts.
+- **The stopping rule is not triggered:** this attempt passed.
 
 ## Open directions
 
