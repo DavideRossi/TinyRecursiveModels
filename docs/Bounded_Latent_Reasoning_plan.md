@@ -257,6 +257,28 @@
   - **The reading:** reading the lock is easy when the key is clean (the oracle, 3 of 3). Retaining and using the key together, from the use signal alone, trained in 2 of 3 seeds, only with capped attention, after three failed attempts.
   - **The stopping rule is not triggered:** this attempt passed.
 
+**Stage E2: an open-vocabulary objective**
+- **The question:** does stage E's result hold when the decision isn't restricted to the four exits? The mechanism check found two algorithms in stage E. Main s0 and oracle s1 retrieve the correct exit (top-1 among all 2,048 node names). Main s2 and oracles s0 and s2 eliminate the wrong ones: the correct exit wins only because the choice is restricted to four.
+- **The one change:** the existing decision vector is scored against all 2,048 node embeddings with the existing formula, (W_o norm(x₁))·E(n)/√W, with cross-entropy on the correct exit's vocabulary index. Decoding is over all node names, and a prediction outside the four exits is a failure.
+- **Unchanged:** the lock, the frozen walkers, W_f scaled to o's RMS (main; the oracle has no W_f), fallback (i)'s one-layer block (its query from o′), the schedule (10,000 steps), the scoring set (split eval seed 90123, 2,000 per w), the 24-mapping sweep. Fresh heads.
+- **Runs (12):** main and oracle × {ordinary attention, QK-norm τ = 5} × seeds 0–2. With QK-norm, the oracle's block uses it too; it has no feedback head.
+- **The criteria, per attention type:**
+  - the oracle's precondition: its open-vocabulary accuracy over the sweep is ≥ 0.98 in 3 of 3 seeds (stage E's line);
+  - main passes with open-vocabulary accuracy over the sweep, on visited samples, ≥ 0.90 in ≥ 2 of 3 seeds;
+  - main is read only if that type's oracle passes 3 of 3.
+- **The sweep:** an off-list prediction can't be inverted through the mapping, so it is recorded as invalid and counts as a failure for the accuracy. Consistency is computed over the valid predictions (per sample, the share of its valid mappings implying the modal key), with the invalid share alongside.
+- **Measurements:**
+  - the exits' total probability mass; accuracy within the four exits (the argmax over their logits) and over the full vocabulary; the off-list rate;
+  - the retrieval/elimination z-scores and decomposition (stage E's mechanism check): at the end over the sweep, and at every check on the drawn mapping;
+  - attention entropy and logit scale; the gradient norms on W_q and W_k; the probes for K on o′ and f; the loss against both reference levels, ln 2048 = 7.625 and ln 4 = 1.386.
+- **The checks:** every 100 steps for the first 2,000, every 500 after (36 checks), on split eval seed 12345 (1,000 per w, the drawn mapping).
+- **Predictions, set before results:**
+  1. passing runs show positive retrieval (correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5), possibly with elimination too (wrong exits z ≤ −3): the reading is positive retrieval or hybrid;
+  2. the first check with exit mass ≥ 0.9 comes no later than the first check with within-four accuracy ≥ 0.5. If within-four accuracy never reaches 0.5, it is reported as such;
+  3. QK-norm: main passes in ≥ 2 of 3;
+  4. ordinary attention: main passes in ≥ 2 of 3 (the least certain).
+- **The reading, set now:** a run with exit mass near 1 (≥ 0.95) and the loss stalled near ln 4 (within 0.1) found the candidates but never used the key. It is read on the final score's drawn mapping.
+
 ## Evaluation
 
 - **Loop disabled, keys visible:** each marked node shows its key in the prompt (C1 `b3 [e3]`, C2 `b3 [K3]`). Distractor marks carry decoy keys from the same set (in C1, the other exits), so the lookup is non-trivial. Measures whether the task can be solved directly.
@@ -305,6 +327,7 @@
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
 5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. **Done:** test 4 holds (main 2 of 3, s0 and s2; the oracle 3 of 3 from fallback (i)); the stopping rule is not triggered.
+6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

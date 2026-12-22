@@ -146,6 +146,9 @@ four nodes; S-TF snapped and chain of thought):
   A mechanism check (no training) shows two algorithms, as predicted: main s0 and oracle s1 retrieve
   the correct exit (z 6.6–6.8, top-1 among all 2,048 node names in every unit); main s2 and oracles s0
   and s2 eliminate (each attended wrong exit pushed down to z −3.7 to −4.0, the correct exit at z ≈ 0).
+- **Bounded latent reasoning, stage E2** (an open-vocabulary objective, built): stage E with the decision
+  scored over all 2,048 node names, so elimination alone can't pass; main and oracle × {ordinary
+  attention, QK-norm} × 3 seeds.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -171,6 +174,7 @@ extrap/retention.py     stage C of docs/Bounded_Latent_Reasoning_plan.md (retent
 extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, the cue in the outcome entry, the main and pooling arms; training, scoring (the attention, the walker's own match) and the report: python -m looped_lm.extrap.selection
 extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; --wf_init o_rms (the third attempt): W_f at o's scale, with probes for K on o′ and f at each check; --attn qknorm (the fourth attempt): logits 5·cos(q, k) in the block and the feedback head; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
 extrap/lock_mech.py     stage E's mechanism check (no training): the one-layer models' decision scored against every node name over the 24-mapping sweep, z-scores by node group against the absent nodes, the exact decomposition of each exit's score by attended position, and the readings (retrieval, elimination, hybrid, neither): python -m looped_lm.extrap.lock_mech
+extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type: python -m looped_lm.extrap.lock_open
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -5073,6 +5077,55 @@ every model.
   models. The K, > and `lock:` tokens contribute nothing through the values, so they act only through
   where the attention goes.
 
+## Bounded latent reasoning, stage E2: an open-vocabulary objective (built)
+
+Stage E with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E2). In stage E the
+elimination models won only because the choice was restricted to the four exits: the correct exit sat
+at a median rank of about 1,080 of 2,048 node names. Here it has to be the highest of all of them.
+
+- **The change:** the existing decision vector is scored against all 2,048 node embeddings with the
+  existing formula, (W_o norm(x₁))·E(n)/√W, with cross-entropy on the correct exit's vocabulary index.
+  Decoding is over all node names; a prediction outside the four exits is a failure.
+- **Unchanged:** the lock, the frozen walkers, W_f scaled to o's RMS (main), the one-layer block (its
+  query from o′), the schedule, the scoring set (split eval seed 90123, 2,000 per w), the 24-mapping
+  sweep. Fresh heads.
+- **Runs (12):** main and oracle × {ordinary attention, QK-norm τ = 5} × seeds 0–2. With QK-norm, the
+  oracle's block uses it too; it has no feedback head.
+- **The criteria, per attention type:** main passes with open-vocabulary accuracy over the sweep, on
+  visited samples, ≥ 0.90 in ≥ 2 of 3 seeds, read only if that type's oracle reaches ≥ 0.98 in 3 of 3.
+- **The sweep:** an off-list prediction can't be inverted through the mapping, so it is invalid and
+  counts as a failure. Consistency is over the valid predictions, with the invalid share alongside.
+- **Measured:**
+  - the exits' total probability mass; accuracy within the four exits and over the full vocabulary;
+    the off-list rate;
+  - the retrieval/elimination z-scores and decomposition (`lock_mech.py`): at the end over the sweep,
+    and at every check on the drawn mapping;
+  - attention entropy, the gradient norms on W_q and W_k, the probes for K on o′ and f, and the loss
+    against ln 2048 = 7.625 and ln 4 = 1.386.
+- **Checks:** every 100 steps for the first 2,000, every 500 after (36), on split eval seed 12345
+  (1,000 per w).
+- **Predictions, set before results:**
+  1. passing runs show positive retrieval (correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5),
+     possibly with elimination too (wrong exits z ≤ −3);
+  2. the first check with exit mass ≥ 0.9 comes no later than the first check with within-four
+     accuracy ≥ 0.5;
+  3. QK-norm: main passes in ≥ 2 of 3;
+  4. ordinary attention: main passes in ≥ 2 of 3 (the least certain).
+- **The reading, set now:** a run with exit mass near 1 (≥ 0.95) and the loss stalled near ln 4
+  (within 0.1) found the candidates but never used the key.
+
+```bash
+for s in 0 1 2; do
+    for arm in main oracle; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrE2_${arm}_dot_s$s --time=01:00:00 slurm/extrap.sbatch lock_open \
+            --arm $arm --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrE2_${arm}_dot_s$s
+        sbatch -p "${PART:-l40s}" -J extrap_blrE2_${arm}_qk_s$s --time=01:00:00 slurm/extrap.sbatch lock_open \
+            --arm $arm --attn qknorm --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrE2_${arm}_qk_s$s
+    done
+done
+python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE2_* --checks checkpoints/extrap/blrE2_main_qk_s0
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -5625,4 +5678,10 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     in z units to its z; the roles sum to the correct exit's z and the wrong exits' mean z, the
     attention groups to 1; the node groups; rank and top-1 on hand-set scores; the readings on
     hand-set medians; the sweep's accuracy equals `lock_use`'s on a trained run; the report;
-    two-layer runs refused.
+    two-layer runs refused;
+  - stage E2: full-vocabulary scores of the four exits equal the trained logits restricted to them;
+    the loss is the cross-entropy on the correct exit's index over the labelled samples; an off-list
+    prediction is invalid in the sweep and an exit implies its key, as recomputing each mapping gives;
+    the sweep's stats (hits, the invalid share, consistency over the valid ones) on hand-set values;
+    the check schedule (36 checks); runs of both arms and both attention types, an interruption and
+    resume, the checks, the report per attention type; refusals.

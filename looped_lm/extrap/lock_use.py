@@ -149,14 +149,14 @@ class LockHeads(Heads):
     """Stage C2's pieces without its readout (retention.Heads, variant c2: main, or the oracle's e_O buffer and
     keys), plus e_D, the "lock:" embedding, the block and W_o. K1-K4 start as random directions at key_scale
     (the walker's embedding RMS). layers 2: the block at D over [o'; lock], the first query from e_D; layers 1:
-    one layer, its query from o', over the lock only. attn qknorm (main): the block's and the feedback head's
-    logits TAU * cos(q, k)."""
+    one layer, its query from o', over the lock only. attn qknorm: the block's and (main) the feedback head's
+    logits TAU * cos(q, k) (stage E's runs: main only; stage E2's: both arms)."""
 
     def __init__(self, arm: str, width: int, e_init: torch.Tensor, d_init: torch.Tensor, h_init: torch.Tensor,
                  key_scale: float, eps: float = 1e-5, layers: int = 2, attn: str = "dot"):
-        if arm not in ARMS or layers not in LAYERS or attn not in ATTNS or (attn != "dot" and arm != "main"):
-            raise ValueError(f"arm must be one of {ARMS}, layers one of {LAYERS} and attn one of {ATTNS} (qknorm: "
-                             f"main only), got {arm!r}, {layers}, {attn!r}")
+        if arm not in ARMS or layers not in LAYERS or attn not in ATTNS:
+            raise ValueError(f"arm must be one of {ARMS}, layers one of {LAYERS} and attn one of {ATTNS}, got "
+                             f"{arm!r}, {layers}, {attn!r}")
         super().__init__("c2", arm, width, e_init, eps)
         del self.r_norm, self.r_q, self.r_k
         W = width
@@ -289,7 +289,7 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
             sigma: torch.Tensor = None, listing: torch.Tensor = None) -> dict:
     """Walk 1 (no gradient), the arm's o', the lock and the block: {scores [B, 4], choice [B] (a candidate),
     visited, labelled, outcome, node, stop, o, f, o2, a1, a2 [B, 1 + LOCK] (the first and the last layer's
-    weights: the same layer with layers 1), z1, z2 (their logits), table, header, cand}. Tests:
+    weights: the same layer with layers 1), z1, z2 (their logits), table, header, cand, x2 (the block's output)}. Tests:
     force_visit, mask_keyed (the keyed entry left out of the record), gate_off (o' = o), detach ("record": the
     key's gradient through the record cut; "lock": through the lock's tokens), sigma and listing (the lock
     built under these instead of the sample's)."""
@@ -331,7 +331,7 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
     scores = heads.decide(x2, cand)
     return {"scores": scores, "choice": scores.argmax(-1), "visited": visited, "labelled": labelled,
             "outcome": out3, "node": node, "stop": stop, "dec": dec, "o": o, "f": f, "o2": o2, "a1": attn[0],
-            "a2": attn[-1], "z1": z[0], "z2": z[-1], "table": table, "header": header, "cand": cand}
+            "a2": attn[-1], "z1": z[0], "z2": z[-1], "table": table, "header": header, "cand": cand, "x2": x2}
 
 
 def decision_loss(r: dict, bt: dict) -> torch.Tensor:

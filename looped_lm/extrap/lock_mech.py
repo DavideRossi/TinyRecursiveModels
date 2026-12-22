@@ -154,9 +154,13 @@ def roles(contrib_z: torch.Tensor, a: torch.Tensor, listing: torch.Tensor, cstar
 
 
 @torch.no_grad()
-def mech_batch(model, heads, bt: dict, n: int, isolate, num_targets: int, amp: bool, edges: int, E_nodes) -> dict:
-    """Per unit (the labelled samples x the 24 mappings) of one batch: unit_stats, roles, the sweep's hit."""
-    r = forward(model, heads, bt, n, isolate, num_targets, amp, edges)
+def mech_batch(model, heads, bt: dict, n: int, isolate, num_targets: int, amp: bool, edges: int, E_nodes,
+               r: dict = None, sigmas: list = None) -> dict:
+    """Per unit (the labelled samples x the 24 mappings) of one batch: unit_stats, roles, the sweep's hit. r: the
+    batch's forward (else computed); sigmas: the mappings, each [B, 4] (else the 24; stage E2's checks: the drawn
+    one)."""
+    if r is None:
+        r = forward(model, heads, bt, n, isolate, num_targets, amp, edges)
     lab = r["labelled"]
     in_tok, walk = node_masks(bt)
     absent = (~in_tok).float()
@@ -164,8 +168,9 @@ def mech_batch(model, heads, bt: dict, n: int, isolate, num_targets: int, amp: b
     E_ex = E_nodes[bt["exits"] - FIRST_NODE]                                      # [B, 4, W]
     sq = math.sqrt(E_nodes.shape[1])
     out = []
-    for m in MAPPINGS:
-        sig = torch.tensor(m, device=lab.device).expand(len(lab), -1)
+    if sigmas is None:
+        sigmas = [torch.tensor(m, device=lab.device).expand(len(lab), -1) for m in MAPPINGS]
+    for sig in sigmas:
         cstar = (sig == bt["kstar"][:, None]).float().argmax(1)
         terms, a, x = terms_of(heads, r["o2"], lock_of(r["table"], r["header"], sig, bt["listing"]))
         q = terms.sum(1)

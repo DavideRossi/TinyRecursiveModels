@@ -3972,7 +3972,7 @@ def test_lock_use_parts():
     query from o', O never attended, e_D only the residual base, the shuffle, the sweep and the gradients as
     above; the third attempt's W_f scaling (the update at o's RMS); the fourth attempt's QK-norm (the logits
     TAU * cos, bounded, the block's by hand; the block's and the feedback head's attention unchanged by scaling
-    W_q, W_k, unlike the dot product; gradients reach every piece; the oracle refused); the linear probe on hand-made data; the
+    W_q, W_k, unlike the dot product; gradients reach every piece; the oracle's block bounded too, for stage E2); the linear probe on hand-made data; the
     collapse measures on hand-set rows; main learns a fixed batch."""
     from looped_lm.extrap import exclusion as ex
     from looped_lm.extrap import lock_use as lu
@@ -4164,11 +4164,9 @@ def test_lock_use_parts():
         lu.decision_loss(lu.forward(model, hq, bt, n, iso, nt, False, E, force_visit=True), bt).backward()
         for nm, p in hq.named_parameters():
             assert p.grad is not None and float(p.grad.abs().sum()) > 0, ("qknorm", nm)
-        try:
-            lu.new_heads(model, "oracle", layers=1, attn="qknorm")
-            raise AssertionError("the oracle took qknorm")
-        except ValueError:
-            pass
+        ho = lu.new_heads(model, "oracle", layers=1, attn="qknorm")   # stage E2's oracle: QK-norm in the block
+        zo = lu.forward(model, ho, bt, n, iso, nt, False, E)["z1"].detach()
+        assert float(zo[torch.isfinite(zo)].abs().max()) <= lu.TAU + 1e-5
         # the linear probe: separable labels near 1, unrelated features near chance, too few samples None
         g = torch.Generator().manual_seed(3)
         y = torch.randint(0, 4, (400,), generator=g)
@@ -4446,6 +4444,139 @@ def test_lock_mech():
             raise AssertionError("a two-layer run accepted")
         except ValueError:
             pass
+
+
+def test_lock_open():
+    """Stage E2 (the open-vocabulary objective): full-vocabulary scores of the four exits equal the trained logits
+    restricted to them; the loss is the cross-entropy on the correct exit's index over the labelled samples; an
+    off-list prediction is invalid in the sweep, an exit implies its key, the sweep equals recomputing each mapping;
+    the sweep's stats (hits, the invalid share, consistency over the valid ones); the check schedule; runs (main
+    and oracle, both attention types, an interruption and resume), the result, the checks, the report per attention
+    type; refusals."""
+    import contextlib
+    import io
+    from looped_lm.extrap import lock_mech as lm
+    from looped_lm.extrap import lock_open as lo
+    from looped_lm.extrap import lock_use as lu
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention import MAPPINGS
+    from looped_lm.extrap.retention_data import FIRST_NODE, lock_batch
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = load_walker(wd, "cpu")
+        iso, E, nt = isolation(t), t["edges"], data.num_targets
+        bt = lock_batch("eval", 90123, 0, 12, E, nt, stream=3, listing=True)
+        En = lm.node_embeddings(model)
+        ex = bt["exits"] - FIRST_NODE
+        for arm, attn in (("main", "dot"), ("main", "qknorm"), ("oracle", "qknorm")):
+            torch.manual_seed(2)
+            h = lu.new_heads(model, arm, layers=1, attn=attn)
+            r = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+            lg = lo.open_logits(h, r["x2"], En)
+            assert lg.shape == (12, 2048)
+            assert torch.allclose(lg.gather(1, ex), r["scores"], atol=1e-5, rtol=1e-4)     # = the trained logits
+            sig = torch.tensor(MAPPINGS[5]).expand(12, -1)
+            r5 = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True, sigma=sig)
+            assert torch.allclose(lo.open_logits(h, r5["x2"], En).gather(1, ex), r5["scores"], atol=1e-5, rtol=1e-4)
+            lab = torch.ones(12, dtype=torch.bool)
+            lab[::3] = False
+            want = torch.nn.functional.cross_entropy(lg[lab], (bt["exits"].gather(1, bt["istar"][:, None])[:, 0] - FIRST_NODE)[lab])
+            assert torch.allclose(lo.open_loss(lg, bt, lab), want)
+            lo.open_loss(lg, bt, r["labelled"] | True).backward()
+            assert h.w_o.weight.grad is not None and all(p.grad is None for p in model.parameters())
+            with torch.no_grad():
+                for E_try in (En, torch.where(torch.zeros(2048, 1, dtype=torch.bool).index_fill_(0, ex.flatten(), True),
+                                              En, torch.zeros_like(En))):      # all nodes; only the exits non-zero
+                    imp, four = lo.open_sweep(h, r, bt, E_try)
+                    for k in (0, 11, 23):
+                        sk = torch.tensor(MAPPINGS[k]).expand(12, -1)
+                        rk = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True, sigma=sk)
+                        top = lo.open_logits(h, rk["x2"], E_try).argmax(-1)
+                        on = (ex == top[:, None]).any(1)
+                        assert torch.equal(imp[:, k] == -1, ~on)                        # off-list: invalid
+                        c = (ex == top[:, None]).float().argmax(1)
+                        assert torch.equal(imp[:, k][on], sk.gather(1, c[:, None])[:, 0][on])
+                        assert torch.equal(four[:, k], sk.gather(1, rk["choice"][:, None])[:, 0])
+        # implied keys and the sweep's stats on hand-set values
+        exits = torch.tensor([[FIRST_NODE + 3, FIRST_NODE + 9, FIRST_NODE + 4, FIRST_NODE + 7]])
+        sg = torch.tensor([[2, 0, 3, 1]])
+        for node, key in ((3, 2), (9, 0), (4, 3), (7, 1), (5, -1), (0, -1)):
+            assert int(lo.implied_keys(torch.tensor([node]), exits, sg)) == key
+        imp = torch.tensor([[1] * 12 + [2] * 6 + [-1] * 6, [-1] * 24, [0] * 8 + [3] * 8 + [1] * 8])
+        st = lo.sweep_stats(imp, torch.tensor([1, 1, 0]))
+        assert st["hits"].tolist() == [12, 0, 8] and torch.allclose(st["invalid"], torch.tensor([0.25, 1.0, 0.0]))
+        assert abs(float(st["cons_valid"][0]) - 12 / 18) < 1e-6 and torch.isnan(st["cons_valid"][1])
+        assert abs(float(st["cons_valid"][2]) - 1 / 3) < 1e-6 and st["modal_ok"].tolist() == [True, False, False]
+        # the check schedule: every 100 to 2,000, every 500 after
+        cfg = lo.LockOpenConfig(walker=wd, run_name="x")
+        assert sum(lo.is_check(cfg, s_) for s_ in range(1, 10001)) == 36 and lo.is_check(cfg, 2000) and not lo.is_check(cfg, 2100)
+        assert cfg.wf_init == "o_rms" and lo.LockOpenConfig(walker=wd, run_name="x", arm="oracle").wf_init == "default"
+        assert lo.stalled({"exit_mass": 0.97, "loss": 1.40}) and not lo.stalled({"exit_mass": 0.97, "loss": 0.5})
+        assert not lo.stalled({"exit_mass": 0.5, "loss": 1.39})
+        # runs
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, dense_until=2, dense_interval=1, check_samples=3,
+                  score_samples=3, log_interval=1, ckpt_interval=100, num_workers=0, device="cpu", batch_size=4,
+                  warmup_steps=2, eval_bs=8)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert lo.train(lo.LockOpenConfig(run_name="od", arm="oracle", **kw), stop_after=2) == {"interrupted_at": 2}
+            r_od = lo.train(lo.LockOpenConfig(run_name="od", arm="oracle", **kw))
+            r_oq = lo.train(lo.LockOpenConfig(run_name="oq", arm="oracle", attn="qknorm", **kw))
+            r_mq = lo.train(lo.LockOpenConfig(run_name="mq", arm="main", attn="qknorm", **kw))
+            bench = lo.train(lo.LockOpenConfig(run_name="", bench_steps=2, arm="main", **kw))
+        assert "resumed" in out.getvalue() and bench["step_ms"] > 0 and "W_f at o's scale" in out.getvalue()
+        with open(os.path.join(d, "od", "metrics.jsonl")) as f:
+            rows = [json.loads(line) for line in f]
+        assert [x["step"] for x in rows if "check" in x] == [1, 2, 4]
+        assert all({"grad/q1", "grad/k1", "train/acc4", "train/acc_open"} <= set(x) for x in rows if "train/loss" in x)
+        ck = [x["check"] for x in rows if "check" in x]
+        assert all(set(c["probes"]) == {"o2", "f"} and c["mech"]["units"] == 12 for c in ck)    # the oracle: all, drawn
+        for r_ in (r_od, r_oq, r_mq):
+            p = r_["score"]["pooled"]
+            assert r_["kind"] == "lock_open" and r_["case"] in ("pass", "fail") and set(r_["score"]["by_w"]) == {"1", "2", "3", "4"}
+            assert {"loss", "exit_mass", "acc4", "acc_open", "offlist", "ent_2", "scale_2"} <= set(p)
+            if p["n_labelled"]:                      # the tiny main runs visit nothing: None
+                assert 0 <= p["exit_mass"] <= 1 and p["offlist"] + p["acc_open"] <= 1 + 1e-9   # correct implies on-list
+            else:
+                assert p["exit_mass"] is None and r_["score"]["mech"] is None
+            assert {"first_mass_at", "first_acc4_at", "prediction2", "stalled", "collapse"} <= set(r_)
+        p = r_od["score"]["pooled"]
+        assert {"sweep", "sweep4", "invalid", "consistency_valid_median", "modal_ok", "end_to_end", "ceiling"} <= set(p)
+        assert r_od["score"]["mech"]["units"] == 12 * 24 and abs(r_od["score"]["mech"]["top1"] - p["sweep"]) < 1e-9
+        assert r_od["criterion"] == "open-vocabulary accuracy over the sweep >= 0.98" and r_od["wf_scale"] is None
+        assert r_mq["attn"] == "qknorm" and r_mq["wf_scale"]["factor"] > 0 and r_mq["criterion"].endswith(">= 0.9")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            c = lo.report([os.path.join(d, x) for x in ("od", "oq", "mq", "nothing")])
+            lo.main(["--checks", os.path.join(d, "od"), os.path.join(d, "mq")])
+        for want in ("stage E2, open vocabulary", "over the sweep (open)", "invalid", "exit mass", "ln 2048",
+                     "the mechanism (over the sweep)", "Prediction 1", "Prediction 2", "never used the key",
+                     "**dot: the oracle", "**qknorm: the oracle", "no result.json", "each check", "z correct"):
+            assert want in out.getvalue(), want
+        assert set(c) == {"dot", "qknorm"} and c["dot"]["oracle_runs"] == 1 and c["qknorm"]["main_runs"] == 1
+        fake = lambda a, at, seed, case, reading=None, p2=None: {  # noqa: E731
+            "run": f"{a}{at}{seed}", "arm": a, "attn": at, "seed": seed, "case": case, "prediction2": p2,
+            "stalled": False, "score": {"mech": {"reading": reading}}}
+        runs = ([fake("oracle", "qknorm", k, "pass", "positive retrieval", True) for k in range(3)]
+                + [fake("main", "qknorm", 0, "pass", "hybrid", True), fake("main", "qknorm", 1, "pass", "elimination", False),
+                   fake("main", "qknorm", 2, "fail", "neither", None)]
+                + [fake("oracle", "dot", 0, "pass"), fake("oracle", "dot", 1, "fail"), fake("oracle", "dot", 2, "pass")]
+                + [fake("main", "dot", k, "pass") for k in range(3)])
+        c = lo.compare(runs)
+        assert c["qknorm"]["oracle"] == "holds" and c["qknorm"]["reading"] == "holds" and c["qknorm"]["main_passed"] == 2
+        assert c["qknorm"]["passing"] == 5 and c["qknorm"]["passing_retrieval"] == 4
+        assert (c["qknorm"]["pred2_met"], c["qknorm"]["pred2_not_met"], c["qknorm"]["pred2_na"]) == (4, 1, 1)
+        assert c["dot"]["oracle"] == "fails" and c["dot"]["reading"] == "not read"
+        for bad in (dict(layers=2), dict(attn="x"), dict(arm="pooling"), dict(score_seed=12345), dict(steps=5),
+                    dict(dense_until=3), dict(walker="")):
+            try:
+                lo.LockOpenConfig(**dict(kw, run_name="x", **bad)).validate()
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        lo.LockOpenConfig(**dict(kw, run_name="x", arm="oracle", attn="qknorm")).validate()
+        a = lo.parse_args(["--walker", wd, "--run_name", "r", "--attn", "qknorm"])
+        assert a.layers == 1 and a.steps == 10000 and a.check_interval == 500 and a.dense_until == 2000 and a.dense_interval == 100
 
 
 if __name__ == "__main__":
