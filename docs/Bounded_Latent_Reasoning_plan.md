@@ -255,6 +255,7 @@
     - s2 escaped a near-collapse and ended on the elimination pattern (reading the other entries' exits and choosing the remaining one; the mechanism is untested);
     - the unvisited samples' confident wrong answers: nothing in training asks for an uncertain answer when the record carries no key.
   - **The reading:** reading the lock is easy when the key is clean (the oracle, 3 of 3). Retaining and using the key together, from the use signal alone, trained in 2 of 3 seeds, only with capped attention, after three failed attempts.
+  - **A dated note (2026-12-22, after stage E2), revising the reading above:** with the open-vocabulary objective (stage E2), retention and use trained in 12 of 12 runs (main 3 of 3 with ordinary attention and 3 of 3 with QK-norm, the oracles likewise). They trained at least 5× faster: the first check at or above 0.98 came at step 100 in 11 of 12 runs and at step 300 in the twelfth, against steps 1,500 and 3,000 for stage E's passing main seeds (stage E checked only every 500 steps). They trained without the cap, and only by retrieval. So the fragility seen in stage E belongs to the four-way objective, which gives the value path no early gradient, not to retaining and using the key as such (the mechanism untested).
   - **The stopping rule is not triggered:** this attempt passed.
 
 **Stage E2: an open-vocabulary objective**
@@ -278,6 +279,26 @@
   3. QK-norm: main passes in ≥ 2 of 3;
   4. ordinary attention: main passes in ≥ 2 of 3 (the least certain).
 - **The reading, set now:** a run with exit mass near 1 (≥ 0.95) and the loss stalled near ln 4 (within 0.1) found the candidates but never used the key. It is read on the final score's drawn mapping.
+- **Stage E2, as produced: the criterion holds for both attention types.** Main passes in 3 of 3 with ordinary attention and 3 of 3 with QK-norm; each type's oracle holds in 3 of 3.
+  - **Every run:** 1.000 open-vocabulary accuracy over the sweep (s0 / s1 / s2 alike), no invalid predictions, no off-list predictions, exit mass 1.000, consistency over the valid predictions 1.000 (median); the walks fine (visit rate 0.996–0.998, end to end equal to its ceiling, 0.992–0.998).
+  - **The mechanism:** positive retrieval in all 12. The correct exit's median z is 6.82–7.37, it is top-1 among all 2,048 node names in every unit, and its score comes from its own attended e token (+6.83 to +7.39). The wrong exits sit at z −0.00 to 0.05, and a wrong exit's own e term is never below 0.
+  - **The final attention on the correct entry's e token:** 0.994–1.000 with ordinary attention for main (entropy 0.000–0.043), 0.973–0.990 for the oracle (entropy 0.068–0.175); 0.717–0.950 for main with QK-norm and 0.697–0.902 for the oracle (entropy 0.31–0.74), with 0.26–0.28 on `lock:` in both QK-norm s2 runs.
+  - **The predictions:**
+    1. passing runs show positive retrieval: met, 12 of 12 (none a hybrid);
+    2. the first check with exit mass ≥ 0.9 no later than the first with within-four accuracy ≥ 0.5: not met, 12 of 12, reversed in every run (within-four accuracy ≥ 0.5 at step 100, exit mass ≥ 0.9 at step 600);
+    3. QK-norm, main ≥ 2 of 3: met (3 of 3);
+    4. ordinary attention, main ≥ 2 of 3: met (3 of 3).
+  - **The reading set before results** (found the candidates, never used the key) applies to no run.
+  - **The course: ranking first, scale second.**
+    - At the first check (step 100): the correct exit is the argmax over all node names in 0.755–1.000 of the checked samples (11 runs at 0.983–1.000, main with ordinary attention s1 at 0.755), at z 5.25–5.83; 0.75–0.99 of the attention is on the correct e. Yet the exit mass is 0.0022–0.0024, about the uniform 4/2048 = 0.0020, and the loss 7.00–7.25 (ln 2048 = 7.625): the logits are ordered but small.
+    - From step 100 to step 600 the loss falls to 0.019–0.036 and the exit mass rises to about 0.97, while the ranking stays fixed and the logits' scale grows.
+    - The wrong exits sit at z ≈ 0 from the first check on (main with ordinary attention s1: 0.25 at step 100, about 0 from step 300), so the mass that grows is the correct exit's alone.
+    - The first check at or above 0.98 (open vocabulary): step 100 in 11 runs, step 300 in main with ordinary attention s1. Training accuracy reaches 1.00 by step 200 (step 400 in that run). The probe for K on o′ is above 0.9 at the first check in every run.
+    - The gradient norm reaching W_q falls below 1e-4 before step 1,000 in every run, but only after the loss is near 0 (about 0.001 by step 800): convergence, not stage E's collapse.
+  - **Untested:**
+    - why the open objective avoids stage E's plateau: raising all four exits against the other 2,044 names lowers the open loss but cancels in a four-way softmax, so the value path can learn from step 0, with a consistent gradient, to copy the attended e token's exit. Once it copies, attention on the correct e moves the correct logit directly, so the query gets a consistent gradient too;
+    - the caveat: the checks start at step 100, and by then the copying was already selective (the wrong exits at z ≈ 0), so a non-selective phase, if there was one, isn't seen;
+    - prediction 2's failure: the exit mass tracks the logits' scale, not candidate identification.
 
 ## Evaluation
 
@@ -327,7 +348,7 @@
 3. **Stage C:** first the precondition (3 evaluation jobs, no training). Only if it holds, C1 and C2 with the main and oracle arms × 3 seeds: 12 runs of a fixed 10,000 steps, about 10 minutes each. **Done:** the precondition holds (3 of 3), and test 2 holds for C1 and C2 (main 3 of 3 each); uniform pooling holds for both too (3 of 3 each). The outcome-flag and final-node arms and the 24-mapping sweep are unit tests. Uniform pooling only for a variant whose main arm passes. The keys-visible and chain-of-thought comparisons come after, and only if an arm passes.
 4. **Stage D (selection):** main and uniform pooling × 3 seeds: 6 runs of a fixed 10,000 steps, about 15 minutes each. **Done:** test 3 holds (main 3 of 3), pooling at chance.
 5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. **Done:** test 4 holds (main 2 of 3, s0 and s2; the oracle 3 of 3 from fallback (i)); the stopping rule is not triggered.
-6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3.
+6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3. **Done:** the criterion holds for both attention types (main 3 of 3 each, the oracles 3 of 3), by retrieval in every run.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

@@ -146,9 +146,12 @@ four nodes; S-TF snapped and chain of thought):
   A mechanism check (no training) shows two algorithms, as predicted: main s0 and oracle s1 retrieve
   the correct exit (z 6.6–6.8, top-1 among all 2,048 node names in every unit); main s2 and oracles s0
   and s2 eliminate (each attended wrong exit pushed down to z −3.7 to −4.0, the correct exit at z ≈ 0).
-- **Bounded latent reasoning, stage E2** (an open-vocabulary objective, built): stage E with the decision
+- **Bounded latent reasoning, stage E2** (an open-vocabulary objective): stage E with the decision
   scored over all 2,048 node names, so elimination alone can't pass; main and oracle × {ordinary
-  attention, QK-norm} × 3 seeds.
+  attention, QK-norm} × 3 seeds. **The criterion holds for both attention types:** main 3 of 3 each,
+  the oracles 3 of 3, all by retrieval, the first check at or above 0.98 at step 100–300. This revises
+  stage E's reading (a dated note there): the fragility belonged to the four-way objective, not to
+  retaining and using the key as such.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -4976,6 +4979,14 @@ alongside, 3 of 3):
 - **The reading:** reading the lock is easy when the key is clean (the oracle, 3 of 3). Retaining and
   using the key together, from the use signal alone, trained in 2 of 3 seeds, only with capped
   attention, after three failed attempts.
+- **A dated note (2026-12-22, after stage E2), revising the reading above:** with the open-vocabulary
+  objective (stage E2), retention and use trained in 12 of 12 runs (main 3 of 3 with ordinary attention
+  and 3 of 3 with QK-norm, the oracles likewise). They trained at least 5× faster: the first check at
+  or above 0.98 came at step 100 in 11 of 12 runs and at step 300 in the twelfth, against steps 1,500
+  and 3,000 for stage E's passing main seeds (stage E checked only every 500 steps). They trained
+  without the cap, and only by retrieval. So the fragility seen in stage E belongs to the four-way
+  objective, which gives the value path no early gradient, not to retaining and using the key as such
+  (the mechanism untested).
 - **The stopping rule is not triggered:** this attempt passed.
 
 ### Mechanism check: retrieval or elimination? (no training; two algorithms: main s0 and oracle s1 retrieve, main s2 and oracles s0, s2 eliminate)
@@ -5077,7 +5088,7 @@ every model.
   models. The K, > and `lock:` tokens contribute nothing through the values, so they act only through
   where the attention goes.
 
-## Bounded latent reasoning, stage E2: an open-vocabulary objective (built)
+## Bounded latent reasoning, stage E2: an open-vocabulary objective (holds for both attention types: main 3 of 3 each, by retrieval)
 
 Stage E with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E2). In stage E the
 elimination models won only because the choice was restricted to the four exits: the correct exit sat
@@ -5125,6 +5136,56 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE2_* --checks checkpoints/extrap/blrE2_main_qk_s0
 ```
+
+### Result (the criterion holds for both attention types: main 3 of 3 each, the oracles 3 of 3)
+
+As produced (`--report` and `--checks`; split eval seed 90123, 2,000 per w):
+
+| runs | open-vocab accuracy over the sweep | invalid; off-list | exit mass | consistency over valid, median | z correct (median) | z wrong exits | full-vocab top-1 | final attention on the correct e | first check ≥ 0.98 | within four ≥ 0.5 / exit mass ≥ 0.9 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| main, ordinary (s0 / s1 / s2) | 1.000 / 1.000 / 1.000 | 0.000; 0.000 | 1.000 | 1.000 | 7.29 / 7.09 / 6.82 | −0.00 to 0.01 | 1.000 | 0.999 / 1.000 / 0.994 | 100 / 300 / 100 | 100 / 600 |
+| oracle, ordinary | 1.000 / 1.000 / 1.000 | 0.000; 0.000 | 1.000 | 1.000 | 7.36 / 7.18 / 6.85 | 0.02–0.03 | 1.000 | 0.973 / 0.977 / 0.990 | 100 / 100 / 100 | 100 / 600 |
+| main, QK-norm | 1.000 / 1.000 / 1.000 | 0.000; 0.000 | 1.000 | 1.000 | 7.36 / 7.18 / 6.90 | 0.03–0.05 | 1.000 | 0.908 / 0.950 / 0.717 | 100 / 100 / 100 | 100 / 600 |
+| oracle, QK-norm | 1.000 / 1.000 / 1.000 | 0.000; 0.000 | 1.000 | 1.000 | 7.37 / 7.20 / 6.90 | 0.03–0.04 | 1.000 | 0.902 / 0.881 / 0.697 | 100 / 100 / 100 | 100 / 600 |
+
+- **By the rule: the criterion holds for both attention types.** Main passes in 3 of 3 with ordinary
+  attention and 3 of 3 with QK-norm; each type's oracle holds in 3 of 3. The walks were fine (visit
+  rate 0.996–0.998, end to end equal to its ceiling).
+- **The predictions:**
+  1. passing runs show positive retrieval: met, 12 of 12, none a hybrid;
+  2. exit mass ≥ 0.9 no later than within-four accuracy ≥ 0.5: not met, 12 of 12, reversed in every
+     run (within four at step 100, exit mass at step 600);
+  3. QK-norm, main ≥ 2 of 3: met (3 of 3);
+  4. ordinary attention, main ≥ 2 of 3: met (3 of 3).
+  The reading set before results (found the candidates, never used the key) applies to no run.
+- **The mechanism: retrieval in all 12.** The correct exit is top-1 among all 2,048 node names in
+  every unit, its score from its own attended e token (+6.83 to +7.39 in z units); the wrong exits sit
+  at z ≈ 0, and a wrong exit's own e term is never below 0. Ordinary attention ends one-hot on the
+  correct e (entropy 0.000–0.175); QK-norm spreads more (entropy 0.31–0.74), with 0.26–0.28 on
+  `lock:` in both s2 runs.
+- **The course: ranking first, scale second.**
+  - At the first check (step 100) the correct exit is already the argmax over all node names in
+    0.755–1.000 of the checked samples (11 runs at 0.983–1.000; main, ordinary, s1 at 0.755), at z
+    5.25–5.83, with 0.75–0.99 of the attention on the correct e. Yet the exit mass is 0.0022–0.0024,
+    about the uniform 4/2048, and the loss 7.00–7.25 (ln 2048 = 7.625): ordered but small logits.
+  - From step 100 to step 600 the loss falls to 0.019–0.036 and the exit mass rises to about 0.97,
+    the ranking fixed and the scale growing. The wrong exits sit at z ≈ 0 from the first check on
+    (main, ordinary, s1: 0.25 at step 100, about 0 from step 300), so the mass that grows is the correct
+    exit's alone.
+  - The probe for K on o′ is above 0.9 at the first check in every run. The gradient norm reaching W_q
+    falls below 1e-4 before step 1,000, but only after the loss is near 0 (about 0.001 by step 800):
+    convergence, not stage E's collapse.
+- **Against stage E:** ordinary attention, which gave main 0 of 3 with the four-way objective (the
+  same block, W_f scaling and seeds), now trains in 3 of 3. The first check at or above 0.98 comes at
+  step 100–300, against 1,500 and 3,000 for stage E's passing main seeds.
+- **Untested:**
+  - why the open objective avoids stage E's plateau: raising all four exits against the other 2,044
+    names lowers the open loss but cancels in a four-way softmax, so the value path can learn from step
+    0, with a consistent gradient, to copy the attended e token's exit. Once it copies, attention on
+    the correct e moves the correct logit directly, so the query gets a consistent gradient too;
+  - the caveat: the checks start at step 100, and by then the copying was already selective, so a
+    non-selective phase, if there was one, isn't seen;
+  - prediction 2's failure: the exit mass tracks the logits' scale, not candidate identification.
 
 ## Open directions
 
