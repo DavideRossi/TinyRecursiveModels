@@ -337,7 +337,7 @@
     - the swap test: layer 1 followed 0.504, unchanged 0.504; layer 2 followed 0.175, unchanged 0.896;
     - the gradients stay large (W_q after step 300: layer 1 0.21–0.66, layer 2 0.55–1.96), so this isn't stage E's collapse. The fallback's first step reads 0.504 for the layer-1 probe and 0.253 for its mass on O, but the key is already lost in o′.
   - **Untested:**
-    - s0's failure: a 4-way probe stuck near 0.5 in o′, f and x₁ together fits the four keys having merged into two indistinguishable pairs. Training would then split the mass between the correct exit and its pair-mate. K1–K4 are shared between the record and the lock, so merged key embeddings would blur both at once. If so, QK-norm on the block (the pre-set fallback) wouldn't address it;
+    - s0's failure: a 4-way probe stuck near 0.5 in o′, f and x₁ together fits the four keys having merged into two indistinguishable pairs. Training would then split the mass between the correct exit and its pair-mate. K1–K4 are shared between the record and the lock, so merged key embeddings would blur both at once. If so, QK-norm on the block (the pre-set fallback) wouldn't address it (the key check: not pairs but a 3 + 1 merge, with the embeddings distinct);
     - main s2's 0.750 / 0.250 split in layer 1 may encode the key: one key of four sending layer 1 to `lock:`, the others to O;
     - layer 1 needs little mass on O: at the start its near-uniform attention (about 1/14 on O) already puts the key in x₁, so layer 2 can use it before layer 1 concentrates;
     - prediction 3: the step-100 resolution is too coarse to show a cost of 2 steps reliably.
@@ -357,6 +357,15 @@
 - **Readings, set before results:**
   - s0: if K1–K4 form two pairs (cosine ≥ 0.9 within a pair) and the sweep's confusion matrix shows the same pairs, the merge is in the key embeddings. If K1–K4 are distinct (all |cosine| < 0.5) but the confusion still pairs keys, the merge is in the feedback/gate path. Otherwise neither reading applies;
   - s2: if one key sends layer 1 mostly to `lock:` (mean mass > 0.5) and the other three mostly to O (each > 0.5), the split encodes the key.
+- **The key check, as produced:**
+  - **s0, by the rule: neither reading.** K1–K4 are distinct (off-diagonal cosines −0.053 to 0.189; norms 1.91–2.24), but the sweep's confusion merges three keys instead of pairing them. K4 is kept exactly (its row 1.000 on K4; no other key implies it). Rows K1, K2 and K3 have the same spread over K1 / K2 / K3, about 0.27 / 0.33 / 0.40 (invalid 0.003–0.004), whichever of the three is the sample's key. So accuracy is 0.25 · 1 + 0.75 · 1/3 = 0.50: a 3 + 1 merge, not two pairs.
+  - **Where s0's key is lost: already in f.** The probe on f predicts K3 for every sample keyed K1–K3 and K4 for K4 (0.500), so f carries one bit, K4 or not. The probe on o′ shows the same 3 + 1 split (0.504). Layer 1 shows it too: 0.753 on O with K4, 0.086 with the other three.
+  - **s2: the split encodes the key, by the rule.** With K2, layer 1 puts 1.000 on `lock:`; with K1, K3 and K4, 1.000 on O. The 0.750 / 0.250 split is one key in four. Its keys are distinct (cosines −0.048 to 0.216) and decoded exactly.
+  - **The reference, E2 main s0:** cosines 0.071 to 0.454, every key decoded exactly. E3 s0's keys are further apart than these.
+  - **Untested:**
+    - my recorded reading for s0 (two merged pairs, in the key embeddings) is wrong on both counts. The pattern fits the feedback/gate path, but that reading was set for pairs, so by the rule it doesn't apply;
+    - how f lost three keys: the probes on o′ and f were 1.000 at steps 10–25 and fell at steps 100–200, so training removed the distinction while the embeddings stayed apart. Which piece (the feedback head's attention, W_v, the gate or W_f) isn't measured;
+    - s2's K2 code: with K2, layer 1 reads only `lock:`, the same token in every sample, so x₁ is constant for K2 and the key is recognizable as "none of the other three". That is an exclusion code at layer 1 feeding retrieval at layer 2.
 
 ## Evaluation
 
@@ -408,7 +417,7 @@
 5. **Stage E (using the fact):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds in 3 of 3. **First attempt:** the oracle 1 of 3, test 4 not read; main at chance. **Second attempt:** fallback (i), the one-layer block with its query from o′, both arms × 3 seeds: the oracle 3 of 3; test 4 read, doesn't hold (main 0 of 3, at chance). **Third attempt:** main only, W_f initialized at o's scale: main 0 of 3, at chance; the collapse unchanged. **Fourth attempt:** main only, QK-norm (τ = 5) in the block and the feedback head. **Done:** test 4 holds (main 2 of 3, s0 and s2; the oracle 3 of 3 from fallback (i)); the stopping rule is not triggered.
 6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3. **Done:** the criterion holds for both attention types (main 3 of 3 each, the oracles 3 of 3), by retrieval in every run.
 7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the criterion holds (the oracle 3 of 3, main 2 of 3: s1 and s2), by retrieval with the division of labour predicted; prediction 3 not met.
-8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference.
+8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference. **Done:** s0, neither reading by the rule (a 3 + 1 merge, already in f, the embeddings distinct); s2, the split encodes the key.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

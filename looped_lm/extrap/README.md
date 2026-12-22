@@ -157,7 +157,9 @@ four nodes; S-TF snapped and chain of thought):
   key, layer 2 to find the exit); main and oracle × 3 seeds, with a swap test per layer. **The
   criterion holds:** the oracle 3 of 3, main 2 of 3 (s1, s2), by retrieval with the predicted division
   of labour (the layer-1 swap followed in 0.998–1.000, the layer-2 swap unchanged in 0.999–1.000).
-  Main s0 is stuck at 0.50, the key lost upstream of the block; a key check (no training) is built.
+  Main s0 is stuck at 0.50, the key lost upstream of the block. A key check (no training): s0 merges
+  K1–K3 and keeps K4 (3 + 1, not pairs), already in f, with the key embeddings distinct; main s2's
+  layer-1 split encodes the key (K2 to `lock:`, the others to O).
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -5301,14 +5303,15 @@ As produced (`--report` with the E2 baseline, and `--checks`; split eval seed 90
   - s0's failure: a 4-way probe stuck near 0.5 in o′, f and x₁ together fits the four keys having
     merged into two indistinguishable pairs; training would then split the mass between the correct
     exit and its pair-mate. K1–K4 are shared between the record and the lock, so merged key embeddings
-    would blur both at once. If so, QK-norm on the block (the pre-set fallback) wouldn't address it;
+    would blur both at once. If so, QK-norm on the block (the pre-set fallback) wouldn't address it
+    (the key check below: not pairs but a 3 + 1 merge, with the embeddings distinct);
   - main s2's 0.750 / 0.250 split in layer 1 may encode the key: one key of four sending layer 1 to
     `lock:`, the others to O;
   - layer 1 needs little mass on O: at the start its near-uniform attention (about 1/14 on O) already
     puts the key in x₁, so layer 2 can use it before layer 1 concentrates;
   - prediction 3: the step-100 resolution is too coarse to show a cost of 2 steps reliably.
 
-### Key check: where did s0's key merge? (no training; built)
+### Key check: where did s0's key merge? (no training; s0: a 3 + 1 merge in f, the embeddings distinct; s2: the split encodes the key)
 
 Set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E3, the key check). One evaluation job
 (`lock_keys.py`) on the existing checkpoints: E3 main s0 and s2, with E2 main s0 (ordinary attention)
@@ -5339,6 +5342,48 @@ sbatch -p "${PART:-l40s}" -J extrap_blrE3_keys --time=00:30:00 slurm/extrap.sbat
     --out checkpoints/extrap/blrE3_keys
 python -m looped_lm.extrap.lock_keys --report checkpoints/extrap/blrE3_keys
 ```
+
+### Result: the key check (s0: neither reading, by the rule, a 3 + 1 merge with distinct embeddings; s2: the split encodes the key)
+
+As produced (`--report`; split eval seed 90123, 2,000 per w; over the labelled samples):
+
+| run | K1–K4 cosines, off-diagonal | the best pairing (within-pair cosines) | key norms | the sweep: implied keys, rows k* = K1 / K2 / K3 (shares K1 / K2 / K3 / K4 / invalid) | row k* = K4 | probe on o′ | probe on f |
+|---|---|---|---|---|---|---|---|
+| E3 main s0 | −0.053 to 0.189 | K1–K3, K2–K4 (0.189, −0.053) | 1.91–2.24 | 0.268 / 0.333 / 0.396 / 0.000 / 0.004; 0.268 / 0.333 / 0.396 / 0.000 / 0.004; 0.266 / 0.334 / 0.397 / 0.000 / 0.003 | K4 1.000 | 0.504: K1–K3 each predicted 0.33 / 0.27–0.28 / 0.39–0.40, K4 1.00 | 0.500: K1–K3 all predicted K3 (1.00), K4 1.00 |
+| E3 main s2 | −0.048 to 0.216 | K1–K4, K2–K3 (0.216, 0.020) | 1.50–1.58 | diagonal 1.000 | 1.000 | 1.000, diagonal | 1.000, diagonal |
+| E2 main s0 (reference) | 0.071 to 0.454 | K1–K2, K3–K4 (0.454, 0.126) | 1.47–1.60 | diagonal 1.000 | 1.000 | 1.000, diagonal | 1.000, diagonal |
+
+Layer 1's attention by k* (the drawn mapping; mean mass on O / on `lock:` / share of samples with more on
+`lock:` than on O):
+
+| run | K1 | K2 | K3 | K4 |
+|---|---|---|---|---|
+| E3 main s0 | 0.086 / 0.090 / 0.999 | 0.086 / 0.090 / 1.000 | 0.086 / 0.090 / 1.000 | 0.753 / 0.024 / 0.000 |
+| E3 main s2 | 1.000 / 0.000 / 0.000 | 0.000 / 1.000 / 1.000 | 1.000 / 0.000 / 0.000 | 1.000 / 0.000 / 0.000 |
+
+- **s0, by the rule: neither reading.** K1–K4 are distinct (every |cosine| < 0.5, the largest 0.189),
+  but the confusion doesn't pair keys: it merges three. K4 is kept exactly (its row 1.000 on K4, and no
+  other key implies K4); K1, K2 and K3 are confused with each other, each row the same spread (about
+  0.27 / 0.33 / 0.40), independent of which of the three is the sample's key. That is 0.25 · 1 + 0.75 ·
+  1/3 = 0.50, s0's accuracy: the "stuck at half" is a 3 + 1 merge, not two pairs.
+- **Where s0's key is lost:** already in f. The probe on f predicts K3 for every sample keyed K1, K2 or
+  K3, and K4 for K4: f carries one bit, K4 or not. The probe on o′ shows the same 3 + 1 split. Layer 1
+  shows it too: with K4 it puts 0.753 on O, with the other three 0.086.
+- **s2: the split encodes the key, by the rule.** With K2, layer 1 attends to `lock:` (1.000); with
+  K1, K3 and K4, to O (1.000). The 0.750 / 0.250 split at the end of training is this, one key in four.
+- **The reference:** E2 main s0's keys are closer together than E3 s0's (its largest cosine 0.454,
+  against 0.189), yet it decodes every key exactly.
+- **Untested:**
+  - my reading recorded with stage E3's result (two merged pairs, in the key embeddings) is wrong on
+    both counts: the merge is 3 + 1, and the embeddings are distinct. The pattern fits the
+    feedback/gate path, the second reading's location, but that reading was set for pairs, so by the
+    rule it doesn't apply;
+  - how f lost three keys: the probes on o′ and f were 1.000 at steps 10–25 and fell at steps 100–200,
+    so training removed the distinction, while the embeddings stayed apart. Which piece (the feedback
+    head's attention, W_v, the gate or W_f) isn't measured;
+  - s2's K2 code: with K2, layer 1 reads only `lock:`, a token the same in every sample, so x₁ for K2
+    is a constant. The key is then recognizable as "none of the other three", an exclusion code at
+    layer 1 feeding retrieval at layer 2.
 
 ## Open directions
 
