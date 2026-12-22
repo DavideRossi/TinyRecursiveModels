@@ -46,7 +46,7 @@ import torch
 from ..dataset_generation.vocab import NODE_POOL
 from .data import isolation
 from .exclusion import load_walker
-from .lock_use import SCORE_SEED, forward, lock_of, new_heads
+from .lock_use import LOCK, SCORE_SEED, forward, lock_of, new_heads
 from .retention import MAPPINGS
 from .retention_data import DEPTHS, EXITS, FIRST_NODE, lock_set
 
@@ -64,17 +64,22 @@ def node_embeddings(model) -> torch.Tensor:
     return model.embed.weight.detach().float()[FIRST_NODE:FIRST_NODE + NODE_POOL]
 
 
-def terms_of(heads, o2: torch.Tensor, lock: torch.Tensor) -> tuple:
-    """(the terms [B, 2 + LOCK, W]: (W_o (g * c_t)) / r for the residual e_D, O, "lock:" and the lock's tokens
-    (each position's terms summed over the layers), summing to the decision vector W_o norm(x); the last layer's
-    attention [B, 1 + LOCK]; x [B, W]; per layer its total term [B, layers, W])."""
-    x, attn, _ = heads.block(o2, lock)
-    s_all = torch.cat([o2.float()[:, None], lock.float()], 1)
-    per = [a[..., None] * heads.b_v[li](heads.n_s[li](s_all)) for li, a in enumerate(attn)]   # [B, 1 + LOCK, W]
+def terms_of(heads, o2: torch.Tensor, lock: torch.Tensor, prompt: torch.Tensor = None) -> tuple:
+    """(the terms [B, 2 + LOCK (+ 1), W]: (W_o (g * c_t)) / r for the residual e_D, O, "lock:", the lock's tokens and
+    (stage E4, prompt [B, P, W] given) the prompt's positions summed into one term (each position's terms summed over
+    the layers), summing to the decision vector W_o norm(x); the last layer's attention [B, 1 + LOCK (+ P)]; x [B, W];
+    per layer its total term [B, layers, W])."""
+    x, attn, _ = heads.block(o2, lock, prompt=prompt)
+    s_all = torch.cat([o2.float()[:, None], lock.float()] + ([] if prompt is None else [prompt.float()]), 1)
+    per = [a[..., None] * heads.b_v[li](heads.n_s[li](s_all)) for li, a in enumerate(attn)]   # [B, 1 + LOCK (+ P), W]
     rinv = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + heads.o_norm.eps)  # [B, 1]
     g = heads.o_norm.weight.float()
     proj = lambda c: heads.w_o(c * g) * rinv[..., None] if c.dim() == 3 else heads.w_o(c * g) * rinv  # noqa: E731
-    c = torch.cat([heads.e_d.float().expand(len(x), -1)[:, None], sum(per)], 1)
+    tot = sum(per)
+    parts = [heads.e_d.float().expand(len(x), -1)[:, None], tot[:, :1 + LOCK]]
+    if prompt is not None:
+        parts.append(tot[:, 1 + LOCK:].sum(1, keepdim=True))
+    c = torch.cat(parts, 1)
     return proj(c), attn[-1], x, proj(torch.stack([p.sum(1) for p in per], 1))
 
 
@@ -118,13 +123,14 @@ def unit_stats(scores: torch.Tensor, exits: torch.Tensor, cstar: torch.Tensor, i
 
 
 def roles(contrib_z: torch.Tensor, a: torch.Tensor, listing: torch.Tensor, cstar: torch.Tensor) -> dict:
-    """Per unit, the decomposition by role (module docstring, 4): contrib_z [B, 2 + LOCK, 4 candidates] (z units),
-    a [B, 1 + LOCK]. Returns {name: [B]}: the correct exit's terms; the wrong exits' (the mean over the three); the
-    attention mass on each group (for the wrong exits' own entry: the mean over the three)."""
+    """Per unit, the decomposition by role (module docstring, 4): contrib_z [B, 2 + LOCK (+ 1), 4 candidates] (z
+    units; the last term the prompt's, stage E4), a [B, 1 + LOCK (+ P)]. Returns {name: [B]}: the correct exit's
+    terms; the wrong exits' (the mean over the three); the attention mass on each group (for the wrong exits' own
+    entry: the mean over the three)."""
     B = len(a)
     i = torch.arange(B, device=a.device)
-    ent = contrib_z[:, 3:].view(B, EXITS, 3, EXITS)                              # [B, slot, token, candidate]
-    am = a[:, 2:].view(B, EXITS, 3)                                               # [B, slot, token]
+    ent = contrib_z[:, 3:2 + LOCK].reshape(B, EXITS, 3, EXITS)                   # [B, slot, token, candidate]
+    am = a[:, 2:1 + LOCK].reshape(B, EXITS, 3)                                    # [B, slot, token]
     slot_of = listing.argsort(1)                                                  # [B, candidate] -> slot
     sstar = slot_of[i, cstar]
     own = torch.stack([ent[i, slot_of[:, c], :, c] for c in range(EXITS)], 1)    # [B, candidate, token]
@@ -149,6 +155,10 @@ def roles(contrib_z: torch.Tensor, a: torch.Tensor, listing: torch.Tensor, cstar
         r[f"c_{nm}"] = contrib_z[i, pos, cstar]
         r[f"w_{nm}"] = wmean(contrib_z[:, pos])
     r["a_header"] = a[:, 1]
+    if contrib_z.shape[1] > 2 + LOCK:                                             # the prompt's term (stage E4)
+        r["c_prompt"] = contrib_z[i, 2 + LOCK, cstar]
+        r["w_prompt"] = wmean(contrib_z[:, 2 + LOCK])
+        r["a_prompt"] = a[:, 1 + LOCK:].sum(-1)
     r["w_own_e_negative"] = wmean((own[..., 2] < 0).float())
     return r
 
@@ -172,12 +182,12 @@ def mech_batch(model, heads, bt: dict, n: int, isolate, num_targets: int, amp: b
         sigmas = [torch.tensor(m, device=lab.device).expand(len(lab), -1) for m in MAPPINGS]
     for sig in sigmas:
         cstar = (sig == bt["kstar"][:, None]).float().argmax(1)
-        terms, a, x, lt = terms_of(heads, r["o2"], lock_of(r["table"], r["header"], sig, bt["listing"]))
+        terms, a, x, lt = terms_of(heads, r["o2"], lock_of(r["table"], r["header"], sig, bt["listing"]), r.get("prompt"))
         q = terms.sum(1)
         scores = q @ E_nodes.T / sq                                               # [B, NODE_POOL]
         u = unit_stats(scores, bt["exits"], cstar, in_tok, walk)
-        contrib = torch.einsum("btw,bcw->btc", terms, E_ex) / sq                  # [B, 2 + LOCK, 4]
-        base = torch.einsum("btw,bw->bt", terms, e_bar) / sq                      # [B, 2 + LOCK]
+        contrib = torch.einsum("btw,bcw->btc", terms, E_ex) / sq                  # [B, 2 + LOCK (+ 1), 4]
+        base = torch.einsum("btw,bw->bt", terms, e_bar) / sq                      # [B, 2 + LOCK (+ 1)]
         cz = (contrib - base[..., None]) / u["sd"][:, None, None]
         lz = (torch.einsum("blw,bcw->blc", lt, E_ex) - torch.einsum("blw,bw->bl", lt, e_bar)[..., None]) / sq \
             / u["sd"][:, None, None]                                              # [B, layers, 4]: each layer's part
@@ -226,9 +236,9 @@ def run_one(run_dir: str, device, samples: int, seed: int, bs: int, sets: dict) 
     """One trained stage E run (its config.json and ckpt_latest.pt): summarize over the held-out set."""
     with open(os.path.join(run_dir, "config.json")) as f:
         cfg = json.load(f)
-    lu, wstep = cfg["lock_use"], cfg["walker_step"]
+    lu, wstep = cfg.get("lock_open") or cfg["lock_use"], cfg["walker_step"]
     model, t, data, n, _ = load_walker(lu["walker"], device, wstep)
-    heads = new_heads(model, lu["arm"], lu.get("layers", 2), lu.get("attn", "dot")).to(device)
+    heads = new_heads(model, lu["arm"], lu.get("layers", 2), lu.get("attn", "dot"), lu.get("context", "lock")).to(device)
     ck = torch.load(os.path.join(run_dir, "ckpt_latest.pt"), map_location=device, weights_only=False)
     heads.load_state_dict(ck["heads"])
     heads.eval()
@@ -279,7 +289,7 @@ def print_report(res: dict) -> None:
         d = r["decomposition"]
         tri = lambda p, a=None: " / ".join(  # noqa: E731
             _f(d[f"{p}_{t}"], 2) + (f" ({_f(d[f'{a}_{t}'], 3)})" if a else "") for t in TOKENS)
-        c_sum = sum(d[f"c_{g}_{t}"] for g in ("correct", "wrongents") for t in TOKENS) + d["c_header"] + d["c_o"] + d["c_residual"]
+        c_sum = sum(d[f"c_{g}_{t}"] for g in ("correct", "wrongents") for t in TOKENS) + d["c_header"] + d["c_o"] + d["c_residual"] + d.get("c_prompt", 0.0)
         print(f"| {r['run']} | correct exit | {tri('c_correct', 'a_correct')} | {tri('c_wrongents', 'a_wrongents')} | "
               f"{_f(d['c_header'], 2)} ({_f(d['a_header'], 3)}) | {_f(d['c_o'], 2)} | {_f(d['c_residual'], 2)} | {_f(c_sum, 2)} |")
     print("\n| run | score | from: own entry K / > / e | correct entry K / > / e | the other two wrong entries K / > / e | "
@@ -289,7 +299,7 @@ def print_report(res: dict) -> None:
         d = r["decomposition"]
         tri = lambda p, a=None: " / ".join(  # noqa: E731
             _f(d[f"{p}_{t}"], 2) + (f" ({_f(d[f'{a}_{t}'], 3)})" if a else "") for t in TOKENS)
-        w_sum = sum(d[f"w_{g}_{t}"] for g in ("own", "correct", "otherwrong") for t in TOKENS) + d["w_header"] + d["w_o"] + d["w_residual"]
+        w_sum = sum(d[f"w_{g}_{t}"] for g in ("own", "correct", "otherwrong") for t in TOKENS) + d["w_header"] + d["w_o"] + d["w_residual"] + d.get("w_prompt", 0.0)
         print(f"| {r['run']} | a wrong exit (mean of 3) | {tri('w_own', 'a_ownwrong')} | {tri('w_correct')} | "
               f"{tri('w_otherwrong')} | {_f(d['w_header'], 2)} | {_f(d['w_o'], 2)} | {_f(d['w_residual'], 2)} | "
               f"{_f(w_sum, 2)} | {_f(d['w_own_e_negative'])} |")

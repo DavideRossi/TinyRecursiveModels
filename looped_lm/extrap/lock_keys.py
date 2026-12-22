@@ -151,7 +151,7 @@ def run_one(run_dir: str, device, samples: int, seed: int, bs: int, sets: dict) 
         cfg = json.load(f)
     lc, wstep = cfg.get("lock_open") or cfg["lock_use"], cfg["walker_step"]
     model, t, data, n, _ = load_walker(lc["walker"], device, wstep)
-    heads = new_heads(model, lc["arm"], lc.get("layers", 2), lc.get("attn", "dot")).to(device)
+    heads = new_heads(model, lc["arm"], lc.get("layers", 2), lc.get("attn", "dot"), lc.get("context", "lock")).to(device)
     ck = torch.load(os.path.join(run_dir, "ckpt_latest.pt"), map_location=device, weights_only=False)
     heads.load_state_dict(ck["heads"])
     heads.eval()

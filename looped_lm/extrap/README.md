@@ -160,6 +160,9 @@ four nodes; S-TF snapped and chain of thought):
   Main s0 is stuck at 0.50, the key lost upstream of the block. A key check (no training): s0 merges
   K1–K3 and keeps K4 (3 + 1, not pairs), already in f, with the key embeddings distinct; main s2's
   layer-1 split encodes the key (K2 to `lock:`, the others to O).
+- **Bounded latent reasoning, stage E4** (the revised state in the full context, built): E3 with the
+  block attending over the whole prompt too (509 positions); main and oracle × 3 seeds, with the
+  feedback head's mass on the keyed step by key.
 
 ```
 extrap/data.py          the task: configs, batches, held-out sets, iteration counts
@@ -186,7 +189,7 @@ extrap/selection.py     stage D (selection, test 3): every dead-end step keyed, 
 extrap/lock_use.py      stage E (using the fact, test 4): the lock as edge-isolated tokens after O, the two-layer block at D scoring the four exits, the main and oracle arms; --layers 1 (fallback (i)): one layer, its query from o′; --wf_init o_rms (the third attempt): W_f at o's scale, with probes for K on o′ and f at each check; --attn qknorm (the fourth attempt): logits 5·cos(q, k) in the block and the feedback head; training, scoring (the 24-mapping sweep, consistency, the attention by token, entropy, logit scale, accuracy per key) and the report: python -m looped_lm.extrap.lock_use
 extrap/lock_mech.py     stage E's mechanism check (no training): the one-layer models' decision scored against every node name over the 24-mapping sweep, z-scores by node group against the absent nodes, the exact decomposition of each exit's score by attended position, and the readings (retrieval, elimination, hybrid, neither): python -m looped_lm.extrap.lock_mech
 extrap/lock_keys.py     stage E3's key check (no training): K1–K4's cosine similarities, the confusion matrix of implied keys over the sweep, per-key probes on o′ and f with their confusion matrices, layer 1's attention on O and on lock: by key, and the readings (where the key merged; whether a layer-1 split encodes the key): python -m looped_lm.extrap.lock_keys
-extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline): python -m looped_lm.extrap.lock_open
+extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline); --context full (stage E4): the block also over the prompt's iteration-1 states, layer 1's and layer 2's mass on the prompt and on the exits' tokens there, the feedback head's mass on the keyed step by key, the comparison with E3: python -m looped_lm.extrap.lock_open
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -5385,6 +5388,49 @@ Layer 1's attention by k* (the drawn mapping; mean mass on O / on `lock:` / shar
     is a constant. The key is then recognizable as "none of the other three", an exclusion code at
     layer 1 feeding retrieval at layer 2.
 
+## Bounded latent reasoning, stage E4: the revised state in the full context (built)
+
+E3 with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E4). In E3 the block at D
+attended only to O and the lock. Here it also sees the whole prompt, so O is one position among 509.
+
+- **The change:** both layers attend over every position present after the merge: the prompt (slots
+  0–494, its frozen iteration-1 core outputs, the kind of state the lock's tokens already are), O (o′),
+  `lock:` and the 12 lock tokens. No new parameters. The prompt comes last in the block's sequence, so
+  O, `lock:` and the entries keep E3's positions; with the prompt masked, the block is E3's (a test).
+- **Unchanged from E3:** ordinary attention, open-vocabulary cross-entropy, W_f scaled to o's RMS
+  (main), fresh heads, the schedule, the scoring set (seed 90123), the 24-mapping sweep, the swap test
+  with exact donors (the prompt doesn't depend on the key), the checks (steps 10, 25, 50, 100, every 100
+  to 2,000, every 500 after).
+- **Runs (6):** main and oracle × seeds 0–2. **The criterion, as E3:** main ≥ 0.90 over the sweep in
+  ≥ 2 of 3, read only if the oracle reaches ≥ 0.98 in 3 of 3.
+- **Added measurements** (every check and the end): layer 1's mass on O, on the lock and on the prompt;
+  layer 2's on the lock's correct e, on the other lock tokens, on the prompt and on the exits' own
+  tokens in the prompt (the correct exit's and the other three's); the feedback head's mass on the keyed
+  step (main), by key, to test the guess for E3 main s0 (the head finds the keyed step only for some
+  keys); the prompt's summed term in the decomposition.
+- **Predictions, set before results:**
+  1. the oracle passes 3 of 3;
+  2. main passes in ≥ 2 of 3;
+  3. in every passing seed, the first check at ≥ 0.98 comes later than E3's (same arm and seed;
+     dilution: O starts at about 1/509 of layer 1);
+  4. passing seeds use retrieval from the lock: correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5,
+     layer 2's mass mostly on the lock's correct e (≥ 0.5, and above its mass on the exits' tokens in
+     the prompt); the layer-1 swap followed ≥ 0.9; the layer-2 swap unchanged ≥ 0.9.
+- **The fallback, set now:** if main fails while the oracle passes, read layer 1's mass on O over
+  training first, then rerun main with QK-norm (τ = 5).
+
+```bash
+for s in 0 1 2; do
+    for arm in main oracle; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrE4_${arm}_s$s --time=02:00:00 slurm/extrap.sbatch lock_open \
+            --layers 2 --context full --early_checks 10,25,50 --arm $arm --walker checkpoints/extrap/blrA_s$s \
+            --seed $s --run_name blrE4_${arm}_s$s
+    done
+done
+python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE4_* \
+    --baseline checkpoints/extrap/blrE3_* --checks checkpoints/extrap/blrE4_main_s0
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -5957,3 +6003,11 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     accuracy; layer 1's attention by key; runs evaluated end to end (the cosines are the checkpoint's
     keys', the sweep's diagonal equals `lock_open`'s sweep accuracy, a main run with no visited sample,
     a one-layer run), the report.
+  - stage E4: the prompt's states are the iteration-1 core outputs of the prompt under the walker's
+    mask; with the prompt masked, the block (the same weights) reproduces E3's computation, its states,
+    weights and logits; unmasked it differs; per layer the masses on O, the lock and the prompt sum to
+    1; layer 2's mass on the exits' tokens in the prompt by hand; the feedback head's mass on the keyed
+    step and its per-key summary; the decomposition with the prompt's term sums to the decision vector
+    and, in z units, to the correct and wrong exits' z; the sweep and the swap code with the prompt (the
+    prompt doesn't depend on the key); runs, the report against an E3 baseline, the checks; prediction
+    4's lock line in compare; refusals (the full context with one layer).

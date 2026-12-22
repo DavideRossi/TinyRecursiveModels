@@ -4693,6 +4693,172 @@ def test_lock_open_two_layers():
         assert set(c["first_vs_e2"]) == {"main20", "main21", "oracle20"} and c["pred3_met"] == 1   # 600 > 100 only
 
 
+def test_lock_open_full_context():
+    """Stage E4 (the full context): the prompt's states are the iteration-1 core outputs; with the prompt masked the
+    block reproduces E3's computation (the same weights in E3's heads), unmasked it differs; the masses on O, the lock
+    and the prompt sum to 1 per layer; layer 2's mass on the exits' tokens in the prompt by hand; the feedback head's
+    mass on the keyed step, by key; the decomposition with the prompt's term sums to the decision vector and, in z
+    units, to the correct exit's z; the sweep and the swap code with the prompt; runs, the report against an E3
+    baseline, the checks; prediction 4's lock line in compare; refusals."""
+    import contextlib
+    import io
+    from looped_lm.extrap import lock_mech as lm
+    from looped_lm.extrap import lock_open as lo
+    from looped_lm.extrap import lock_use as lu
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention import MAPPINGS
+    from looped_lm.extrap.retention_data import FIRST_NODE, lock_batch
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = load_walker(wd, "cpu")
+        iso, E, nt = isolation(t), t["edges"], data.num_targets
+        bt = lock_batch("eval", 90123, 0, 12, E, nt, stream=1, listing=True)
+        En = lm.node_embeddings(model)
+        tok = bt["tok"]
+        # the prompt's states: the prelude and the core once over the prompt, with the walker's mask
+        with torch.no_grad():
+            mask = attention_mask(tok, iso)
+            x, cos, sin = model.inputs(tok)
+            for blk in list(model.prelude) + list(model.core):
+                x = blk(x, cos, sin, mask)
+        L = lu.LOCK
+        for arm in ("main", "oracle"):
+            torch.manual_seed(5)
+            hf = lu.new_heads(model, arm, layers=2, context="full")
+            with torch.no_grad():
+                for p_ in list(hf.b_q.parameters()) + list(hf.b_k.parameters()):
+                    p_.mul_(30)
+            hl = lu.new_heads(model, arm, layers=2)
+            hl.load_state_dict(hf.state_dict())                                    # no new parameters
+            hf.eval()
+            hl.eval()
+            with torch.no_grad():
+                r = lu.forward(model, hf, bt, n, iso, nt, False, E, force_visit=True)
+                rl = lu.forward(model, hl, bt, n, iso, nt, False, E, force_visit=True)
+                P = tok.shape[1]
+                assert r["prompt"].shape == (len(tok), P, x.shape[-1]) and rl["prompt"] is None
+                assert torch.allclose(r["prompt"], x.float(), atol=1e-5)
+                assert torch.equal(r["o2"], rl["o2"]) and torch.equal(r["lock"], rl["lock"])
+                assert r["a1"].shape[1] == 1 + L + P and rl["a1"].shape[1] == 1 + L
+                # the prompt masked: E3's computation
+                off = torch.zeros(len(tok), P, dtype=torch.bool)
+                xm, am, zm, xsm = hf.block(r["o2"], r["lock"], prompt=r["prompt"], prompt_valid=off, return_states=True)
+                x3, a3, z3, xs3 = hl.block(rl["o2"], rl["lock"], return_states=True)
+                assert torch.allclose(xm, x3, atol=1e-6) and torch.allclose(xsm[0], xs3[0], atol=1e-6)
+                assert torch.allclose(xm, rl["x2"], atol=1e-6)
+                for li in range(2):
+                    assert torch.allclose(am[li][:, :1 + L], a3[li], atol=1e-6) and float(am[li][:, 1 + L:].abs().max()) == 0
+                    assert torch.allclose(zm[li][:, :1 + L], z3[li], atol=1e-5)
+                assert torch.equal(lo.open_logits(hf, xm, En).argmax(-1), lo.open_logits(hl, rl["x2"], En).argmax(-1))
+                assert not torch.allclose(r["x2"], rl["x2"], atol=1e-4)               # unmasked, the prompt matters
+                # the masses
+                st = lu.attention_stats(r["a1"], r["a2"], bt["sstar"], r["z1"], r["z2"])
+                assert torch.allclose(st["l1_o"] + st["l1_lock"] + st["l1_prompt"], torch.ones(len(tok)), atol=1e-5)
+                tot2 = st["l2_o"] + st["l2_header"] + st["l2_k"] + st["l2_arrow"] + st["l2_e"] + st["l2_other"] + st["l2_prompt"]
+                assert torch.allclose(tot2, torch.ones(len(tok)), atol=1e-5) and float(st["l2_prompt"].min()) > 0
+                st3 = lu.attention_stats(rl["a1"], rl["a2"], bt["sstar"])
+                assert float(st3["l1_prompt"].abs().max()) == 0 and float(st3["l2_prompt"].abs().max()) == 0
+                pc, po = lo.prompt_exit_mass(r["a2"], bt)
+                for i in range(len(tok)):
+                    ce = int(bt["exits"][i, bt["istar"][i]])
+                    ex = set(bt["exits"][i].tolist())
+                    w = r["a2"][i, 1 + L:]
+                    want_c = sum(float(w[q]) for q in range(P) if int(tok[i, q]) == ce)
+                    want_o = sum(float(w[q]) for q in range(P) if int(tok[i, q]) in ex and int(tok[i, q]) != ce)
+                    assert abs(float(pc[i]) - want_c) < 1e-6 and abs(float(po[i]) - want_o) < 1e-6
+                    assert any(int(tk) == ce for tk in tok[i])                    # the exits are in the prompt
+                # the feedback head's mass on the keyed step
+                if arm == "main":
+                    assert torch.allclose(r["fb_attn"].sum(-1), torch.ones(len(tok)), atol=1e-5)
+                    km = lo.keyed_mass(r["fb_attn"], bt["j"])
+                    assert all(abs(float(km[i]) - float(r["fb_attn"][i, bt["j"][i]])) < 1e-7 for i in range(len(tok)))
+                else:
+                    assert r["fb_attn"] is None
+                # the decomposition with the prompt's term
+                terms, a, xx, lt = lm.terms_of(hf, r["o2"], r["lock"], r["prompt"])
+                assert terms.shape[1] == 2 + L + 1 and torch.equal(a, r["a2"])
+                q = hf.w_o(hf.o_norm(xx))
+                assert torch.allclose(terms.sum(1), q, atol=1e-5, rtol=1e-4)
+                assert torch.allclose(terms[:, 1:].sum(1), lt.sum(1), atol=1e-5, rtol=1e-4)
+                u = lm.mech_batch(model, hf, bt, n, iso, nt, False, E, En, r=r, sigmas=[bt["sigma"]])
+                c_sum = sum(u[f"c_{g}_{tk}"] for g in ("correct", "wrongents") for tk in lm.TOKENS) + u["c_header"] + u["c_o"] + u["c_residual"] + u["c_prompt"]
+                w_sum = sum(u[f"w_{g}_{tk}"] for g in ("own", "correct", "otherwrong") for tk in lm.TOKENS) + u["w_header"] + u["w_o"] + u["w_residual"] + u["w_prompt"]
+                assert torch.allclose(c_sum, u["z_correct"], atol=1e-4) and torch.allclose(w_sum, u["z_wrong"], atol=1e-4)
+                assert torch.allclose(u["a_prompt"], st["l2_prompt"][r["labelled"]].float(), atol=1e-6)
+                # the sweep and the swap code with the prompt
+                imp, _ = lo.open_sweep(hf, r, bt, En)
+                sig = torch.tensor(MAPPINGS[5]).expand(len(tok), -1)
+                r5 = lu.forward(model, hf, bt, n, iso, nt, False, E, force_visit=True, sigma=sig)
+                assert torch.equal(imp[:, 5], lo.implied_keys(lo.open_logits(hf, r5["x2"], En).argmax(-1), bt["exits"], sig))
+                top = lo.open_logits(hf, r["x2"], En).argmax(-1)
+                for name, dec in lo.swap_decisions(hf, r, r["o2"], En).items():
+                    assert torch.equal(dec, top), name
+                kd = lo.donor_keys(bt["kstar"], torch.Generator().manual_seed(0))
+                rd = lu.forward(model, hf, {**bt, "kstar": kd}, n, iso, nt, False, E, force_visit=True)
+                assert torch.equal(rd["prompt"], r["prompt"])                     # the prompt doesn't depend on the key
+                assert torch.equal(lo.swap_decisions(hf, r, rd["o2"], En)["both"], lo.open_logits(hf, rd["x2"], En).argmax(-1))
+        # the per-key summary of the keyed mass
+        s_ = {"labelled": torch.tensor([True, True, True, False]), "visited": torch.tensor([True, True, True, False]),
+              "kstar": torch.tensor([0, 0, 2, 0]), "fb_keyed": torch.tensor([0.2, 0.4, 0.9, 1.0])}
+        sm = lo.summarize(s_)
+        assert abs(sm["fb_keyed_k0"] - 0.3) < 1e-6 and sm["fb_keyed_k1"] is None and abs(sm["fb_keyed_k2"] - 0.9) < 1e-6
+        # refusals
+        for bad in (dict(context="full"), dict(context="x"), dict(context="full", layers=1)):
+            try:
+                lo.LockOpenConfig(**dict(dict(walker=wd, run_name="x"), **bad)).validate()
+                raise AssertionError(f"accepted {bad}")
+            except ValueError:
+                pass
+        lo.LockOpenConfig(walker=wd, run_name="x", layers=2, context="full").validate()
+        try:
+            lu.new_heads(model, "main", layers=1, context="full")
+            raise AssertionError("accepted context full with one layer")
+        except ValueError:
+            pass
+        # runs: an E3 baseline and E4 runs
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, dense_until=2, dense_interval=2, check_samples=3,
+                  score_samples=3, log_interval=1, ckpt_interval=100, num_workers=0, device="cpu", batch_size=4,
+                  warmup_steps=2, eval_bs=8, layers=2, early_checks="1")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            lo.train(lo.LockOpenConfig(run_name="e3", arm="oracle", **kw))
+            r4 = lo.train(lo.LockOpenConfig(run_name="e4", arm="oracle", context="full", **kw))
+            r4m = lo.train(lo.LockOpenConfig(run_name="e4m", arm="main", context="full", **kw))
+        assert r4["context"] == "full" and r4m["context"] == "full"
+        p = r4["score"]["pooled"]
+        assert p["l1_prompt"] > 0 and p["l2_prompt"] > 0 and p["l2_prompt_correct"] is not None
+        assert abs(p["l1_o"] + p["l1_lock"] + p["l1_prompt"] - 1) < 1e-5
+        assert "c_prompt" in r4["score"]["mech"]["decomposition"] and p.get("fb_keyed") is None     # the oracle: no head
+        with open(os.path.join(d, "e4", "metrics.jsonl")) as f:
+            ck = [x for x in (json.loads(line) for line in f) if "check" in x]
+        assert [x["step"] for x in ck] == [1, 2, 4] and all(x["check"]["pooled"]["l1_prompt"] > 0 for x in ck)
+        with open(os.path.join(d, "e4", "config.json")) as f:
+            assert json.load(f)["lock_open"]["context"] == "full"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            c = lo.report([os.path.join(d, "e4"), os.path.join(d, "e4m")], [os.path.join(d, "e3")])
+            lo.main(["--checks", os.path.join(d, "e4")])
+        for want in ("stage E4, two layers, the full context", "layer 2 on the prompt", "on the correct exit's tokens there",
+                     "on the prompt", "the prompt's part of the score", "later than E3's",
+                     "layer 2 mostly on the lock's correct e", "layer 1 on the lock / the prompt",
+                     "**dot, two layers, the full context:"):
+            assert want in out.getvalue(), want
+        assert set(c) == {"dot, two layers, the full context"}
+        # prediction 3 against E3 and prediction 4's lock line
+        fake = lambda a, seed, case, fo, e, pcm, ctx="full": {  # noqa: E731
+            "run": f"{a}{ctx}{seed}", "arm": a, "attn": "dot", "seed": seed, "case": case, "layers": 2, "context": ctx,
+            "first_open_at": fo, "stalled": False,
+            "score": {"mech": {"reading": "positive retrieval"}, "pooled": {
+                "swap_layer1_follow": 1.0, "swap_layer2_same": 1.0, "l2_e": e, "l2_prompt_correct": pcm,
+                "l2_prompt_other": 0.0}}}
+        runs = [fake("oracle", k, "pass", 300, 0.9, 0.05) for k in range(3)] + [
+            fake("main", 0, "pass", 200, 0.6, 0.3), fake("main", 1, "pass", 500, 0.45, 0.0), fake("main", 2, "fail", None, 0, 0)]
+        base = [fake("oracle", k, "pass", 200, 0, 0, ctx="lock") for k in range(3)] + [fake("main", 0, "pass", 200, 0, 0, ctx="lock")]
+        cc = lo.compare(runs, base)["dot, two layers, the full context"]
+        assert cc["lock_e"] == 4 and cc["passing"] == 5                         # main s1 at 0.45 below the line
+        assert set(cc["first_vs_e2"]) == {"oraclefull0", "oraclefull1", "oraclefull2", "mainfull0"} and cc["pred3_met"] == 3
+
+
 def test_lock_keys():
     """Stage E3's key check (no training): the pairings and readings on hand-set matrices; the sweep's confusion
     matrix by k* with the invalid column; the probe's confusion matrix agrees with its accuracy; layer 1 by key; runs

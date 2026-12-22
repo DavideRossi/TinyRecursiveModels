@@ -77,6 +77,7 @@ ARMS = ("main", "oracle")
 LAYERS = (1, 2)
 WF_INITS = ("default", "o_rms")
 ATTNS = ("dot", "qknorm")
+CONTEXTS = ("lock", "full")  # full (stage E4): the block also attends to the prompt's iteration-1 states
 TAU = 5.0                  # qknorm: the logits TAU * cos(q, k)
 COLLAPSE_BY, MIN_ENTROPY, MIN_GRAD_Q, PROBE_LINE = 1000, 1.0, 1e-4, 0.9
 QK_PROBE_BY = 2000         # qknorm: the probe on o' above PROBE_LINE by this step (the prediction)
@@ -150,17 +151,20 @@ class LockHeads(Heads):
     keys), plus e_D, the "lock:" embedding, the block and W_o. K1-K4 start as random directions at key_scale
     (the walker's embedding RMS). layers 2: the block at D over [o'; lock], the first query from e_D; layers 1:
     one layer, its query from o', over the lock only. attn qknorm: the block's and (main) the feedback head's
-    logits TAU * cos(q, k) (stage E's runs: main only; stage E2's: both arms)."""
+    logits TAU * cos(q, k) (stage E's runs: main only; stage E2's: both arms). context full (stage E4, two layers):
+    forward hands the block the prompt's iteration-1 states too (no new parameters)."""
 
     def __init__(self, arm: str, width: int, e_init: torch.Tensor, d_init: torch.Tensor, h_init: torch.Tensor,
-                 key_scale: float, eps: float = 1e-5, layers: int = 2, attn: str = "dot"):
-        if arm not in ARMS or layers not in LAYERS or attn not in ATTNS:
-            raise ValueError(f"arm must be one of {ARMS}, layers one of {LAYERS} and attn one of {ATTNS}, got "
-                             f"{arm!r}, {layers}, {attn!r}")
+                 key_scale: float, eps: float = 1e-5, layers: int = 2, attn: str = "dot", context: str = "lock"):
+        if arm not in ARMS or layers not in LAYERS or attn not in ATTNS or context not in CONTEXTS:
+            raise ValueError(f"arm must be one of {ARMS}, layers one of {LAYERS}, attn one of {ATTNS} and context one "
+                             f"of {CONTEXTS}, got {arm!r}, {layers}, {attn!r}, {context!r}")
+        if context == "full" and layers != 2:
+            raise ValueError("context full needs the two-layer block")
         super().__init__("c2", arm, width, e_init, eps)
         del self.r_norm, self.r_q, self.r_k
         W = width
-        self.layers, self.attn = layers, attn
+        self.layers, self.attn, self.context = layers, attn, context
         with torch.no_grad():
             self.keys.weight.copy_(_unit(self.keys.weight) * float(key_scale))
         self.e_d = nn.Parameter(d_init.detach().clone().float())
@@ -195,20 +199,26 @@ class LockHeads(Heads):
         f = (a[..., None] * self.fb_v(rec)).sum(1)
         return (f, a) if return_attn else f
 
-    def block(self, o2: torch.Tensor, lock: torch.Tensor, o2_layers: list = None, return_states: bool = False) -> tuple:
-        """(the last layer's x [B, W], per layer the weights a [B, 1 + LOCK], per layer the logits (self.logits)
-        [B, 1 + LOCK], -inf where not attended; with return_states, per layer x): over [o'; lock [B, LOCK, W]] (O
-        first). layers 1: the query from o', O not attended (its weight 0). o2_layers: per layer the o' it reads (the
-        swap test; default o2 in every layer)."""
+    def block(self, o2: torch.Tensor, lock: torch.Tensor, o2_layers: list = None, return_states: bool = False,
+              prompt: torch.Tensor = None, prompt_valid: torch.Tensor = None) -> tuple:
+        """(the last layer's x [B, W], per layer the weights a [B, 1 + LOCK (+ P)], per layer the logits (self.logits)
+        [B, 1 + LOCK (+ P)], -inf where not attended; with return_states, per layer x): over [o'; lock [B, LOCK, W]]
+        (O first), then (stage E4) the prompt's states prompt [B, P, W], each attended where prompt_valid [B, P]
+        (default all). layers 1: the query from o', O not attended (its weight 0). o2_layers: per layer the o' it
+        reads (the swap test; default o2 in every layer)."""
         o2l = [o2.float()] * self.layers if o2_layers is None else [t.float() for t in o2_layers]
         lock = lock.float()
-        valid = torch.ones(lock.shape[0], 1 + lock.shape[1], dtype=torch.bool, device=lock.device)
+        tail = [] if prompt is None else [prompt.float()]
+        P = 0 if prompt is None else prompt.shape[1]
+        valid = torch.ones(lock.shape[0], 1 + lock.shape[1] + P, dtype=torch.bool, device=lock.device)
         if self.layers == 1:
             valid[:, 0] = False
+        if prompt_valid is not None:
+            valid[:, 1 + lock.shape[1]:] = prompt_valid
         x = self.e_d.expand(len(lock), -1)
         attn, logits, xs = [], [], []
         for li, (q_, k_, v_, nx, ns) in enumerate(zip(self.b_q, self.b_k, self.b_v, self.n_x, self.n_s)):
-            s = ns(torch.cat([o2l[li][:, None], lock], 1))
+            s = ns(torch.cat([o2l[li][:, None], lock] + tail, 1))
             q = q_(nx(o2l[li] if self.layers == 1 else x))
             z = self.logits(k_(s), q).masked_fill(~valid, float("-inf"))
             a = z.softmax(-1)
@@ -229,10 +239,10 @@ def key_scale_of(model) -> float:
     return float(rms(model.embed.weight[FIRST_NODE:FIRST_NODE + NODE_POOL].detach()).mean())
 
 
-def new_heads(model, arm: str, layers: int = 2, attn: str = "dot") -> LockHeads:
+def new_heads(model, arm: str, layers: int = 2, attn: str = "dot", context: str = "lock") -> LockHeads:
     E = model.embed.weight
     return LockHeads(arm, model.config.width, E[ASK], E[ASK], E[TARGETS], key_scale_of(model), layers=layers,
-                     attn=attn)
+                     attn=attn, context=context)
 
 
 def lock_positions(edges: int) -> tuple:
@@ -292,7 +302,8 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
     """Walk 1 (no gradient), the arm's o', the lock and the block: {scores [B, 4], choice [B] (a candidate),
     visited, labelled, outcome, node, stop, o, f, o2, a1, a2 [B, 1 + LOCK] (the first and the last layer's
     weights: the same layer with layers 1), z1, z2 (their logits), table, header, cand, x2 (the block's output),
-    x1 (D's state after the first layer), lock}. Tests:
+    x1 (D's state after the first layer), lock, prompt (context full: the prompt's iteration-1 core outputs [B, p0 + 1,
+    W], else None), fb_attn (main: the feedback head's weights [B, n + 1], else None)}. Tests:
     force_visit, mask_keyed (the keyed entry left out of the record), gate_off (o' = o), detach ("record": the
     key's gradient through the record cut; "lock": through the lock's tokens), sigma and listing (the lock
     built under these instead of the sample's)."""
@@ -308,7 +319,7 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
     k = heads.keys(bt["kstar"])
     if detach == "record":
         k = k.detach()
-    f = None
+    f = fa = None
     if heads.arm == "oracle":
         o2 = o + rms(o) * _unit(k)
         labelled = torch.ones_like(visited)
@@ -321,7 +332,7 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
             rmask = rmask | keyed
         if mask_keyed:
             rmask = rmask & ~(keyed & visited[:, None])
-        f = heads.feedback(o, heads.u(out3), rec, rmask)
+        f, fa = heads.feedback(o, heads.u(out3), rec, rmask, return_attn=True)
         o2 = o if gate_off else heads.merge(o, f)
         labelled = visited
     with torch.autocast(device_type=tok.device.type, dtype=torch.bfloat16, enabled=amp):
@@ -329,13 +340,14 @@ def forward(model, heads: LockHeads, bt: dict, n: int, isolate, num_targets: int
         header = header_state(model, heads, edges)
     table, header = table.float(), header.float()
     lock = lock_of(table, header, bt["sigma"] if sigma is None else sigma, bt["listing"] if listing is None else listing)
-    x2, attn, z, xs = heads.block(o2, lock, return_states=True)
+    prompt = keep["context"].float() if getattr(heads, "context", "lock") == "full" else None
+    x2, attn, z, xs = heads.block(o2, lock, return_states=True, prompt=prompt)
     cand = model.embed.weight.detach().float()[bt["exits"]]
     scores = heads.decide(x2, cand)
     return {"scores": scores, "choice": scores.argmax(-1), "visited": visited, "labelled": labelled,
             "outcome": out3, "node": node, "stop": stop, "dec": dec, "o": o, "f": f, "o2": o2, "a1": attn[0],
             "a2": attn[-1], "z1": z[0], "z2": z[-1], "table": table, "header": header, "cand": cand, "x2": x2,
-            "x1": xs[0], "lock": lock}
+            "x1": xs[0], "lock": lock, "prompt": prompt, "fb_attn": fa}
 
 
 def decision_loss(r: dict, bt: dict) -> torch.Tensor:
@@ -371,16 +383,19 @@ def _scale(z: torch.Tensor) -> torch.Tensor:
 
 def attention_stats(a1: torch.Tensor, a2: torch.Tensor, sstar: torch.Tensor, z1: torch.Tensor = None,
                     z2: torch.Tensor = None) -> dict:
-    """Per sample: the first layer's mass on O and on "lock:"; the last layer's on the correct entry's K, > and e
-    tokens, on the other entries (in all, and by token), on O and on "lock:" (positions: O, "lock:", then slot s's
-    tokens at 2 + 3 s + t); each layer's entropy and, given the logits, its logit scale."""
+    """Per sample: the first layer's mass on O, on "lock:", on the lock (its 13 tokens) and on the prompt; the last
+    layer's on the correct entry's K, > and e tokens, on the other entries (in all, and by token), on O, on "lock:"
+    and on the prompt (positions: O, "lock:", then slot s's tokens at 2 + 3 s + t, then (stage E4) the prompt); each
+    layer's entropy and, given the logits, its logit scale."""
     B = len(a2)
     i = torch.arange(B, device=a2.device)
     first = 2 + 3 * sstar
     k, ar, e = a2[i, first], a2[i, first + 1], a2[i, first + 2]
-    by_tok = a2[:, 2:].view(B, EXITS, 3).sum(1)                                   # [B, 3]: K, >, e over all entries
-    r = {"l1_o": a1[:, 0], "l1_header": a1[:, 1], "l2_k": k, "l2_arrow": ar, "l2_e": e,
-         "l2_other": a2[:, 2:].sum(-1) - k - ar - e, "l2_o": a2[:, 0], "l2_header": a2[:, 1],
+    ents = a2[:, 2:1 + LOCK]
+    by_tok = ents.reshape(B, EXITS, 3).sum(1)                                     # [B, 3]: K, >, e over all entries
+    r = {"l1_o": a1[:, 0], "l1_header": a1[:, 1], "l1_lock": a1[:, 1:1 + LOCK].sum(-1),
+         "l1_prompt": a1[:, 1 + LOCK:].sum(-1), "l2_prompt": a2[:, 1 + LOCK:].sum(-1), "l2_k": k, "l2_arrow": ar,
+         "l2_e": e, "l2_other": ents.sum(-1) - k - ar - e, "l2_o": a2[:, 0], "l2_header": a2[:, 1],
          "l2_other_k": by_tok[:, 0] - k, "l2_other_arrow": by_tok[:, 1] - ar, "l2_other_e": by_tok[:, 2] - e,
          "ent_1": _entropy(a1), "ent_2": _entropy(a2)}
     if z1 is not None:

@@ -35,6 +35,17 @@ donor's o' given to layer 1 only, to layer 2 only, and to both; per swap, how of
 follows the donor's key (the exit whose key under the sample's mapping is the donor's) and how often it is
 unchanged. --report ... --baseline E2_RUN_DIR ...: each run's first check at or above 0.98 against E2's run of the
 same arm, attention and seed.
+
+Stage E4 (--layers 2 --context full --early_checks 10,25,50): the revised state in the full context. E3 with one
+change: both layers of the block attend over every position present after the merge, the prompt (slots 0 ... p0, its
+frozen iteration-1 core outputs, the kind of state the lock's tokens are), O (o') and the 13 lock tokens. In the
+block's sequence the prompt comes last, so O is position 0, "lock:" 1 and the lock's entries 2 ... 13 as in E3; with
+the prompt masked the block is E3's. Added, at every check and at the end: layer 1's mass on O, on the lock and on the
+prompt; layer 2's mass on the prompt, on the correct exit's own tokens in the prompt and on the other three exits'
+(the drawn mapping); the feedback head's mass on the keyed step (main), by key. The decomposition gives the prompt's
+positions one summed term. --report ... --baseline E3_RUN_DIR ...: the first check at or above 0.98 against E3's run
+of the same arm, attention and seed; prediction 4 adds layer 2's mass mostly on the lock's correct e (>= 0.5, and
+above its mass on the exits' tokens in the prompt).
 """
 import argparse
 import dataclasses
@@ -53,8 +64,8 @@ from ..dataset_generation.vocab import NODE_POOL
 from . import lock_mech as lm
 from .data import EVAL_SEED, isolation
 from .exclusion import _f, load_walker
-from .lock_use import (ARMS, ATTNS, LINE, ORACLE_LINE, LockUseConfig, _e, attention_stats, collapse_measures,
-                       forward, linear_probe, lock_of, new_heads, wf_scale)
+from .lock_use import (ARMS, ATTNS, CONTEXTS, LINE, LOCK, ORACLE_LINE, LockUseConfig, _e, attention_stats,
+                       collapse_measures, forward, linear_probe, lock_of, new_heads, wf_scale)
 from .retention import MAPPINGS, _rate, _verdict, lr_at, param_groups, walk2_ok
 from .retention_data import DEPTHS, EXITS, FIRST_NODE, LockStream, lock_batch, lock_set
 
@@ -62,13 +73,15 @@ LN_V, LN_4 = math.log(NODE_POOL), math.log(EXITS)
 MASS_LINE, ACC4_LINE = 0.9, 0.5            # E2's prediction 2
 FIRST_LINE = 0.98                          # E3's prediction 3: the first check at or above this (open vocabulary)
 SWAP_LINE = 0.9                            # E3's prediction 4: the layer-1 swap followed, the layer-2 swap unchanged
+LOCK_E_LINE = 0.5                          # E4's prediction 4: layer 2's mass on the lock's correct e
 SWAP_SEED = 4242
 SWAPS = {"layer1": (True, False), "layer2": (False, True), "both": (True, True)}   # which layers read the donor's o'
 STALL_MASS, STALL_TOL = 0.95, 0.1          # the reading: exit mass near 1, the loss near ln 4
 NM = len(MAPPINGS)
 EPS = 1e-9
 SUMMED = ("loss", "exit_mass", "acc4", "acc_open", "offlist", "l2_k", "l2_arrow", "l2_e", "l2_other", "l2_header",
-          "l2_other_k", "l2_other_arrow", "l2_other_e", "ent_2", "scale_2", "l1_o", "l1_header", "ent_1")
+          "l2_other_k", "l2_other_arrow", "l2_other_e", "ent_2", "scale_2", "l1_o", "l1_header", "ent_1", "l1_lock",
+          "l1_prompt", "l2_prompt", "l2_prompt_correct", "l2_prompt_other", "fb_keyed")
 
 
 @dataclasses.dataclass
@@ -77,6 +90,7 @@ class LockOpenConfig(LockUseConfig):
     dense_until: int = 2000    # checks every dense_interval steps up to here, every check_interval after
     dense_interval: int = 100
     early_checks: str = ""     # extra check steps, comma-separated (stage E3: "10,25,50")
+    context: str = "lock"      # full: stage E4, the block also attends to the prompt (two layers)
 
     def __post_init__(self):
         self.wf_init = "o_rms" if self.arm == "main" else "default"    # W_f at o's RMS: main (the oracle has none)
@@ -90,6 +104,8 @@ class LockOpenConfig(LockUseConfig):
             raise ValueError("--run_name is required")
         if self.layers not in (1, 2):
             raise ValueError(f"layers must be 1 (stage E2) or 2 (stage E3), got {self.layers}")
+        if self.context not in CONTEXTS or (self.context == "full" and self.layers != 2):
+            raise ValueError(f"context must be one of {CONTEXTS}, full with --layers 2 (stage E4), got {self.context!r}")
         try:
             early = [int(x) for x in self.early_checks.split(",") if x.strip()]
         except ValueError:
@@ -141,7 +157,7 @@ def open_sweep(heads, r: dict, bt: dict, E_nodes: torch.Tensor) -> tuple:
     out, four = [], []
     for m in MAPPINGS:
         s = torch.tensor(m, device=r["o2"].device).expand(len(r["o2"]), -1)
-        x2, _, _ = heads.block(r["o2"], lock_of(r["table"], r["header"], s, bt["listing"]))
+        x2, _, _ = heads.block(r["o2"], lock_of(r["table"], r["header"], s, bt["listing"]), prompt=r.get("prompt"))
         lo = open_logits(heads, x2, E_nodes)
         out.append(implied_keys(lo.argmax(-1), bt["exits"], s))
         four.append(s.gather(1, lo.gather(1, ex).argmax(-1)[:, None])[:, 0])
@@ -160,6 +176,22 @@ def sweep_stats(imp: torch.Tensor, kstar: torch.Tensor) -> dict:
     return {"hits": hits, "invalid": (NM - valid).float() / NM, "cons_valid": cons, "modal_ok": (hits > others) & (hits > 0)}
 
 
+def prompt_exit_mass(a: torch.Tensor, bt: dict) -> tuple:
+    """([B] the mass of a [B, 1 + LOCK + P] on the prompt's tokens naming the correct exit (the drawn mapping's), [B]
+    on those naming the other three exits)."""
+    pa = a[:, 1 + LOCK:]
+    tok = bt["tok"][:, :pa.shape[1]]
+    ce = bt["exits"].gather(1, bt["istar"][:, None])
+    is_c = tok == ce
+    is_ex = (tok[:, :, None] == bt["exits"][:, None, :]).any(-1)
+    return (pa * is_c).sum(-1), (pa * (is_ex & ~is_c)).sum(-1)
+
+
+def keyed_mass(fa: torch.Tensor, j: torch.Tensor) -> torch.Tensor:
+    """[B]: the feedback head's weight on the keyed step (record entry j, the hop j + 1)."""
+    return fa[torch.arange(len(j), device=j.device), j]
+
+
 def donor_keys(kstar: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
     """[B]: a key drawn uniformly from the three other than k*."""
     return (kstar + 1 + torch.randint(0, EXITS - 1, kstar.shape, generator=gen).to(kstar.device)) % EXITS
@@ -171,7 +203,7 @@ def swap_decisions(heads, r: dict, o2_donor: torch.Tensor, E_nodes: torch.Tensor
     out = {}
     for name, (l1, l2) in SWAPS.items():
         o2l = [o2_donor if use else r["o2"] for use in (l1, l2)][:heads.layers]
-        x2, _, _ = heads.block(r["o2"], r["lock"], o2_layers=o2l)
+        x2, _, _ = heads.block(r["o2"], r["lock"], o2_layers=o2l, prompt=r.get("prompt"))
         out[name] = open_logits(heads, x2, E_nodes).argmax(-1)
     return out
 
@@ -199,6 +231,10 @@ def evaluate_set(model, heads, batch: dict, n: int, isolate, num_targets: int, a
                "loss": F.cross_entropy(lo, gold, reduction="none"), "exit_mass": lo.softmax(-1).gather(1, ex).sum(1),
                "acc4": (r["choice"] == bt["istar"]).float(), "acc_open": (top == gold).float(), "offlist": (~on).float(),
                **attention_stats(r["a1"], r["a2"], bt["sstar"], r["z1"], r["z2"])}
+        if r.get("prompt") is not None:
+            row["l2_prompt_correct"], row["l2_prompt_other"] = prompt_exit_mass(r["a2"], bt)
+        if r.get("fb_attn") is not None:
+            row["fb_keyed"] = keyed_mass(r["fb_attn"], bt["j"])
         if states:
             row["o2"] = r["o2"].float()
             if r["f"] is not None:
@@ -235,6 +271,9 @@ def summarize(s: dict) -> dict:
     for k in s:
         if k.startswith("swap_"):
             out[k] = _rate(s[k][lab])
+    if "fb_keyed" in s:
+        for k in range(EXITS):
+            out[f"fb_keyed_k{k}"] = _rate(s["fb_keyed"][lab & (s["kstar"] == k)])
     if "hits" in s:
         cv = s["cons_valid"][lab]
         cv = cv[~torch.isnan(cv)]
@@ -312,7 +351,7 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
     isolate, edges, nt = isolation(t), t["edges"], data.num_targets
     E_nodes = lm.node_embeddings(model)
     torch.manual_seed(cfg.seed)
-    heads = new_heads(model, cfg.arm, cfg.layers, cfg.attn).to(device)
+    heads = new_heads(model, cfg.arm, cfg.layers, cfg.attn, cfg.context).to(device)
     opt = torch.optim.AdamW(param_groups(heads, cfg.weight_decay), lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
     num_params = sum(p.numel() for p in heads.parameters())
     ckpt_path = os.path.join(cfg.run_dir, "ckpt_latest.pt")
@@ -337,7 +376,8 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
                 json.dump({"lock_open": dataclasses.asdict(cfg), "walker_step": wstep, "n_max": n,
                            "num_params": num_params, "wf_scale": wf}, f, indent=1)
             open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
-    print(f"{cfg.run_name or 'bench'}: stage E2 (open vocabulary), arm {cfg.arm}, attention {cfg.attn}, "
+    stage = "E4 (the full context)" if cfg.context == "full" else ("E3 (two layers)" if cfg.layers == 2 else "E2")
+    print(f"{cfg.run_name or 'bench'}: stage {stage}, open vocabulary, arm {cfg.arm}, attention {cfg.attn}, "
           f"{num_params:,} trainable parameters; walker {cfg.walker} (step {wstep}, frozen), n_max {n}", flush=True)
 
     def save():
@@ -405,7 +445,10 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
                   f"{_f(p['offlist'])}; entropy {_f(p['ent_2'])}, logit scale {_f(p['scale_2'])}; z correct "
                   f"{_f((m.get('z_correct') or [None] * 3)[1], 2)}, z wrong {_f((m.get('z_wrong') or [None] * 3)[1], 2)}; "
                   f"the probes for K on o' {_f(c['probes']['o2'])}, on f {_f(c['probes']['f'])}"
-                  + (f", on x_1 {_f(c['probes']['x1'])}; layer 1 on O {_f(p['l1_o'])}" if cfg.layers == 2 else ""),
+                  + (f", on x_1 {_f(c['probes']['x1'])}; layer 1 on O {_f(p['l1_o'])}" if cfg.layers == 2 else "")
+                  + (f", on the prompt {_f(p['l1_prompt'])}; layer 2 on the prompt {_f(p['l2_prompt'])}"
+                     if cfg.context == "full" else "")
+                  + (f"; the feedback head on the keyed step {_f(p['fb_keyed'])}" if p.get("fb_keyed") is not None else ""),
                   flush=True)
         if step % cfg.ckpt_interval == 0:
             save()
@@ -428,6 +471,7 @@ def train(cfg: LockOpenConfig, stop_after: int = None) -> dict:
     fo = first_at(checks, "acc_open", FIRST_LINE)
     pred2 = None if fa is None else (fm is not None and fm <= fa)
     res = {"run": cfg.run_name, "kind": "lock_open", "arm": cfg.arm, "attn": cfg.attn, "layers": cfg.layers,
+           "context": cfg.context,
            "seed": cfg.seed, "walker": cfg.walker, "walker_step": wstep, "status": "completed", "end_step": step,
            "num_params": num_params, "n_max": n, "wf_init": cfg.wf_init, "wf_scale": wf,
            "first_mass_at": fm, "first_acc4_at": fa, "prediction2": pred2, "first_open_at": fo,
@@ -447,7 +491,8 @@ def print_run(r: dict) -> None:
     s = r["score"]
     p = s["pooled"]
     over = "visited" if r["arm"] == "main" else "all"
-    stage = "E3, two layers" if r.get("layers", 1) == 2 else "E2"
+    full = r.get("context", "lock") == "full"
+    stage = "E4, two layers, the full context" if full else ("E3, two layers" if r.get("layers", 1) == 2 else "E2")
     print(f"## {r['run']} (stage {stage}, open vocabulary; arm {r['arm']}, attention {r['attn']}, seed {r['seed']}; walker "
           f"{r['walker']} at step {r['walker_step']}; step {r['end_step']}; {r['num_params']:,} trainable parameters; "
           f"split eval seed {s['seed']}, {s['samples']} per w; over the {over} samples)\n")
@@ -469,19 +514,30 @@ def print_run(r: dict) -> None:
               f"and query {lm._qs(m['z_walk'])}, z other graph nodes {lm._qs(m['z_other'])}; the correct exit from its "
               f"own e {_f(d['c_correct_e'], 2)}, a wrong exit from its own e {_f(d['w_own_e'], 2)} (below 0 in "
               f"{_f(d['w_own_e_negative'])}); **{m['reading']}**")
+        if "c_prompt" in d:
+            print(f"- the prompt's part of the score (z units): the correct exit {_f(d['c_prompt'], 2)}, a wrong exit "
+                  f"{_f(d['w_prompt'], 2)}")
         if "c_layer2" in d:
             print(f"- each layer's part of the score (z units): the correct exit, layer 1 {_f(d['c_layer1'], 2)}, layer 2 "
                   f"{_f(d['c_layer2'], 2)}; a wrong exit, layer 1 {_f(d['w_layer1'], 2)}, layer 2 {_f(d['w_layer2'], 2)}")
     print(f"- the attention, on the correct entry: K {_f(p['l2_k'])}, > {_f(p['l2_arrow'])}, e {_f(p['l2_e'])}; the "
           f"other entries {_f(p['l2_other'])} (K {_f(p['l2_other_k'])}, > {_f(p['l2_other_arrow'])}, e "
-          f"{_f(p['l2_other_e'])}); \"lock:\" {_f(p['l2_header'])}; entropy {_f(p['ent_2'])} (uniform "
-          f"{_f(math.log(13))}), logit scale {_f(p['scale_2'])}")
+          f"{_f(p['l2_other_e'])}); \"lock:\" {_f(p['l2_header'])}; entropy {_f(p['ent_2'])}"
+          + ("" if full else f" (uniform {_f(math.log(13))})") + f", logit scale {_f(p['scale_2'])}")
+    if full:
+        print(f"- layer 2 on the prompt {_f(p.get('l2_prompt'))}: on the correct exit's tokens there "
+              f"{_f(p.get('l2_prompt_correct'))}, on the other exits' {_f(p.get('l2_prompt_other'))}; on O "
+              f"{_f(p.get('l2_o'))}")
     if r.get("layers", 1) == 2:
-        print(f"- layer 1 (query from e_D): on O {_f(p['l1_o'])}, on \"lock:\" {_f(p['l1_header'])}; entropy "
-              f"{_f(p['ent_1'])} (uniform {_f(math.log(14))})")
+        print(f"- layer 1 (query from e_D): on O {_f(p['l1_o'])}, on \"lock:\" {_f(p['l1_header'])}"
+              + (f", on the lock {_f(p.get('l1_lock'))}, on the prompt {_f(p.get('l1_prompt'))}" if full else "")
+              + f"; entropy {_f(p['ent_1'])}" + ("" if full else f" (uniform {_f(math.log(14))})"))
         print("- the swap test (exact donors: the same sample, another key; the drawn mapping): " + "; ".join(
             f"donor's o' in {nm.replace('layer', 'layer ')}{' only' if nm != 'both' else ' layers'}: follows the donor "
             f"{_f(p.get(f'swap_{nm}_follow'))}, unchanged {_f(p.get(f'swap_{nm}_same'))}" for nm in SWAPS))
+    if p.get("fb_keyed") is not None:
+        print(f"- the feedback head on the keyed step: {_f(p['fb_keyed'])}; by key " + ", ".join(
+            f"K{k + 1} {_f(p.get(f'fb_keyed_k{k}'))}" for k in range(EXITS)))
     if r.get("wf_scale"):
         w = r["wf_scale"]
         print(f"- W_f at o's scale (the step-0 batch): factor {w['factor']:.3f}; rms(o) {w['rms_o']:.4f}, the update's "
@@ -506,13 +562,19 @@ def print_checks(run_dir: str) -> None:
         rows = [json.loads(line) for line in f]
     train_rows = {row["step"]: row for row in rows if "train/loss" in row}
     two = any("x1" in (row["check"].get("probes") or {}) for row in rows if "check" in row)
+    full = any((row["check"]["pooled"].get("l2_prompt_correct") is not None) for row in rows if "check" in row)
+    fb = any((row["check"]["pooled"].get("fb_keyed") is not None) for row in rows if "check" in row)
     print(f"### {os.path.basename(run_dir.rstrip('/'))}: each check (split eval seed {EVAL_SEED}, the drawn mapping; "
           f"the loss against ln 2048 {LN_V:.3f} and ln 4 {LN_4:.3f})\n")
     print("| step | loss | exit mass | within four | open | off-list | z correct | z wrong | top-1 (all) | correct from "
           "its e | wrong from its e | on the correct e | entropy | logit scale | grad W_q | grad W_k | probe o' | probe f |"
           + (" layer 1 on O | layer 1 entropy | layer 2 on K / > / e (correct entry) | grad W_q1 | grad W_q2 | probe x_1 |"
-             if two else ""))
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|" + ("---|" * 6 if two else ""))
+             if two else "")
+          + (" layer 1 on the lock / the prompt | layer 2 on the prompt / its correct-exit tokens / other exits' |"
+             if full else "")
+          + (" feedback on the keyed step: K1 / K2 / K3 / K4 |" if fb else ""))
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|" + ("---|" * 6 if two else "")
+          + ("---|---|" if full else "") + ("---|" if fb else ""))
     for row in rows:
         if "check" not in row:
             continue
@@ -527,22 +589,30 @@ def print_checks(run_dir: str) -> None:
               f"{_e(g.get('grad/q1'))} | {_e(g.get('grad/k1'))} | {_f(pr.get('o2'))} | {_f(pr.get('f'))} |"
               + (f" {_f(p.get('l1_o'))} | {_f(p.get('ent_1'))} | {_f(p['l2_k'])} / {_f(p['l2_arrow'])} / {_f(p['l2_e'])} | "
                  f"{_e((row['check'].get('grads') or {}).get('q1'))} | {_e((row['check'].get('grads') or {}).get('q2'))} | "
-                 f"{_f(pr.get('x1'))} |" if two else ""))
+                 f"{_f(pr.get('x1'))} |" if two else "")
+              + (f" {_f(p.get('l1_lock'))} / {_f(p.get('l1_prompt'))} | {_f(p.get('l2_prompt'))} / "
+                 f"{_f(p.get('l2_prompt_correct'))} / {_f(p.get('l2_prompt_other'))} |" if full else "")
+              + (" " + " / ".join(_f(p.get(f"fb_keyed_k{k}")) for k in range(EXITS)) + " |" if fb else ""))
     print()
 
 
 def group_of(r: dict) -> str:
-    """The report's group: the attention type (E2), with ", two layers" for E3."""
-    return r.get("attn", "dot") + (", two layers" if r.get("layers", 1) == 2 else "")
+    """The report's group: the attention type (E2), with ", two layers" for E3, ", two layers, the full context" for
+    E4."""
+    return (r.get("attn", "dot") + (", two layers" if r.get("layers", 1) == 2 else "")
+            + (", the full context" if r.get("context", "lock") == "full" else ""))
 
 
 def compare(runs: list, baseline: list = None) -> dict:
     """Per group (attention type and number of layers): the oracle's precondition (3 of 3) and main's verdict (>=
     SEEDS_NEEDED of 3), read only if the precondition holds; prediction 1 (E2) / 4 (E3) over the passing runs
     (positive retrieval or hybrid), E2's prediction 2 over the runs; for E3, the swap lines over the passing runs and
-    prediction 3 (each passing run's first check at or above FIRST_LINE later than its baseline's: the E2 run of the
-    same arm, attention and seed)."""
-    base = {(b["arm"], b.get("attn", "dot"), b["seed"]): b for b in baseline or [] if b.get("layers", 1) == 1}
+    prediction 3 (each passing run's first check at or above FIRST_LINE later than its baseline's: the baseline run
+    of the same arm, attention and seed in another group, E2 for E3, E3 for E4); for E4, prediction 4's lock line
+    (layer 2's mass on the lock's correct e >= LOCK_E_LINE and above its mass on the exits' tokens in the prompt)."""
+    base = {}
+    for b in baseline or []:
+        base.setdefault(group_of(b), {})[(b["arm"], b.get("attn", "dot"), b["seed"])] = b
     out = {}
     for key in sorted({group_of(r) for r in runs}):
         rs = [r for r in runs if group_of(r) == key]
@@ -567,12 +637,20 @@ def compare(runs: list, baseline: list = None) -> dict:
             c["swap2_same"] = sum(sp(r, "swap_layer2_same") >= SWAP_LINE - EPS for r in passing)
             later = {}
             for r in passing:
-                b = base.get((r["arm"], r.get("attn", "dot"), r["seed"]))
+                b = next((g[(r["arm"], r.get("attn", "dot"), r["seed"])] for gk, g in base.items()
+                          if gk != key and (r["arm"], r.get("attn", "dot"), r["seed"]) in g), None)
                 if b is not None:
                     e3, e2 = r.get("first_open_at"), b.get("first_open_at")
                     later[r["run"]] = {"e3": e3, "e2": e2, "later": e3 is not None and e2 is not None and e3 > e2}
             c["first_vs_e2"] = later
             c["pred3_met"] = sum(v["later"] for v in later.values())
+            c["context"] = rs[0].get("context", "lock")
+            if c["context"] == "full":
+                def lock_e(r):
+                    q = r["score"]["pooled"]
+                    e, pc, po = q.get("l2_e") or 0, q.get("l2_prompt_correct") or 0, q.get("l2_prompt_other") or 0
+                    return e >= LOCK_E_LINE - EPS and e > pc + po
+                c["lock_e"] = sum(lock_e(r) for r in passing)
         out[key] = c
     return out
 
@@ -602,7 +680,8 @@ def load_results(run_dirs: list) -> list:
 
 def report(run_dirs: list, baseline_dirs: list = None) -> dict:
     runs = load_results(run_dirs)
-    runs.sort(key=lambda r: (r.get("layers", 1), ATTNS.index(r.get("attn", "dot")), ARMS.index(r["arm"]), r["seed"]))
+    runs.sort(key=lambda r: (r.get("layers", 1), CONTEXTS.index(r.get("context", "lock")), ATTNS.index(r.get("attn", "dot")),
+                             ARMS.index(r["arm"]), r["seed"]))
     for r in runs:
         print_run(r)
     c = compare(runs, load_results(baseline_dirs) if baseline_dirs else None)
@@ -616,11 +695,14 @@ def report(run_dirs: list, baseline_dirs: list = None) -> dict:
                      f"at 0.5 in {v['pred2_na']}. ")
         else:
             pairs = ", ".join(f"{k} {x['e3'] or 'none'} vs {x['e2'] or 'none'}" for k, x in v["first_vs_e2"].items())
-            line += (f"Prediction 3 (the first check at or above {FIRST_LINE} later than E2's, same arm and seed): "
+            prev = "E3's" if v.get("context") == "full" else "E2's"
+            line += (f"Prediction 3 (the first check at or above {FIRST_LINE} later than {prev}, same arm and seed): "
                      f"{v['pred3_met']} of {len(v['first_vs_e2'])} passing runs with a baseline ({pairs or 'no baseline'}). "
                      f"Prediction 4, over the {v['passing']} passing runs: positive retrieval or hybrid in "
                      f"{v['passing_retrieval']}; the layer-1 swap followed >= {SWAP_LINE} in {v['swap1_follow']}; the "
-                     f"layer-2 swap unchanged >= {SWAP_LINE} in {v['swap2_same']}. ")
+                     f"layer-2 swap unchanged >= {SWAP_LINE} in {v['swap2_same']}"
+                     + (f"; layer 2 mostly on the lock's correct e (>= {LOCK_E_LINE}, above the prompt's exit tokens) in "
+                        f"{v['lock_e']}" if v.get("context") == "full" else "") + ". ")
         line += f"Found the candidates, never used the key: {', '.join(v['stalled']) or 'none'}"
         print(line)
     return c

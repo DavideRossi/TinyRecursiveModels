@@ -201,8 +201,9 @@ def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, reado
                    snap: float = None, probe: dict = None, teacher_weights=None, dead_end: bool = False) -> torch.Tensor:
     """n iterations with frozen context (module docstring); readout(k, h_k) after every iteration
     k = 1 ... n, h_k [B, Q, W] the final-norm hidden states at the query positions (pos [B, Q]).
-    Returns h_n. keep: a dict that receives the kept keys and values ("core", "coda": per layer)
-    and the query states ("states": s_1 ... s_n). inject_perm [B] (a diagnostic, handoff_diag.py):
+    Returns h_n. keep: a dict that receives the kept keys and values ("core", "coda": per layer),
+    the query states ("states": s_1 ... s_n) and the core's iteration-1 outputs at every position
+    ("context" [B, S, W]). inject_perm [B] (a diagnostic, handoff_diag.py):
     from iteration 2 on, sample i's queries are injected with sample inject_perm[i]'s e; the context
     and the handoff stay sample i's own. snap, probe: diagnostics (module docstring). teacher_weights
     (soft handoff with a frontier teacher): the frontier's weights (frontier_weights), else even.
@@ -229,6 +230,7 @@ def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, reado
     for block in model.core:
         x, kv = full_block(block, x, cos, sin, attn_mask)
         kv_core.append(kv)
+    context = x
     y = x
     for block in model.coda:
         y, kv = full_block(block, y, cos, sin, attn_mask)
@@ -259,5 +261,5 @@ def frozen_readout(model, tokens: torch.Tensor, pos: torch.Tensor, n: int, reado
             if readout is not None:
                 readout(k, h)
     if keep is not None:
-        keep.update(core=kv_core, coda=kv_coda, states=states)
+        keep.update(core=kv_core, coda=kv_coda, states=states, context=context)
     return h

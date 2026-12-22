@@ -367,6 +367,24 @@
     - how f lost three keys: the probes on o′ and f were 1.000 at steps 10–25 and fell at steps 100–200, so training removed the distinction while the embeddings stayed apart. Which piece (the feedback head's attention, W_v, the gate or W_f) isn't measured;
     - s2's K2 code: with K2, layer 1 reads only `lock:`, the same token in every sample, so x₁ is constant for K2 and the key is recognizable as "none of the other three". That is an exclusion code at layer 1 feeding retrieval at layer 2.
 
+**Stage E4: the revised state in the full context**
+- **The question:** does the use survive when the decision position also sees the whole prompt? In E3 the block attended only to O and the lock; here O is one position among about 509.
+- **The one change from E3:** both layers of the block attend over every position present after the merge: the prompt (slots 0–494, its frozen iteration-1 core outputs, the same kind of state the block already uses for the lock's tokens), O (o′), `lock:` and the 12 lock tokens: 509 positions. No new parameters. In the block's sequence the prompt comes last, so O, `lock:` and the lock's entries keep E3's positions; with the prompt masked out, the block computes exactly E3's block.
+- **Unchanged from E3:** ordinary attention, open-vocabulary cross-entropy, W_f scaled to o's RMS (main), fresh heads, the schedule (10,000 steps), the scoring set (split eval seed 90123), the 24-mapping sweep, the swap test with exact donors (the prompt is the sample's own in every swap; it doesn't depend on the key), the checks (steps 10, 25, 50, 100, then every 100 to 2,000, then every 500).
+- **Runs (6):** main and oracle × seeds 0–2.
+- **The criterion, as E3:** the oracle ≥ 0.98 over the sweep in 3 of 3; main ≥ 0.90 on visited samples in ≥ 2 of 3, read only if the oracle passes 3 of 3.
+- **Added measurements, at every check and at the end:**
+  - layer 1's mass on O, on the lock (`lock:` and its 12 tokens) and on the prompt;
+  - layer 2's mass on the lock's correct e token, on the other lock tokens, on the prompt, and on the exits' own tokens in the prompt (the correct exit's and the other three's, the drawn mapping);
+  - the feedback head's attention mass on the keyed step (main), by key. This tests the guess for E3 main s0: the head finds the keyed step only for some keys;
+  - the decomposition gives the prompt's positions one summed term.
+- **Predictions, set before results:**
+  1. the oracle passes 3 of 3;
+  2. main passes in ≥ 2 of 3;
+  3. in every passing seed, the first check at ≥ 0.98 comes later than E3's for the same seed and arm (dilution: O starts at about 1/509 of layer 1);
+  4. passing seeds use retrieval from the lock: the correct exit z ≥ 3, full-vocabulary top-1 ≥ 0.5, and layer 2's mass mostly on the lock's correct e (≥ 0.5, and above its mass on the exits' tokens in the prompt); the layer-1 swap followed ≥ 0.9; the layer-2 swap unchanged ≥ 0.9.
+- **The fallback, set now:** if main fails while the oracle passes, read layer 1's mass on O over training first, then rerun main with QK-norm (τ = 5).
+
 ## Evaluation
 
 - **Loop disabled, keys visible:** each marked node shows its key in the prompt (C1 `b3 [e3]`, C2 `b3 [K3]`). Distractor marks carry decoy keys from the same set (in C1, the other exits), so the lookup is non-trivial. Measures whether the task can be solved directly.
@@ -418,6 +436,7 @@
 6. **Stage E2 (an open-vocabulary objective):** main and oracle × {ordinary attention, QK-norm} × 3 seeds: 12 runs of a fixed 10,000 steps, all submitted together; per attention type, main is read only if its oracle holds 3 of 3. **Done:** the criterion holds for both attention types (main 3 of 3 each, the oracles 3 of 3), by retrieval in every run.
 7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the criterion holds (the oracle 3 of 3, main 2 of 3: s1 and s2), by retrieval with the division of labour predicted; prediction 3 not met.
 8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference. **Done:** s0, neither reading by the rule (a 3 + 1 merge, already in f, the embeddings distinct); s2, the split encodes the key.
+9. **Stage E4 (the revised state in the full context):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 
