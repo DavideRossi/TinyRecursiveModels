@@ -194,7 +194,7 @@ extrap/lock_mech.py     stage E's mechanism check (no training): the one-layer m
 extrap/lock_expand.py   stage E4's diagnosis, context expansion (no training): E3 checkpoints in the full-context block with a nested random subset of the prompt attended (0 to 495 positions); per size the accuracy over the sweep, layer 1's mass on O, the swaps; the reading: python -m looped_lm.extrap.lock_expand
 extrap/lock_split.py    stage E4's diagnosis, the gradient split: E4's and E3's oracles rerun to step 200; the loss split into -log P(any exit) and -log P(correct | any exit), each term's gradient on layer 1's logit for O; the reading: python -m looped_lm.extrap.lock_split
 extrap/lock_keys.py     stage E3's key check (no training): K1–K4's cosine similarities, the confusion matrix of implied keys over the sweep, per-key probes on o′ and f with their confusion matrices, layer 1's attention on O and on lock: by key, and the readings (where the key merged; whether a layer-1 split encodes the key): python -m looped_lm.extrap.lock_keys
-extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline); --context full (stage E4): the block also over the prompt's iteration-1 states, layer 1's and layer 2's mass on the prompt and on the exits' tokens there, the feedback head's mass on the keyed step by key, the comparison with E3: python -m looped_lm.extrap.lock_open
+extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline); --context full (stage E4): the block also over the prompt's iteration-1 states, layer 1's and layer 2's mass on the prompt and on the exits' tokens there, the feedback head's mass on the keyed step by key, the comparison with E3; --head_start 1 (stage E5): ln(508/13) added to layer 1's logit for O, faded from step 500 to 0 at 1,000, a step-0 check and the checks through 1,000 scored with and without it, the reading: python -m looped_lm.extrap.lock_open
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -5498,7 +5498,7 @@ per w):
     at the 3 + 1 value. It is a different run from E3 main s0, so it shows the mechanism exists, not that
     it is E3 s0's.
 
-### Diagnosis: context expansion and the gradient split (built)
+### Diagnosis: context expansion and the gradient split (no new training)
 
 Set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E4's diagnosis). Two measurements before any new
 training.
@@ -5534,6 +5534,180 @@ sbatch -p "${PART:-l40s}" -J extrap_blrE4_split --time=01:00:00 slurm/extrap.sba
     --out checkpoints/extrap/blrE4_split
 python -m looped_lm.extrap.lock_expand --report checkpoints/extrap/blrE4_expand
 python -m looped_lm.extrap.lock_split --report checkpoints/extrap/blrE4_split
+```
+
+### Result: the diagnosis (expansion: 0 of 5 handle the distractors; the split: the competition hypothesis not supported)
+
+**1. Context expansion,** as produced (`lock_expand --report`; split eval seed 90123, 2,000 per w, over
+the labelled samples; the subsets nested, seed 777):
+
+| run | prompt positions | over the sweep (open) | layer 1 on O / lock / prompt | layer 2 on the prompt | layer-1 swap: follows / unchanged | layer-2 swap: follows / unchanged |
+|---|---|---|---|---|---|---|
+| main s1 | 0 | 1.000 | 0.989 / 0.011 / 0.000 | 0.000 | 0.998 / 0.000 | 0.000 / 0.999 |
+| main s1 | 16 | 0.388 | 0.936 / 0.009 / 0.055 | 0.637 | 0.385 / 0.023 | 0.003 / 1.000 |
+| main s1 | 64 | 0.155 | 0.843 / 0.006 / 0.151 | 0.871 | 0.156 / 0.015 | 0.002 / 1.000 |
+| main s1 | 256 | 0.013 | 0.703 / 0.003 / 0.295 | 0.991 | 0.012 / 0.007 | 0.001 / 1.000 |
+| main s1 | 495 | 0.002 | 0.619 / 0.002 / 0.380 | 0.999 | 0.003 / 0.006 | 0.001 / 1.000 |
+| main s2 | 0 | 1.000 | 0.750 / 0.250 / 0.000 | 0.000 | 1.000 / 0.000 | 0.000 / 1.000 |
+| main s2 | 16 | 0.941 | 0.750 / 0.173 / 0.077 | 0.051 | 0.937 / 0.009 | 0.005 / 1.000 |
+| main s2 | 64 | 0.803 | 0.749 / 0.063 / 0.188 | 0.197 | 0.801 / 0.016 | 0.008 / 1.000 |
+| main s2 | 256 | 0.553 | 0.747 / 0.005 / 0.249 | 0.472 | 0.548 / 0.013 | 0.005 / 1.000 |
+| main s2 | 495 | 0.407 | 0.743 / 0.001 / 0.256 | 0.621 | 0.409 / 0.011 | 0.004 / 1.000 |
+| oracle s0 | 0 | 1.000 | 0.971 / 0.029 / 0.000 | 0.000 | 1.000 / 0.000 | 0.000 / 1.000 |
+| oracle s0 | 16 | 0.224 | 0.927 / 0.028 / 0.045 | 0.821 | 0.223 / 0.063 | 0.005 / 1.000 |
+| oracle s0 | 64 | 0.008 | 0.814 / 0.023 / 0.163 | 0.995 | 0.008 / 0.041 | 0.004 / 1.000 |
+| oracle s0 | 256 | 0.002 | 0.533 / 0.013 / 0.453 | 1.000 | 0.001 / 0.045 | 0.002 / 1.000 |
+| oracle s0 | 495 | 0.001 | 0.353 / 0.008 / 0.640 | 1.000 | 0.001 / 0.067 | 0.001 / 1.000 |
+| oracle s1 | 0 | 1.000 | 1.000 / 0.000 / 0.000 | 0.000 | 1.000 / 0.000 | 0.000 / 1.000 |
+| oracle s1 | 16 | 0.494 | 0.986 / 0.000 / 0.014 | 0.535 | 0.491 / 0.012 | 0.004 / 1.000 |
+| oracle s1 | 64 | 0.259 | 0.942 / 0.000 / 0.058 | 0.759 | 0.257 / 0.019 | 0.009 / 1.000 |
+| oracle s1 | 256 | 0.082 | 0.778 / 0.000 / 0.222 | 0.899 | 0.079 / 0.028 | 0.018 / 1.000 |
+| oracle s1 | 495 | 0.043 | 0.580 / 0.000 / 0.420 | 0.921 | 0.041 / 0.033 | 0.024 / 1.000 |
+| oracle s2 | 0 | 1.000 | 1.000 / 0.000 / 0.000 | 0.000 | 1.000 / 0.000 | 0.000 / 1.000 |
+| oracle s2 | 16 | 0.480 | 0.972 / 0.000 / 0.028 | 0.586 | 0.477 / 0.018 | 0.003 / 1.000 |
+| oracle s2 | 64 | 0.114 | 0.909 / 0.000 / 0.091 | 0.910 | 0.117 / 0.020 | 0.004 / 1.000 |
+| oracle s2 | 256 | 0.007 | 0.764 / 0.000 / 0.236 | 0.994 | 0.006 / 0.006 | 0.004 / 1.000 |
+| oracle s2 | 495 | 0.003 | 0.660 / 0.000 / 0.340 | 0.998 | 0.002 / 0.005 | 0.001 / 1.000 |
+
+- **By the rule: 0 of 5 handle the distractors.** At 495, accuracy is 0.001–0.043 in four runs and
+  0.407 in main s2; the layer-1 swap is followed in 0.001–0.409.
+- **k = 0 reproduces E3:** accuracy 1.000 in all five, and layer 1's mass on O and both swaps equal
+  E3's recorded values.
+- **Accuracy falls at every size, already at 16** (0.224–0.494 in four runs, 0.941 in main s2).
+- **Layer 1 stays mostly on O:** 0.58–0.74 at 495 in four runs, 0.353 in oracle s0 (0.640 on the
+  prompt). The lock's share goes to the prompt (≤ 0.008 at 495).
+- **Layer 2 goes to the prompt:** 0.92–1.000 at 495 in four runs (0.54–0.82 already at 16), 0.621 in
+  main s2.
+- **The swaps:**
+  - the layer-1 swap is followed about as often as the decision is correct (within 0.005 at every
+    size);
+  - it leaves the recipient's decision unchanged in at most 0.067. So a donor's o′ in layer 1 still
+    changes almost every decision, but changes it to the donor's exit only about as often as the
+    decision is correct;
+  - a donor's o′ in layer 2 changes nothing: unchanged in ≥ 0.999 at every size.
+- **Main s2 degrades least:**
+  - with E3's 0.75 / 0.25 split on O and `lock:`, layer 1's mass on O holds at 0.743–0.750 at every
+    size, and the quarter on `lock:` moves to the prompt (0.256 at 495);
+  - layer 2's mass on the prompt rises more slowly (0.051 at 16, 0.621 at 495).
+- **Untested:** the readings below are mine.
+  - In these readers the distractors act at layer 2, not by moving layer 1 off O: layer 2 reads the
+    prompt instead of the lock's e. Which prompt positions it reads isn't measured;
+  - main s2's slower decline may come from its layer-1 split: a quarter of its samples (one key) read
+    only `lock:` in E3.
+
+**2. The gradient split,** as produced (`lock_split --report`; split eval seed 12345, 1,000 per w,
+4,000 samples; d/dz_O > 0 means descent lowers O's score in layer 1):
+
+| run | step | A | B | dA/dz_O: mean (std; share > 0) | dB/dz_O: mean (std; share > 0) | layer 1 on O / lock / prompt | on O, the original run | condition |
+|---|---|---|---|---|---|---|---|---|
+| E4 oracle s0 | 10 | 6.239 | 1.387 | −5.21e-07 (3.67e-05; 0.489) | +3.65e-07 (6.34e-05; 0.499) | 0.0020 / 0.025 / 0.973 | 0.0020 | not met |
+| E4 oracle s0 | 25 | 6.238 | 1.387 | −4.53e-07 (3.51e-05; 0.487) | +1.97e-07 (6.05e-05; 0.498) | 0.0020 / 0.024 / 0.974 | 0.0020 | not met |
+| E4 oracle s0 | 50 | 6.239 | 1.387 | −1.76e-07 (2.79e-05; 0.494) | +2.88e-07 (4.77e-05; 0.497) | 0.0020 / 0.019 / 0.979 | 0.0020 | not met |
+| E4 oracle s0 | 100 | 6.239 | 1.388 | −1.50e-07 (1.68e-05; 0.490) | +1.60e-07 (2.91e-05; 0.502) | 0.0018 / 0.026 / 0.972 | 0.0018 | not met |
+| E4 oracle s0 | 200 | 6.171 | 1.391 | −1.81e-26 (8.21e-25; 0.368) | −2.58e-26 (3.55e-24; 0.500) | 0.0000 / 0.935 / 0.065 | 0.0000 | – |
+| E4 oracle s1 | 10 | 6.239 | 1.386 | −4.48e-07 (2.56e-05; 0.491) | −5.05e-08 (4.46e-05; 0.505) | 0.0017 / 0.026 / 0.973 | 0.0017 | not met |
+| E4 oracle s1 | 25 | 6.238 | 1.387 | −4.41e-07 (2.41e-05; 0.493) | −1.27e-07 (4.19e-05; 0.507) | 0.0016 / 0.026 / 0.973 | 0.0016 | not met |
+| E4 oracle s1 | 50 | 6.239 | 1.388 | −3.57e-07 (1.92e-05; 0.490) | −1.07e-07 (3.34e-05; 0.506) | 0.0015 / 0.030 / 0.969 | 0.0015 | not met |
+| E4 oracle s1 | 100 | 6.239 | 1.388 | −4.40e-08 (3.64e-06; 0.490) | +1.95e-08 (6.41e-06; 0.513) | 0.0004 / 0.042 / 0.958 | 0.0004 | not met |
+| E4 oracle s1 | 200 | 6.108 | 1.407 | +5.99e-06 (2.68e-04; 0.640) | −1.16e-06 (1.67e-04; 0.490) | 0.0003 / 0.980 / 0.019 | 0.0003 | – |
+| E4 oracle s2 | 10 | 6.238 | 1.387 | +3.50e-08 (4.40e-05; 0.487) | −1.46e-06 (7.82e-05; 0.498) | 0.0019 / 0.022 / 0.976 | 0.0019 | not met |
+| E4 oracle s2 | 25 | 6.238 | 1.387 | +2.34e-08 (4.26e-05; 0.486) | −1.55e-06 (7.57e-05; 0.496) | 0.0018 / 0.021 / 0.977 | 0.0018 | not met |
+| E4 oracle s2 | 50 | 6.238 | 1.387 | +2.35e-07 (3.12e-05; 0.492) | −8.77e-07 (5.56e-05; 0.497) | 0.0018 / 0.028 / 0.970 | 0.0018 | not met |
+| E4 oracle s2 | 100 | 6.238 | 1.387 | −7.38e-08 (5.13e-06; 0.503) | +7.50e-08 (9.33e-06; 0.509) | 0.0001 / 0.011 / 0.989 | 0.0001 | not met |
+| E4 oracle s2 | 200 | 6.238 | 1.387 | −2.40e-18 (1.12e-16; 0.508) | +7.13e-18 (4.15e-16; 0.504) | 0.0000 / 0.000 / 1.000 | 0.0000 | – |
+| E3 oracle s0 | 10 | 6.238 | 1.387 | −6.80e-06 (1.04e-03; 0.489) | +1.27e-05 (1.80e-03; 0.498) | 0.0736 / 0.926 / 0.000 | 0.0736 | met |
+| E3 oracle s0 | 25 | 6.237 | 1.387 | +1.32e-05 (8.99e-04; 0.501) | +4.37e-06 (1.54e-03; 0.496) | 0.0639 / 0.936 / 0.000 | 0.0639 | not met |
+| E3 oracle s0 | 50 | 6.229 | 1.387 | +2.91e-05 (4.63e-04; 0.515) | −2.47e-05 (7.98e-04; 0.482) | 0.0321 / 0.968 / 0.000 | 0.0321 | not met |
+| E3 oracle s0 | 100 | 6.117 | 1.261 | +2.16e-02 (1.25e-02; 0.995) | −2.02e-02 (2.11e-02; 0.131) | 0.2434 / 0.757 / 0.000 | 0.2447 | not met |
+| E3 oracle s0 | 200 | 5.228 | 0.320 | +3.99e-03 (7.88e-03; 0.752) | −4.74e-03 (8.65e-03; 0.196) | 0.1252 / 0.875 / 0.000 | 0.1260 | – |
+| E3 oracle s1 | 10 | 6.238 | 1.386 | −1.37e-05 (8.86e-04; 0.495) | −4.58e-07 (1.54e-03; 0.505) | 0.0588 / 0.941 / 0.000 | 0.0588 | not met |
+| E3 oracle s1 | 25 | 6.237 | 1.386 | −3.91e-06 (9.34e-04; 0.502) | +1.23e-07 (1.63e-03; 0.508) | 0.0643 / 0.936 / 0.000 | 0.0643 | not met |
+| E3 oracle s1 | 50 | 6.211 | 1.387 | +4.26e-04 (1.49e-03; 0.616) | −2.46e-04 (2.63e-03; 0.476) | 0.0740 / 0.926 / 0.000 | 0.0740 | not met |
+| E3 oracle s1 | 100 | 6.075 | 1.064 | +9.33e-03 (1.07e-02; 0.905) | −8.77e-03 (1.78e-02; 0.224) | 0.2054 / 0.795 / 0.000 | 0.2054 | not met |
+| E3 oracle s1 | 200 | 5.099 | 0.282 | +7.35e-03 (4.80e-02; 0.844) | −2.16e-02 (1.15e-01; 0.398) | 0.0885 / 0.912 / 0.000 | 0.0885 | – |
+| E3 oracle s2 | 10 | 6.238 | 1.387 | −1.02e-07 (9.73e-04; 0.493) | −2.99e-05 (1.73e-03; 0.501) | 0.0732 / 0.927 / 0.000 | 0.0732 | met |
+| E3 oracle s2 | 25 | 6.237 | 1.386 | +1.64e-05 (9.34e-04; 0.499) | −2.68e-05 (1.66e-03; 0.500) | 0.0730 / 0.927 / 0.000 | 0.0730 | met |
+| E3 oracle s2 | 50 | 6.226 | 1.387 | +2.15e-04 (9.57e-04; 0.604) | −8.35e-05 (1.66e-03; 0.489) | 0.0491 / 0.951 / 0.000 | 0.0491 | not met |
+| E3 oracle s2 | 100 | 6.086 | 1.267 | +3.27e-02 (1.52e-02; 0.991) | −3.19e-02 (3.68e-02; 0.178) | 0.2198 / 0.780 / 0.000 | 0.2198 | not met |
+| E3 oracle s2 | 200 | 5.132 | 0.284 | +1.57e-03 (4.36e-03; 0.656) | −2.10e-03 (5.02e-03; 0.279) | 0.0503 / 0.950 / 0.000 | 0.0503 | – |
+
+- **By the rule: the competition hypothesis is not supported.** The E4 condition holds at no step in
+  any run. The E3 condition holds in none either: it is met only at step 10 in s0 and at steps 10–25 in
+  s2.
+- **The reproduction check holds:** each rerun's layer-1 mass on O equals the original's at every step
+  to 4 decimals, except E3 oracle s0 at steps 100 and 200 (0.2434 vs 0.2447, 0.1252 vs 0.1260).
+- **E4, steps 10–100: no gradient on O's score in either direction.**
+  - The loss hasn't moved: A = 6.238 (ln 512) and B = 1.387 (ln 4), which is uniform over the 2,048
+    names.
+  - Layer 1 is near uniform at step 10 (O 0.0017–0.0020, the prompt 0.973–0.976). By step 100, O is
+    at 0.0001–0.0018.
+  - Every mean gradient is within 1.3 standard errors of 0 (std/√4,000), with the share above 0 at
+    0.486–0.513.
+  - The spread is 22–35 times smaller than E3's for the same seed (std 2.6–7.8e-05 vs 0.89–1.80e-03
+    at step 10). Layer 1's mass on O is 35–39 times smaller (0.0017–0.0020 vs 0.059–0.074).
+- **E4, by step 200:** layer 1 is on the lock in s0 and s1 (0.935, 0.980) and on the prompt in s2
+  (1.000), with 0.0000–0.0003 on O. A has started to fall in s0 and s1 (6.171, 6.108); s2's loss
+  hasn't moved.
+- **E3: the competition is there, but A wins, not B.**
+  - Steps 10–25: the means are within 1.1 standard errors of 0.
+  - Steps 50–100: A's gradient lowers O's score (positive, 4–136 standard errors) and B's raises it
+    (negative, 2–61 standard errors) in all three runs. At step 100 they are nearly equal in size, and A
+    is the larger by 2–7% in all three (2.16e-02 vs 2.02e-02; 9.33e-03 vs 8.77e-03; 3.27e-02 vs
+    3.19e-02). Per sample, A's is positive in 0.905–0.995 and B's in 0.131–0.224.
+  - Step 200: B's is the larger in all three. Layer 1's mass on O went from 0.03–0.07 at step 50 to
+    0.21–0.24 at step 100 and back to 0.05–0.13 at step 200.
+- **Against my E4 reading:** it said "layer 1's early gradient favours the lock". On O, there is no
+  early gradient at all: none is measurable through step 100, and layer 1 leaves O between steps 100
+  and 200. The gradient on the lock's scores wasn't measured.
+- **Untested:** my reading is that E4's early phase is a flat start rather than a competition. With
+  layer 1 near uniform over 509 positions, the softmax's derivative scales with O's mass, so the
+  gradient on O's score starts about 35 times weaker than in E3, where the loss starts to fall at step
+  50. In E3 both terms act on O, in opposite directions.
+
+## Bounded latent reasoning, stage E5: a faded head start on O (built)
+
+E4 with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E5), from
+`docs/Stage_E4_discussion.md`. The diagnosis found a flat start: the gradient reaching O's score
+scales with the attention O already has, about 1/509 in E4. E5 gives layer 1 E3's starting share on O,
+then takes it away.
+
+- **The change:** during training, layer 1's attention logit for O gets ln(508/13) ≈ 3.67 added before
+  the softmax (`--head_start 1`). With equal logits elsewhere, O then holds 1/14 of the 509 positions,
+  E3's initial share. The full value through step 500, fading linearly to 0 at step 1,000, 0 after. No
+  new parameters; both arms. Layer 2 and the one-layer block are untouched (tests).
+- **Unchanged from E4:** everything else: the seeds, the schedule, the loss, fresh heads, the checks,
+  the scoring set (seed 90123) and the 24-mapping sweep, scored with the head start removed (0 by then).
+- **Runs (6):** main and oracle × seeds 0–2. **The criterion, as E4:** main ≥ 0.90 over the sweep in
+  ≥ 2 of 3, read only if the oracle reaches ≥ 0.98 in 3 of 3.
+- **Predictions, set before results:**
+  1. the oracle passes 3 of 3;
+  2. main passes in ≥ 2 of 3;
+  3. in passing runs, at the end: layer 1's mass on O ≥ 0.5; layer 2's on the lock's correct e ≥ 0.9;
+     the layer-1 swap followed ≥ 0.9 and the layer-2 swap unchanged ≥ 0.9, as in E3.
+- **The added measurement:** a check at step 0, and every check from step 0 through 1,000 scored twice,
+  with the head start at its current value and with it removed. Side by side (`--checks`): accuracy on
+  visited samples (the drawn mapping, open vocabulary), layer 1's mass on O, and the probe for K on x₁.
+  From step 1,000 on the head start is 0, so one scoring.
+- **Readings, set before results** (accuracy on visited samples at the checks, the line 0.5 inclusive):
+  - **both rise:** without the head start ≥ 0.5 at a check by step 500;
+  - **dependent:** with it ≥ 0.5 by step 500, without it below at every check to step 500. The head
+    start is 0 at step 1,000, so the two scorings coincide there: the gap closes (the support worked,
+    later) if accuracy at step 1,000 is ≥ 0.5, otherwise the reader stayed dependent;
+  - **neither:** with the head start below 0.5 at every check through step 1,000. A dilute start
+    doesn't explain the failure on its own;
+  - otherwise (with the head start first at 0.5 between steps 500 and 1,000): none of the three.
+- **If the oracle fails,** the E line stops here; the question moves to a pretrained model.
+
+```bash
+for s in 0 1 2; do
+    for arm in main oracle; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrE5_${arm}_s$s --time=02:00:00 slurm/extrap.sbatch lock_open \
+            --layers 2 --context full --early_checks 10,25,50 --head_start 1 --arm $arm \
+            --walker checkpoints/extrap/blrA_s$s --seed $s --run_name blrE5_${arm}_s$s
+    done
+done
+python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE5_main_s* checkpoints/extrap/blrE5_oracle_s* \
+    --checks checkpoints/extrap/blrE5_main_s* checkpoints/extrap/blrE5_oracle_s*
 ```
 
 ## Open directions
@@ -6121,4 +6295,9 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     (the sweep, layer 1's mass on O, the swaps); the masses sum to 1; E4 runs refused; the reading. The
     split: A + B is the loss and the terms' gradients on O's logit add up to the loss's; the rerun
     reproduces the original runs exactly on CPU (layer 1's mass on O at their logged checks) and refuses
-    an existing checkpoint; the run conditions and the verdict on hand-set values; the reports.
+    an existing checkpoint; the run conditions and the verdict on hand-set values; the reports;
+  - stage E5: the head start's schedule; it reaches layer 1's logit for O only (not layer 2's, not the
+    one-layer block), and with all logits equal it gives O e^b / (e^b + N − 1), 1/14 at 509 positions;
+    with the head start at 0 the two scorings are identical, above 0 they differ; the readings on
+    hand-set checks; refusals; a run: the step-0 check, the checks scored twice, the reading in the
+    result, the report, the side-by-side table, prediction 3's counts.

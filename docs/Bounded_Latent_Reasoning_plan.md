@@ -407,6 +407,41 @@
    - **The reading, set before results:** an established reader handles the distractors if, at 495, accuracy is ≥ 0.90 and the layer-1 swap is followed in ≥ 0.9.
 2. **The gradient split.** E4's and E3's oracles (seeds 0–2) rerun from their own configs (same seed, initialization, data stream and schedule) for the first 200 steps; the regular checks are off (they don't touch training). After steps 10, 25, 50, 100 and 200, on the checks' set (seed 12345, 1,000 per w), the loss is split into A = −log P(any exit) and B = −log P(correct exit | any exit), A + B the loss. Per sample, each term's gradient on layer 1's attention logit for O (before the softmax); a positive value means gradient descent lowers O's score. Reported: each gradient's batch mean, std and share above 0; layer 1's mass on O and on the lock; and layer 1's mass on O as the original run logged it at the same check (a reproduction check; GPU runs aren't bit-exact).
    - **The reading, set before results:** the competition hypothesis is supported if, in E4, A's gradient lowers O's score and outweighs B's at steps 10–100, while in E3 B's dominates. Fixed now: "lowers" is a positive batch-mean gradient; "outweighs" and "dominates" compare the batch means' sizes; each must hold at every one of steps 10, 25, 50 and 100, in 3 of 3 runs of that stage.
+- **Stage E4's diagnosis, as produced:**
+  - **Context expansion: 0 of 5 handle the distractors.**
+    - At k = 0 it reproduces E3: accuracy 1.000, with layer 1's mass on O and the swaps as recorded.
+    - Accuracy falls at every size, already at 16 (0.224–0.494 in four runs, 0.941 in main s2). At 495 it is 0.001–0.043 in four runs and 0.407 in main s2.
+    - Layer 1 stays mostly on O (0.58–0.74 at 495 in four runs, 0.353 in oracle s0), and the lock's share goes to the prompt.
+    - Layer 2 goes to the prompt (0.92–1.000 at 495 in four runs, 0.621 in main s2).
+    - The layer-1 swap is followed about as often as the decision is correct (within 0.005); the layer-2 swap leaves every decision unchanged (≥ 0.999).
+    - Main s2 degrades least: its layer-1 mass on O holds at 0.743–0.750, and E3's quarter on `lock:` moves to the prompt.
+  - **The gradient split: the competition hypothesis is not supported.** The E4 condition holds at no step in any run; the E3 condition holds in no run (only at step 10 in s0 and steps 10–25 in s2). The reruns reproduce the original runs' layer-1 mass on O (to 4 decimals; 0.2434 vs 0.2447 at most).
+    - **E4, steps 10–100:** the loss hasn't moved (A = ln 512, B = ln 4: uniform over the 2,048 names). Every mean gradient on O's score is within 1.3 standard errors of 0. The spread is 22–35 times smaller than E3's, and layer 1's mass on O is 35–39 times smaller (0.002 vs 0.06–0.07).
+    - **E4, by step 200:** layer 1 is on the lock in s0 and s1 (0.935, 0.980), on the prompt in s2 (1.000), and on O at 0.0000–0.0003.
+    - **E3:** both terms act on O from step 50, in opposite directions. A lowers O's score and B raises it, nearly equal in size, with A the larger by 2–7% at step 100 in all three runs and B the larger at step 200.
+  - **Against my E4 reading** ("layer 1's early gradient favours the lock"): on O, no early gradient is measurable through step 100, and layer 1 leaves O between steps 100 and 200. The gradient on the lock's scores wasn't measured.
+  - **Untested, my readings:**
+    - in the established readers, the distractors act at layer 2, which reads the prompt instead of the lock's e, rather than by moving layer 1 off O;
+    - E4's early phase is a flat start rather than a competition: near uniform over 509 positions, the gradient on O's score starts about 35 times weaker than in E3.
+
+**Stage E5: a faded head start on O** (from `docs/Stage_E4_discussion.md`, draft 2)
+- **The question:** does a reader that starts with some attention on O learn to use the revised state in the full context, ignoring the distractors E3's readers never learned to ignore? The diagnosis found a flat start: the gradient reaching O's score scales with the attention O already has, about 1/509 in E4.
+- **The one change from E4:** during training, layer 1's attention logit for O gets ln(508/13) ≈ 3.67 added before the softmax. With equal logits elsewhere this gives O 1/14 of the 509 positions, E3's initial share. The full value through step 500, fading linearly to 0 at step 1,000, 0 after. No new parameters; both arms. Hiding the lock from layer 1 is dropped (it targeted a competition the split didn't find).
+- **Unchanged from E4:** everything else: the seeds, the schedule (10,000 steps), the loss, fresh heads, the checks, the scoring set (seed 90123) and the 24-mapping sweep, scored with the head start removed (it is 0 by then anyway).
+- **Runs (6):** main and oracle × seeds 0–2.
+- **The criterion, as E4:** the oracle ≥ 0.98 over the sweep in 3 of 3; main ≥ 0.90 on visited samples in ≥ 2 of 3, read only if the oracle passes 3 of 3.
+- **Predictions, set before results:**
+  1. the oracle passes 3 of 3;
+  2. main passes in ≥ 2 of 3;
+  3. in passing runs, after the fade (at the end): layer 1's mass on O ≥ 0.5; layer 2's on the lock's correct e ≥ 0.9 (so at most 0.1 on the prompt); the layer-1 swap followed ≥ 0.9 and the layer-2 swap unchanged ≥ 0.9, as in E3.
+- **The added measurement: is the reader still leaning on the head start?** A check at step 0 is added. Every check from step 0 through 1,000 is scored twice, with the head start at its current value and with it removed: accuracy on visited samples (the drawn mapping, open vocabulary; the oracle too over its visited samples), layer 1's mass on O, and the probe for K on x₁, side by side. From step 1,000 on the head start is 0 and the two are identical, so one scoring is reported.
+- **Readings, set before results** (accuracy on visited samples at the checks, the line 0.5 inclusive):
+  - **both rise:** without the head start ≥ 0.5 at a check by step 500;
+  - **dependent:** with it ≥ 0.5 by step 500, without it below at every check to step 500. Fixed now: the head start is 0 at step 1,000, so the two scorings coincide there; "the gap closes by step 1,000" is read as accuracy at step 1,000 ≥ 0.5 (the support worked, later), below it as "the reader stayed dependent";
+  - **neither:** with the head start below 0.5 at every check through step 1,000. A dilute start doesn't explain the failure on its own;
+  - a run that fits none of them (with the head start first at 0.5 between steps 500 and 1,000) is reported as such.
+- **Unit test:** with the head start at 0, the two scorings are identical.
+- **If the oracle fails,** the E line stops here: a fresh reader didn't learn to use the revised state in the full context, even with a head start. The question then moves to a pretrained model.
 
 ## Evaluation
 
@@ -460,7 +495,8 @@
 7. **Stage E3 (a later position uses the revised state):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the criterion holds (the oracle 3 of 3, main 2 of 3: s1 and s2), by retrieval with the division of labour predicted; prediction 3 not met.
 8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference. **Done:** s0, neither reading by the rule (a 3 + 1 merge, already in f, the embeddings distinct); s2, the split encodes the key.
 9. **Stage E4 (the revised state in the full context):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the precondition fails (the oracle 1 of 3, s2), main not read (at chance in 3 of 3); the fallback not triggered.
-10. **Stage E4's diagnosis (before any new training):** context expansion on the passing E3 checkpoints (one evaluation job), and the gradient split over the first 200 steps of E4's and E3's oracles (one job).
+10. **Stage E4's diagnosis (before any new training):** context expansion on the passing E3 checkpoints (one evaluation job), and the gradient split over the first 200 steps of E4's and E3's oracles (one job). **Done:** the expansion, 0 of 5 handle the distractors (layer 2 goes to the prompt); the split, the competition hypothesis not supported (no measurable gradient on O in E4 through step 100; in E3 both terms act on O, A the larger at step 100).
+11. **Stage E5 (a faded head start on O):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. If the oracle fails, the E line stops.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

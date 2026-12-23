@@ -5083,6 +5083,136 @@ def test_lock_keys():
             assert want in out.getvalue(), want
 
 
+def test_lock_e5_head_start():
+    """Stage E5 (the faded head start): the schedule; the bias reaches layer 1's logit for O only (not layer 2's, not
+    a one-layer block), and with all logits equal it gives O e^b / (e^b + N - 1), 1/14 at E4's 509 positions; with the
+    head start at 0 the two scorings are identical, above 0 they differ; the readings on hand-set checks; refusals; a
+    run: the step-0 check, the checks through HEAD_END scored twice, the reading in the result, the report and the
+    side-by-side table."""
+    import contextlib
+    import io
+    import math
+    from looped_lm.extrap import lock_open as lo
+    from looped_lm.extrap import lock_use as lu
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention_data import lock_batch
+    # the schedule
+    on, off = type("C", (), {"head_start": 1})(), type("C", (), {"head_start": 0})()
+    H = lo.HEAD_START
+    assert abs(H - math.log(508 / 13)) < 1e-12 and abs(math.exp(H) / (math.exp(H) + 508) - 1 / 14) < 1e-12
+    assert [lo.head_start_at(on, s) for s in (0, 1, 500)] == [H, H, H]
+    assert abs(lo.head_start_at(on, 750) - H / 2) < 1e-12 and abs(lo.head_start_at(on, 900) - H / 5) < 1e-12
+    assert lo.head_start_at(on, 1000) == 0.0 and lo.head_start_at(on, 5000) == 0.0
+    assert all(lo.head_start_at(off, s) == 0.0 for s in (0, 500, 750))
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        model, t, data, n, _ = load_walker(wd, "cpu")
+        iso, E, nt = isolation(t), t["edges"], data.num_targets
+        bt = lock_batch("eval", 90123, 0, 6, E, nt, stream=1, listing=True)
+        torch.manual_seed(3)
+        h = lu.new_heads(model, "main", layers=2, context="full")
+        h.eval()
+        with torch.no_grad():
+            r0 = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+            h.o_bias = 1.7
+            r1 = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+            dz = r1["z1"] - r0["z1"]
+            assert torch.allclose(dz[:, 0], torch.full_like(dz[:, 0], 1.7), atol=1e-5) and float(dz[:, 1:].abs().max()) < 1e-5
+            assert float((r1["a1"][:, 0] - r0["a1"][:, 0]).min()) > 0 and not torch.allclose(r1["x2"], r0["x2"])
+            # layer 2's logits for the same x_1 are untouched: the bias is layer 1's only
+            x, at, zz, xs = h.block(r1["o2"], r1["lock"], prompt=r1["prompt"], return_states=True)
+            h.o_bias = 0.0
+            s2 = h.n_s[1](torch.cat([r1["o2"][:, None], r1["lock"], r1["prompt"]], 1))
+            want = h.logits(h.b_k[1](s2), h.b_q[1](h.n_x[1](xs[0])))
+            assert torch.allclose(zz[1], want, atol=1e-5)
+            # equal logits everywhere: O's share e^b / (e^b + N - 1)
+            for p_ in h.b_q[0].parameters():
+                p_.zero_()
+            h.o_bias = H
+            r2 = lu.forward(model, h, bt, n, iso, nt, False, E, force_visit=True)
+            N = r2["a1"].shape[1]
+            assert torch.allclose(r2["a1"][:, 0], torch.full_like(r2["a1"][:, 0], math.exp(H) / (math.exp(H) + N - 1)), atol=1e-5)
+            h.o_bias = 0.0
+            # a one-layer block ignores it (O isn't attended there)
+            h1 = lu.new_heads(model, "oracle", layers=1)
+            h1.eval()
+            ra = lu.forward(model, h1, bt, n, iso, nt, False, E)
+            h1.o_bias = 2.0
+            rb = lu.forward(model, h1, bt, n, iso, nt, False, E)
+            assert torch.equal(ra["x2"], rb["x2"])
+        # the unit test: with the head start at 0 the two scorings are identical; above 0 they differ
+        En = lo.lm.node_embeddings(model)
+        torch.manual_seed(4)
+        hs = lu.new_heads(model, "oracle", layers=2, context="full")
+        sc = lambda: lo.score(model, hs, 12345, 3, E, nt, n, iso, False, 8, False, En, True)  # noqa: E731
+        c, c_off = lo.scored_twice(hs, sc, 0.0)
+        assert json.dumps(c, sort_keys=True) == json.dumps(c_off, sort_keys=True) and hs.o_bias == 0.0
+        c, c_off = lo.scored_twice(hs, sc, H)
+        assert c["pooled"]["l1_o"] > c_off["pooled"]["l1_o"] and hs.o_bias == H
+        hs.o_bias = 0.0
+        assert json.dumps(sc(), sort_keys=True) == json.dumps(c_off, sort_keys=True)
+    # the readings, on hand-set checks (accuracy over the visited samples: with / without)
+    def rows(pairs):
+        return [{"step": s, "check": {"pooled": {"acc_open_visited": a}},
+                 **({"check_off": {"pooled": {"acc_open_visited": b}}} if b is not None else {})} for s, a, b in pairs]
+    steps = (0, 10, 25, 50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100)
+    def run(w, wo):
+        return lo.head_start_reading(rows([(s, w(s), wo(s) if s <= 1000 else None) for s in steps]))
+    assert run(lambda s: 0.9 if s >= 300 else 0.1, lambda s: 0.6 if s >= 400 else 0.1)["reading"] == "both rise"
+    g = run(lambda s: 0.9 if s >= 300 else 0.1, lambda s: 0.2 if s < 1000 else 0.9)
+    assert g["reading"].startswith("dependent; the gap closes") and g["first_with"] == 300 and g["first_without"] == 1000
+    assert run(lambda s: 0.9 if 300 <= s < 1000 else 0.2, lambda s: 0.2)["reading"].startswith("dependent; the gap doesn't")
+    assert run(lambda s: 0.3 if s <= 1000 else 0.9, lambda s: 0.1)["reading"] == "neither"   # after 1,000 not read
+    assert run(lambda s: 0.7 if s >= 700 else 0.2, lambda s: 0.2)["reading"].startswith("none of the three")
+    assert run(lambda s: 0.5, lambda s: 0.5)["reading"] == "both rise"                       # the line inclusive
+    # refusals
+    for bad in (dict(head_start=1, layers=2), dict(head_start=2, layers=2, context="full")):
+        try:
+            lo.LockOpenConfig(**dict(dict(walker="w", run_name="x"), **bad)).validate()
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        lo.LockOpenConfig(walker=wd, run_name="x", layers=2, context="full", head_start=1).validate()
+        kw = dict(walker=wd, out_dir=d, steps=4, check_interval=2, dense_until=2, dense_interval=2, check_samples=3,
+                  score_samples=3, log_interval=1, ckpt_interval=100, num_workers=0, device="cpu", batch_size=4,
+                  warmup_steps=2, eval_bs=8, layers=2, early_checks="1", context="full")
+        with contextlib.redirect_stdout(io.StringIO()):
+            r5 = lo.train(lo.LockOpenConfig(run_name="e5", arm="oracle", head_start=1, **kw))
+            r5m = lo.train(lo.LockOpenConfig(run_name="e5m", arm="main", head_start=1, **kw))
+            r4 = lo.train(lo.LockOpenConfig(run_name="e4", arm="oracle", **kw))
+        assert r5["head_start"] == 1 and r5["head_start_reading"]["reading"] and r4["head_start_reading"] is None
+        with open(os.path.join(d, "e5", "metrics.jsonl")) as f:
+            ck = [x for x in (json.loads(line) for line in f) if "check" in x]
+        assert [x["step"] for x in ck] == [0, 1, 2, 4] and all("check_off" in x and x["head_start"] == H for x in ck)
+        assert all(x["check"]["pooled"]["l1_o"] > x["check_off"]["pooled"]["l1_o"] for x in ck)
+        assert all(x["check"]["probes"].get("x1") is not None and x["check_off"]["probes"].get("x1") is not None for x in ck)
+        with open(os.path.join(d, "e4", "metrics.jsonl")) as f:
+            ck4 = [x for x in (json.loads(line) for line in f) if "check" in x]
+        assert [x["step"] for x in ck4] == [1, 2, 4] and not any("check_off" in x for x in ck4)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cc = lo.report([os.path.join(d, "e5"), os.path.join(d, "e5m"), os.path.join(d, "e4")])
+            lo.main(["--checks", os.path.join(d, "e5")])
+        for want in ("stage E5, two layers, the full context, the head start", "the head start (accuracy over the visited",
+                     "**dot, two layers, the full context, the head start:", "layer 1 on O >= 0.5 in",
+                     "The head start's readings: e5", "scored with the head start at its current value and with it removed",
+                     "| 0 | 3.666 |"):
+            assert want in out.getvalue(), want
+        assert set(cc) == {"dot, two layers, the full context", "dot, two layers, the full context, the head start"}
+        # prediction 3's counts over hand-set passing runs
+        fake = lambda a, s, l1, e, f1, s2: {  # noqa: E731
+            "run": f"{a}{s}", "arm": a, "attn": "dot", "seed": s, "case": "pass", "layers": 2, "context": "full",
+            "head_start": 1, "head_start_reading": {"reading": "both rise"}, "first_open_at": 100, "stalled": False,
+            "score": {"mech": {"reading": "positive retrieval"}, "pooled": {
+                "l1_o": l1, "l2_e": e, "swap_layer1_follow": f1, "swap_layer2_same": s2}}}
+        runs = [fake("oracle", 0, 0.9, 0.95, 1.0, 1.0), fake("oracle", 1, 0.4, 0.95, 1.0, 1.0),
+                fake("oracle", 2, 0.9, 0.85, 1.0, 1.0), fake("main", 0, 0.9, 0.95, 0.5, 1.0)]
+        e5 = lo.compare(runs)["dot, two layers, the full context, the head start"]["e5"]
+        assert e5 == {"l1_o": 3, "lock_e": 3, "swap1": 3, "swap2": 4, "all": 1}
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

@@ -46,6 +46,16 @@ prompt; layer 2's mass on the prompt, on the correct exit's own tokens in the pr
 positions one summed term. --report ... --baseline E3_RUN_DIR ...: the first check at or above 0.98 against E3's run
 of the same arm, attention and seed; prediction 4 adds layer 2's mass mostly on the lock's correct e (>= 0.5, and
 above its mass on the exits' tokens in the prompt).
+
+Stage E5 (--layers 2 --context full --early_checks 10,25,50 --head_start 1): E4 with a faded head start on O. During
+training, layer 1's logit for O gets HEAD_START = ln(508/13) added before the softmax (with equal logits elsewhere,
+O's share of the 509 positions is then 1/14, E3's initial share): the full value through step HEAD_HOLD (500), fading
+linearly to 0 at step HEAD_END (1,000), 0 after. No new parameters; everything else as E4, the final score with the
+head start removed (0 by then anyway). Added: a check at step 0, and every check from step 0 through HEAD_END scored
+twice, with the head start at its current value ("check") and with it removed ("check_off"); the report gives both side
+by side (accuracy over the visited samples, layer 1's mass on O, the probe for K on x_1) and each run's reading
+(head_start_reading). --report: E5's predictions over the passing runs (layer 1 on O >= 0.5, layer 2 on the lock's
+correct e >= 0.9, the layer-1 swap followed and the layer-2 swap unchanged >= 0.9).
 """
 import argparse
 import dataclasses
@@ -74,6 +84,10 @@ MASS_LINE, ACC4_LINE = 0.9, 0.5            # E2's prediction 2
 FIRST_LINE = 0.98                          # E3's prediction 3: the first check at or above this (open vocabulary)
 SWAP_LINE = 0.9                            # E3's prediction 4: the layer-1 swap followed, the layer-2 swap unchanged
 LOCK_E_LINE = 0.5                          # E4's prediction 4: layer 2's mass on the lock's correct e
+HEAD_START = math.log(508 / 13)            # E5: O's logit + this gives O 1/14 of 509 positions (E3's initial share)
+HEAD_HOLD, HEAD_END = 500, 1000            # E5: the full head start through HEAD_HOLD, linearly to 0 at HEAD_END
+HS_LINE = 0.5                              # E5's readings: accuracy over the visited samples at the checks
+E5_L1_O, E5_LOCK_E = 0.5, 0.9              # E5's prediction 3: layer 1 on O, layer 2 on the lock's correct e
 SWAP_SEED = 4242
 SWAPS = {"layer1": (True, False), "layer2": (False, True), "both": (True, True)}   # which layers read the donor's o'
 STALL_MASS, STALL_TOL = 0.95, 0.1          # the reading: exit mass near 1, the loss near ln 4
@@ -91,6 +105,7 @@ class LockOpenConfig(LockUseConfig):
     dense_interval: int = 100
     early_checks: str = ""     # extra check steps, comma-separated (stage E3: "10,25,50")
     context: str = "lock"      # full: stage E4, the block also attends to the prompt (two layers)
+    head_start: int = 0        # 1: stage E5, the faded head start on layer 1's logit for O (the full context)
 
     def __post_init__(self):
         self.wf_init = "o_rms" if self.arm == "main" else "default"    # W_f at o's RMS: main (the oracle has none)
@@ -106,6 +121,8 @@ class LockOpenConfig(LockUseConfig):
             raise ValueError(f"layers must be 1 (stage E2) or 2 (stage E3), got {self.layers}")
         if self.context not in CONTEXTS or (self.context == "full" and self.layers != 2):
             raise ValueError(f"context must be one of {CONTEXTS}, full with --layers 2 (stage E4), got {self.context!r}")
+        if self.head_start not in (0, 1) or (self.head_start and self.context != "full"):
+            raise ValueError(f"head_start must be 0 or 1 (1: with --context full), got {self.head_start}")
         try:
             early = [int(x) for x in self.early_checks.split(",") if x.strip()]
         except ValueError:
@@ -123,6 +140,49 @@ def is_check(cfg: LockOpenConfig, step: int) -> bool:
     if str(step) in {x.strip() for x in cfg.early_checks.split(",")}:
         return True
     return step % (cfg.dense_interval if step <= cfg.dense_until else cfg.check_interval) == 0
+
+
+def head_start_at(cfg: LockOpenConfig, step: int) -> float:
+    """Stage E5's head start after `step` optimizer steps (the value the next step trains with and a check at `step`
+    scores with): HEAD_START through HEAD_HOLD, linearly to 0 at HEAD_END, 0 after; 0 without --head_start."""
+    if not cfg.head_start or step >= HEAD_END:
+        return 0.0
+    return HEAD_START * min(1.0, (HEAD_END - step) / (HEAD_END - HEAD_HOLD))
+
+
+def scored_twice(heads, score_fn, h: float) -> tuple:
+    """(score_fn() with the head start h, score_fn() with it removed); heads.o_bias left at h."""
+    heads.o_bias = h
+    c = score_fn()
+    heads.o_bias = 0.0
+    c_off = score_fn()
+    heads.o_bias = h
+    return c, c_off
+
+
+def head_start_reading(rows: list) -> dict:
+    """Stage E5's reading from the checks through HEAD_END (accuracy over the visited samples, acc_open_visited): both
+    rise (without the head start >= HS_LINE at a check by HEAD_HOLD); dependent (with it >= HS_LINE by HEAD_HOLD, without
+    it below at every check to HEAD_HOLD), the gap closing if accuracy at HEAD_END (no head start there) is >= HS_LINE;
+    neither (with it below HS_LINE at every check through HEAD_END); otherwise none of the three."""
+    rows = [r for r in rows if "check" in r and r["step"] <= HEAD_END]
+    acc = lambda r, off: (r.get("check_off") if off and r.get("check_off") else r["check"])["pooled"].get(  # noqa: E731
+        "acc_open_visited") or 0.0
+    first = lambda off, until: next((r["step"] for r in rows if r["step"] <= until and acc(r, off) >= HS_LINE - EPS),  # noqa: E731
+                                    None)
+    w, wo = first(False, HEAD_HOLD), first(True, HEAD_HOLD)
+    end = next((acc(r, False) for r in rows if r["step"] == HEAD_END), None)
+    if wo is not None:
+        reading = "both rise"
+    elif w is not None:
+        reading = ("dependent; the gap closes by step 1,000 (the support worked, later)" if end is not None
+                   and end >= HS_LINE - EPS else "dependent; the gap doesn't close (the reader stayed dependent)")
+    elif first(False, HEAD_END) is None:
+        reading = "neither"
+    else:
+        reading = "none of the three (with the head start first at the line after step 500)"
+    return {"reading": reading, "first_with": first(False, HEAD_END), "first_without": first(True, HEAD_END),
+            "at_end": end}
 
 
 def open_logits(heads, x2: torch.Tensor, E_nodes: torch.Tensor) -> torch.Tensor:
@@ -271,7 +331,8 @@ def evaluate_set(model, heads, batch: dict, n: int, isolate, num_targets: int, a
 def summarize(s: dict) -> dict:
     """Over the labelled samples (main: visited; the oracle: all)."""
     lab = s["labelled"]
-    out = {"n": len(lab), "n_labelled": int(lab.sum()), "visit_rate": _rate(s["visited"])}
+    out = {"n": len(lab), "n_labelled": int(lab.sum()), "visit_rate": _rate(s["visited"]),
+           "acc_open_visited": _rate(s["acc_open"][s["visited"]]) if "acc_open" in s else None}
     for k in SUMMED:
         out[k] = _rate(s[k][lab]) if k in s else None
     for k in s:
@@ -383,7 +444,8 @@ def train(cfg: LockOpenConfig, stop_after: int = None, after_step=None) -> dict:
                 json.dump({"lock_open": dataclasses.asdict(cfg), "walker_step": wstep, "n_max": n,
                            "num_params": num_params, "wf_scale": wf}, f, indent=1)
             open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
-    stage = "E4 (the full context)" if cfg.context == "full" else ("E3 (two layers)" if cfg.layers == 2 else "E2")
+    stage = ("E5 (the full context, the head start)" if cfg.head_start else "E4 (the full context)"
+             if cfg.context == "full" else ("E3 (two layers)" if cfg.layers == 2 else "E2"))
     print(f"{cfg.run_name or 'bench'}: stage {stage}, open vocabulary, arm {cfg.arm}, attention {cfg.attn}, "
           f"{num_params:,} trainable parameters; walker {cfg.walker} (step {wstep}, frozen), n_max {n}", flush=True)
 
@@ -400,6 +462,38 @@ def train(cfg: LockOpenConfig, stop_after: int = None, after_step=None) -> dict:
             with open(os.path.join(cfg.run_dir, "metrics.jsonl"), "a") as f:
                 f.write(json.dumps(row) + "\n")
 
+    def check(step):
+        """A check at `step`: scored with the head start at its current value; stage E5 through HEAD_END also with
+        it removed (check_off)."""
+        nonlocal since
+        h = head_start_at(cfg, step)
+        sc = lambda: score(model, heads, EVAL_SEED, cfg.check_samples, edges, nt, n, isolate, amp, cfg.eval_bs,  # noqa: E731
+                           False, E_nodes, True)
+        if cfg.head_start and step <= HEAD_END:
+            c, c_off = scored_twice(heads, sc, h)
+        else:
+            heads.o_bias = h
+            c, c_off = sc(), None
+        p, m = c["pooled"], c["mech"] or {}
+        c["grads"] = {f"{nm}{li + 1}": statistics.mean(x[2 * li + ci] for x in since)
+                      for li in range(cfg.layers) for ci, nm in enumerate(("q", "k"))} if since else None
+        since = []
+        log({"step": step, "check": c, **({"head_start": h, "check_off": c_off} if c_off is not None else {})})
+        print(f"step {step}: check loss {_f(p['loss'])} (ln 2048 {LN_V:.3f}, ln 4 {LN_4:.3f}), exit mass "
+              f"{_f(p['exit_mass'])}, within four {_f(p['acc4'])}, open {_f(p['acc_open'])}, off-list "
+              f"{_f(p['offlist'])}; entropy {_f(p['ent_2'])}, logit scale {_f(p['scale_2'])}; z correct "
+              f"{_f((m.get('z_correct') or [None] * 3)[1], 2)}, z wrong {_f((m.get('z_wrong') or [None] * 3)[1], 2)}; "
+              f"the probes for K on o' {_f(c['probes']['o2'])}, on f {_f(c['probes']['f'])}"
+              + (f", on x_1 {_f(c['probes']['x1'])}; layer 1 on O {_f(p['l1_o'])}" if cfg.layers == 2 else "")
+              + (f", on the prompt {_f(p['l1_prompt'])}; layer 2 on the prompt {_f(p['l2_prompt'])}"
+                 if cfg.context == "full" else "")
+              + (f"; the feedback head on the keyed step {_f(p['fb_keyed'])}" if p.get("fb_keyed") is not None else "")
+              + (f"; the head start {h:.3f}: open over the visited {_f(p['acc_open_visited'])} with, "
+                 f"{_f(c_off['pooled']['acc_open_visited'])} without; layer 1 on O {_f(p['l1_o'])} / "
+                 f"{_f(c_off['pooled']['l1_o'])}; the probe on x_1 {_f(c['probes']['x1'])} / "
+                 f"{_f(c_off['probes']['x1'])}" if c_off is not None else ""),
+              flush=True)
+
     loader = DataLoader(LockStream(cfg.seed, cfg.batch_size, step, edges, nt, listing=True), batch_size=None,
                         num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
                         prefetch_factor=4 if cfg.num_workers > 0 else None)
@@ -407,11 +501,14 @@ def train(cfg: LockOpenConfig, stop_after: int = None, after_step=None) -> dict:
     losses, accs, opens, times, grads, since = [], [], [], [], [], []
     heads.train()
     total = cfg.bench_steps if bench else cfg.steps
+    if cfg.head_start and step == 0 and not bench:
+        check(0)
     while step < total:
         t0 = time.time()
         bt = {k: v.to(device, non_blocking=True) for k, v in next(it).items()}
         for g in opt.param_groups:
             g["lr"] = lr_at(step, cfg)
+        heads.o_bias = head_start_at(cfg, step)
         r = forward(model, heads, bt, n, isolate, nt, amp, edges)
         lo = open_logits(heads, r["x2"], E_nodes)
         loss = open_loss(lo, bt, r["labelled"])
@@ -440,23 +537,7 @@ def train(cfg: LockOpenConfig, stop_after: int = None, after_step=None) -> dict:
                     for li in range(cfg.layers) for c, nm in enumerate(("q", "k"))}})
             losses, accs, opens, times, grads = [], [], [], [], []
         if is_check(cfg, step):
-            c = score(model, heads, EVAL_SEED, cfg.check_samples, edges, nt, n, isolate, amp, cfg.eval_bs, False,
-                      E_nodes, True)
-            p, m = c["pooled"], c["mech"] or {}
-            c["grads"] = {f"{nm}{li + 1}": statistics.mean(x[2 * li + ci] for x in since)
-                          for li in range(cfg.layers) for ci, nm in enumerate(("q", "k"))} if since else None
-            since = []
-            log({"step": step, "check": c})
-            print(f"step {step}: check loss {_f(p['loss'])} (ln 2048 {LN_V:.3f}, ln 4 {LN_4:.3f}), exit mass "
-                  f"{_f(p['exit_mass'])}, within four {_f(p['acc4'])}, open {_f(p['acc_open'])}, off-list "
-                  f"{_f(p['offlist'])}; entropy {_f(p['ent_2'])}, logit scale {_f(p['scale_2'])}; z correct "
-                  f"{_f((m.get('z_correct') or [None] * 3)[1], 2)}, z wrong {_f((m.get('z_wrong') or [None] * 3)[1], 2)}; "
-                  f"the probes for K on o' {_f(c['probes']['o2'])}, on f {_f(c['probes']['f'])}"
-                  + (f", on x_1 {_f(c['probes']['x1'])}; layer 1 on O {_f(p['l1_o'])}" if cfg.layers == 2 else "")
-                  + (f", on the prompt {_f(p['l1_prompt'])}; layer 2 on the prompt {_f(p['l2_prompt'])}"
-                     if cfg.context == "full" else "")
-                  + (f"; the feedback head on the keyed step {_f(p['fb_keyed'])}" if p.get("fb_keyed") is not None else ""),
-                  flush=True)
+            check(step)
         if step % cfg.ckpt_interval == 0:
             save()
         if after_step is not None:
@@ -470,6 +551,7 @@ def train(cfg: LockOpenConfig, stop_after: int = None, after_step=None) -> dict:
         print(f"bench: {step} steps, arm {cfg.arm}, median step {ms:.1f} ms over the last {len(half)}", flush=True)
         return {"step_ms": ms}
     save()
+    heads.o_bias = 0.0                                                      # E5: scored with the head start removed
     s = score(model, heads, cfg.score_seed, cfg.score_samples, edges, nt, n, isolate, amp, cfg.eval_bs, True, E_nodes)
     with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
         rows = [json.loads(line) for line in f]
@@ -480,7 +562,8 @@ def train(cfg: LockOpenConfig, stop_after: int = None, after_step=None) -> dict:
     fo = first_at(checks, "acc_open", FIRST_LINE)
     pred2 = None if fa is None else (fm is not None and fm <= fa)
     res = {"run": cfg.run_name, "kind": "lock_open", "arm": cfg.arm, "attn": cfg.attn, "layers": cfg.layers,
-           "context": cfg.context,
+           "context": cfg.context, "head_start": cfg.head_start,
+           "head_start_reading": head_start_reading(rows) if cfg.head_start else None,
            "seed": cfg.seed, "walker": cfg.walker, "walker_step": wstep, "status": "completed", "end_step": step,
            "num_params": num_params, "n_max": n, "wf_init": cfg.wf_init, "wf_scale": wf,
            "first_mass_at": fm, "first_acc4_at": fa, "prediction2": pred2, "first_open_at": fo,
@@ -501,7 +584,8 @@ def print_run(r: dict) -> None:
     p = s["pooled"]
     over = "visited" if r["arm"] == "main" else "all"
     full = r.get("context", "lock") == "full"
-    stage = "E4, two layers, the full context" if full else ("E3, two layers" if r.get("layers", 1) == 2 else "E2")
+    stage = ("E5, two layers, the full context, the head start" if r.get("head_start") else
+             "E4, two layers, the full context" if full else ("E3, two layers" if r.get("layers", 1) == 2 else "E2"))
     print(f"## {r['run']} (stage {stage}, open vocabulary; arm {r['arm']}, attention {r['attn']}, seed {r['seed']}; walker "
           f"{r['walker']} at step {r['walker_step']}; step {r['end_step']}; {r['num_params']:,} trainable parameters; "
           f"split eval seed {s['seed']}, {s['samples']} per w; over the {over} samples)\n")
@@ -563,6 +647,11 @@ def print_run(r: dict) -> None:
           f"accuracy >= {ACC4_LINE}: {r['first_acc4_at'] or 'none'} (prediction 2: {pred2})")
     print(f"- found the candidates but never used the key (exit mass >= {STALL_MASS}, the loss within {STALL_TOL} of "
           f"ln 4): {'yes' if r['stalled'] else 'no'}")
+    hs = r.get("head_start_reading")
+    if hs:
+        print(f"- the head start (accuracy over the visited samples, line {HS_LINE}): first at the line with it "
+              f"{hs['first_with'] or 'none'}, without it {hs['first_without'] or 'none'}; at step {HEAD_END} "
+              f"{_f(hs['at_end'])}; **{hs['reading']}**")
     print(f"- the run ({r['criterion']}): **{r['case']}**\n")
 
 
@@ -603,13 +692,29 @@ def print_checks(run_dir: str) -> None:
                  f"{_f(p.get('l2_prompt_correct'))} / {_f(p.get('l2_prompt_other'))} |" if full else "")
               + (" " + " / ".join(_f(p.get(f"fb_keyed_k{k}")) for k in range(EXITS)) + " |" if fb else ""))
     print()
+    dual = [row for row in rows if row.get("check_off")]
+    if dual:
+        print(f"### {os.path.basename(run_dir.rstrip('/'))}: the checks through step {HEAD_END} scored with the head "
+              f"start at its current value and with it removed (from step {HEAD_END} on, one scoring: the table "
+              f"above)\n")
+        print("| step | head start | open over the visited: with / without | layer 1 on O: with / without | the probe "
+              "for K on x_1: with / without |")
+        print("|---|---|---|---|---|")
+        for row in dual:
+            a, b = row["check"], row["check_off"]
+            print(f"| {row['step']} | {row['head_start']:.3f} | {_f(a['pooled'].get('acc_open_visited'))} / "
+                  f"{_f(b['pooled'].get('acc_open_visited'))} | {_f(a['pooled'].get('l1_o'))} / "
+                  f"{_f(b['pooled'].get('l1_o'))} | {_f((a.get('probes') or {}).get('x1'))} / "
+                  f"{_f((b.get('probes') or {}).get('x1'))} |")
+        print()
 
 
 def group_of(r: dict) -> str:
     """The report's group: the attention type (E2), with ", two layers" for E3, ", two layers, the full context" for
     E4."""
     return (r.get("attn", "dot") + (", two layers" if r.get("layers", 1) == 2 else "")
-            + (", the full context" if r.get("context", "lock") == "full" else ""))
+            + (", the full context" if r.get("context", "lock") == "full" else "")
+            + (", the head start" if r.get("head_start") else ""))
 
 
 def compare(runs: list, baseline: list = None) -> dict:
@@ -660,6 +765,16 @@ def compare(runs: list, baseline: list = None) -> dict:
                     e, pc, po = q.get("l2_e") or 0, q.get("l2_prompt_correct") or 0, q.get("l2_prompt_other") or 0
                     return e >= LOCK_E_LINE - EPS and e > pc + po
                 c["lock_e"] = sum(lock_e(r) for r in passing)
+            c["head_start"] = bool(rs[0].get("head_start"))
+            if c["head_start"]:
+                def e5(r):
+                    q = r["score"]["pooled"]
+                    return {"l1_o": (q.get("l1_o") or 0) >= E5_L1_O - EPS, "lock_e": (q.get("l2_e") or 0) >= E5_LOCK_E - EPS,
+                            "swap1": (q.get("swap_layer1_follow") or 0) >= SWAP_LINE - EPS,
+                            "swap2": (q.get("swap_layer2_same") or 0) >= SWAP_LINE - EPS}
+                c["e5"] = {k: sum(e5(r)[k] for r in passing) for k in ("l1_o", "lock_e", "swap1", "swap2")}
+                c["e5"]["all"] = sum(all(e5(r).values()) for r in passing)
+                c["head_start_readings"] = {r["run"]: (r.get("head_start_reading") or {}).get("reading") for r in rs}
         out[key] = c
     return out
 
@@ -692,8 +807,8 @@ def load_results(run_dirs: list) -> list:
 
 def report(run_dirs: list, baseline_dirs: list = None) -> dict:
     runs = load_results(run_dirs)
-    runs.sort(key=lambda r: (r.get("layers", 1), CONTEXTS.index(r.get("context", "lock")), ATTNS.index(r.get("attn", "dot")),
-                             ARMS.index(r["arm"]), r["seed"]))
+    runs.sort(key=lambda r: (r.get("layers", 1), CONTEXTS.index(r.get("context", "lock")), r.get("head_start", 0),
+                             ATTNS.index(r.get("attn", "dot")), ARMS.index(r["arm"]), r["seed"]))
     for r in runs:
         print_run(r)
     c = compare(runs, load_results(baseline_dirs) if baseline_dirs else None)
@@ -701,7 +816,15 @@ def report(run_dirs: list, baseline_dirs: list = None) -> dict:
         line = (f"**{key}: the oracle (>= {ORACLE_LINE} in 3 of 3): {v['oracle']}** ({v['oracle_passed']} of "
                 f"{v['oracle_runs']}); **main: passes in {v['main_passed']} of {v['main_runs']} ({v['verdict']}); read: "
                 f"{v['reading']}**. ")
-        if v["layers"] == 1:
+        if v.get("head_start"):
+            e = v["e5"]
+            line += (f"Prediction 3, over the {v['passing']} passing runs (at the end, the head start gone): layer 1 on "
+                     f"O >= {E5_L1_O} in {e['l1_o']}; layer 2 on the lock's correct e >= {E5_LOCK_E} in {e['lock_e']}; "
+                     f"the layer-1 swap followed >= {SWAP_LINE} in {e['swap1']}; the layer-2 swap unchanged >= "
+                     f"{SWAP_LINE} in {e['swap2']}; all four in {e['all']}. Positive retrieval or hybrid in "
+                     f"{v['passing_retrieval']}. The head start's readings: "
+                     + "; ".join(f"{k} {x}" for k, x in v["head_start_readings"].items()) + ". ")
+        elif v["layers"] == 1:
             line += (f"Prediction 1: positive retrieval or hybrid in {v['passing_retrieval']} of {v['passing']} passing "
                      f"runs. Prediction 2: met in {v['pred2_met']}, not met in {v['pred2_not_met']}, within four never "
                      f"at 0.5 in {v['pred2_na']}. ")

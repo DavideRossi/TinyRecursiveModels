@@ -152,7 +152,8 @@ class LockHeads(Heads):
     (the walker's embedding RMS). layers 2: the block at D over [o'; lock], the first query from e_D; layers 1:
     one layer, its query from o', over the lock only. attn qknorm: the block's and (main) the feedback head's
     logits TAU * cos(q, k) (stage E's runs: main only; stage E2's: both arms). context full (stage E4, two layers):
-    forward hands the block the prompt's iteration-1 states too (no new parameters)."""
+    forward hands the block the prompt's iteration-1 states too (no new parameters). o_bias (stage E5, two layers): a
+    constant the training loop sets, added to layer 1's logit for O before the softmax (0: the block unchanged)."""
 
     def __init__(self, arm: str, width: int, e_init: torch.Tensor, d_init: torch.Tensor, h_init: torch.Tensor,
                  key_scale: float, eps: float = 1e-5, layers: int = 2, attn: str = "dot", context: str = "lock"):
@@ -165,6 +166,7 @@ class LockHeads(Heads):
         del self.r_norm, self.r_q, self.r_k
         W = width
         self.layers, self.attn, self.context = layers, attn, context
+        self.o_bias = 0.0          # stage E5's head start: added to layer 1's logit for O (two layers; not a parameter)
         with torch.no_grad():
             self.keys.weight.copy_(_unit(self.keys.weight) * float(key_scale))
         self.e_d = nn.Parameter(d_init.detach().clone().float())
@@ -221,6 +223,8 @@ class LockHeads(Heads):
             s = ns(torch.cat([o2l[li][:, None], lock] + tail, 1))
             q = q_(nx(o2l[li] if self.layers == 1 else x))
             z = self.logits(k_(s), q).masked_fill(~valid, float("-inf"))
+            if li == 0 and self.layers == 2 and self.o_bias:
+                z = torch.cat([z[:, :1] + self.o_bias, z[:, 1:]], 1)
             a = z.softmax(-1)
             x = x + (a[..., None] * v_(s)).sum(1)
             attn.append(a)
