@@ -442,6 +442,16 @@
   - a run that fits none of them (with the head start first at 0.5 between steps 500 and 1,000) is reported as such.
 - **Unit test:** with the head start at 0, the two scorings are identical.
 - **If the oracle fails,** the E line stops here: a fresh reader didn't learn to use the revised state in the full context, even with a head start. The question then moves to a pretrained model.
+- **Stage E5, as produced: the precondition fails.** The oracle passes 0 of 3 (0.245, 0.239, 0.495), so main isn't read, although it passes 2 of 3 (s0 and s1 1.000, s2 0.497). The walks were fine (visit rate 0.996–0.998). **By the rule, the E line stops here.**
+  - **The predictions:** 1 not met (0 of 3); 2 not read (main 2 of 3); 3, over the two passing runs: all four lines in main s0 (layer 1 0.749 on O, layer 2 1.000 on the lock's correct e, the swaps 1.000 and 1.000), none in main s1 (layer 1 0.496 on O, layer 2 0.750 on the correct e and 0.249 on O, the swaps 0.663 and 0.656).
+  - **The head start's readings: neither, in 6 of 6.** With the head start, accuracy on visited samples stays below 0.5 at every check through step 1,000 (at most 0.493).
+  - **The head start worked at the start:** at steps 0–25 layer 1 put 0.058–0.076 on O with it, 0.002 without; the probe for K on x₁ 0.994–1.000 with it (without: 0.35–0.54 in main, 0.81–0.98 in the oracles).
+  - **Layer 1 left O while the head start was at full value:** 0.000 on O by step 200 in all six runs, before the loss moved (7.624–7.627 through step 100). From step 200 on, accuracy with and without the head start agrees within 0.003, except oracle s2 at step 600 (0.480 / 0.460). Then, as in E4, layer 1 on the lock (oracle s2: the prompt) and the four lock exits copied without the key.
+  - **Main s0** escaped at step 1,500 (≥ 0.98 at 1,700) after its feedback head found the keyed step, and ends with 0.755 on O and 0.245 on the lock. **Main s1** lost the key (the head 0.000 on the keyed step, the probes on o′ and f at chance, steps 200–4,000) and got it back at step 4,500; ≥ 0.98 from 6,500. **Main s2** stops at half: the head finds the keyed step for K4 only (the 3 + 1 pattern of E3 main s0).
+  - **The oracles:** s0 and s1 at chance throughout; s2 at half from step 600, layer 2's attention on the lock's e one-hot per sample and right in half.
+  - **Against my recorded readings:** the diagnosis's flat start: with E3's starting share restored, layer 1 still left O within 100–200 steps, so the flat start doesn't explain the failure on its own. E4's "makes the plateau permanent": main s1 lost the key for 3,800 steps and recovered it.
+  - **Untested, my readings:** what drives layer 1 off O isn't measured; with E3's share restored, O's score fell by more than the head start within about 100 steps, which fits a force against O that the dilution was hiding. Main passing while every oracle fails fits the feedback head's learned key being easier for the block to read than the oracle's rms(o) · unit(K).
+  - **The loss split wasn't logged in E5** (the runs logged the total loss, the exits' mass and the W_q / W_k gradient norms, not −log P(any exit), −log P(correct | any exit) or their gradients on layer 1's score for O); no new runs. Untested, then: the "any exit" term pushes O's score down, because with the lock at 13/509 of layer 1, finding and copying the four exits is the first key-free gain. The E line stops per the rule.
 
 ## Evaluation
 
@@ -496,7 +506,7 @@
 8. **Stage E3's key check (no training):** one evaluation job on E3 main s0 and s2, with E2 main s0 as the reference. **Done:** s0, neither reading by the rule (a 3 + 1 merge, already in f, the embeddings distinct); s2, the split encodes the key.
 9. **Stage E4 (the revised state in the full context):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. **Done:** the precondition fails (the oracle 1 of 3, s2), main not read (at chance in 3 of 3); the fallback not triggered.
 10. **Stage E4's diagnosis (before any new training):** context expansion on the passing E3 checkpoints (one evaluation job), and the gradient split over the first 200 steps of E4's and E3's oracles (one job). **Done:** the expansion, 0 of 5 handle the distractors (layer 2 goes to the prompt); the split, the competition hypothesis not supported (no measurable gradient on O in E4 through step 100; in E3 both terms act on O, A the larger at step 100).
-11. **Stage E5 (a faded head start on O):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. If the oracle fails, the E line stops.
+11. **Stage E5 (a faded head start on O):** main and oracle × 3 seeds: 6 runs of a fixed 10,000 steps, all submitted together; main is read only if the oracle holds 3 of 3. If the oracle fails, the E line stops. **Done:** the precondition fails (the oracle 0 of 3), main not read (2 of 3: s0, s1); the head start's readings neither in 6 of 6; the E line stops.
 
 A few GPU-hours in total; CC's plan check should firm this up.
 

@@ -5664,7 +5664,7 @@ the labelled samples; the subsets nested, seed 777):
   gradient on O's score starts about 35 times weaker than in E3, where the loss starts to fall at step
   50. In E3 both terms act on O, in opposite directions.
 
-## Bounded latent reasoning, stage E5: a faded head start on O (built)
+## Bounded latent reasoning, stage E5: a faded head start on O (the precondition fails: the oracle 0 of 3; main not read; the E line stops)
 
 E4 with one change, set in `docs/Bounded_Latent_Reasoning_plan.md` (stage E5), from
 `docs/Stage_E4_discussion.md`. The diagnosis found a flat start: the gradient reaching O's score
@@ -5709,6 +5709,143 @@ done
 python -m looped_lm.extrap.lock_open --report checkpoints/extrap/blrE5_main_s* checkpoints/extrap/blrE5_oracle_s* \
     --checks checkpoints/extrap/blrE5_main_s* checkpoints/extrap/blrE5_oracle_s*
 ```
+
+### Result (the precondition fails: the oracle 0 of 3; main not read; the E line stops)
+
+As produced (`--report` and `--checks`; split eval seed 90123, 2,000 per w):
+
+| run | open-vocab accuracy over the sweep | z correct / z wrong exits | full-vocab top-1 | layer 1 on O / lock / prompt | layer 2 on the correct e / the prompt / O | layer-1 swap: follows / unchanged | layer-2 swap: follows / unchanged | first check ≥ 0.98 | probes at the end: o′ / f / x₁ | the head start's reading |
+|---|---|---|---|---|---|---|---|---|---|---|
+| main s0 | **1.000** | 6.99 / −0.00 | 1.000 | 0.749 / 0.251 / 0.000 | 1.000 / 0.000 / 0.000 | 1.000 / 0.000 | 0.000 / 1.000 | 1,700 | 1.000 / 1.000 / 1.000 | neither |
+| main s1 | **1.000** | 6.33 / 0.22 | 1.000 | 0.496 / 0.443 / 0.061 | 0.750 / 0.001 / 0.249 | 0.663 / 0.165 | 0.165 / 0.656 | 6,500 | 1.000 / 1.000 / 0.760 | neither |
+| main s2 | **0.497** (fail) | 4.16 / 2.65 | 0.497 | 0.000 / 0.999 / 0.001 | 0.216 / 0.078 / 0.243 | 0.167 / 1.000 | 0.496 / 0.504 | none | 0.514 / 0.518 / 0.269 | neither |
+| oracle s0 | **0.245** (fail) | 3.64 / 3.61 | 0.245 | 0.000 / 1.000 / 0.000 | 0.227 / 0.091 / 0.000 | 0.245 / 1.000 | 0.245 / 1.000 | none | 1.000 / – / 0.256 | neither |
+| oracle s1 | **0.239** (fail) | 3.57 / 3.55 | 0.239 | 0.001 / 0.757 / 0.242 | 0.196 / 0.208 / 0.001 | 0.236 / 0.997 | 0.235 / 0.999 | none | 1.000 / – / 0.264 | neither |
+| oracle s2 | **0.495** (fail) | 4.13 / 2.34 | 0.495 | 0.176 / 0.756 / 0.069 | 0.500 / 0.000 / 0.000 | 0.502 / 0.497 | 0.165 / 1.000 | none | 1.000 / – / 0.496 | neither |
+
+- **By the rule: the precondition fails.** The oracle passes 0 of 3 (0.245, 0.239, 0.495), so main
+  isn't read, although it passes 2 of 3 (s0 and s1, 1.000; s2 0.497). The walks were fine (visit
+  rate 0.996–0.998). By the rule set before results, the E line stops here: a fresh reader didn't learn
+  to use the revised state in the full context, even with a head start.
+- **The predictions:**
+  1. the oracle passes 3 of 3: not met (0 of 3);
+  2. main passes in ≥ 2 of 3: not read (main 2 of 3);
+  3. over the two passing runs, at the end: all four lines met in main s0 (layer 1 0.749 on O, layer 2
+     1.000 on the lock's correct e, the layer-1 swap followed 1.000, the layer-2 swap unchanged 1.000).
+     None met in main s1 (layer 1 0.496 on O; layer 2 0.750 on the correct e and 0.249 on O; the swaps
+     0.663 and 0.656).
+- **The head start's readings: neither, in 6 of 6.** With the head start, accuracy stays below 0.5 at
+  every check through step 1,000 (at most 0.493). A dilute start doesn't explain the failure on its own.
+
+The checks through step 1,000, side by side (split eval seed 12345, 1,000 per w; at step 1,000 the head
+start is 0, one scoring):
+
+**accuracy on visited samples (open vocabulary, the drawn mapping), with / without the head start:**
+
+| step | head start | main s0 | main s1 | main s2 | oracle s0 | oracle s1 | oracle s2 |
+|---|---|---|---|---|---|---|---|
+| 0 | 3.67 | 0.001 / 0.002 | 0.001 / 0.000 | 0.001 / 0.001 | 0.001 / 0.001 | 0.000 / 0.001 | 0.001 / 0.001 |
+| 10 | 3.67 | 0.001 / 0.001 | 0.001 / 0.001 | 0.001 / 0.001 | 0.001 / 0.000 | 0.001 / 0.001 | 0.001 / 0.001 |
+| 25 | 3.67 | 0.000 / 0.001 | 0.001 / 0.001 | 0.001 / 0.001 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| 50 | 3.67 | 0.001 / 0.001 | 0.000 / 0.000 | 0.000 / 0.000 | 0.001 / 0.001 | 0.000 / 0.000 | 0.001 / 0.001 |
+| 100 | 3.67 | 0.001 / 0.001 | 0.000 / 0.000 | 0.001 / 0.000 | 0.000 / 0.000 | 0.000 / 0.001 | 0.001 / 0.001 |
+| 200 | 3.67 | 0.189 / 0.189 | 0.247 / 0.247 | 0.214 / 0.214 | 0.209 / 0.209 | 0.112 / 0.112 | 0.001 / 0.001 |
+| 300 | 3.67 | 0.175 / 0.175 | 0.228 / 0.228 | 0.288 / 0.288 | 0.243 / 0.243 | 0.240 / 0.240 | 0.244 / 0.244 |
+| 400 | 3.67 | 0.197 / 0.197 | 0.215 / 0.215 | 0.443 / 0.443 | 0.189 / 0.189 | 0.199 / 0.202 | 0.248 / 0.248 |
+| 500 | 3.67 | 0.211 / 0.211 | 0.220 / 0.220 | 0.466 / 0.466 | 0.183 / 0.183 | 0.230 / 0.231 | 0.248 / 0.245 |
+| 600 | 2.93 | 0.225 / 0.225 | 0.233 / 0.233 | 0.480 / 0.480 | 0.211 / 0.211 | 0.238 / 0.238 | 0.480 / 0.460 |
+| 700 | 2.20 | 0.229 / 0.229 | 0.230 / 0.230 | 0.489 / 0.489 | 0.217 / 0.217 | 0.238 / 0.238 | 0.489 / 0.489 |
+| 800 | 1.47 | 0.220 / 0.220 | 0.243 / 0.243 | 0.490 / 0.490 | 0.225 / 0.225 | 0.242 / 0.241 | 0.490 / 0.490 |
+| 900 | 0.73 | 0.239 / 0.239 | 0.244 / 0.244 | 0.485 / 0.485 | 0.222 / 0.222 | 0.244 / 0.244 | 0.492 / 0.492 |
+| 1,000 | 0.00 | 0.232 | 0.250 | 0.487 | 0.231 | 0.246 | 0.493 |
+
+**layer 1's mass on O, with / without the head start:**
+
+| step | head start | main s0 | main s1 | main s2 | oracle s0 | oracle s1 | oracle s2 |
+|---|---|---|---|---|---|---|---|
+| 0 | 3.67 | 0.068 / 0.002 | 0.075 / 0.002 | 0.076 / 0.002 | 0.071 / 0.002 | 0.061 / 0.002 | 0.069 / 0.002 |
+| 10 | 3.67 | 0.068 / 0.002 | 0.074 / 0.002 | 0.073 / 0.002 | 0.073 / 0.002 | 0.061 / 0.002 | 0.067 / 0.002 |
+| 25 | 3.67 | 0.072 / 0.002 | 0.070 / 0.002 | 0.059 / 0.002 | 0.058 / 0.002 | 0.063 / 0.002 | 0.066 / 0.002 |
+| 50 | 3.67 | 0.047 / 0.001 | 0.030 / 0.001 | 0.071 / 0.002 | 0.045 / 0.001 | 0.061 / 0.002 | 0.063 / 0.002 |
+| 100 | 3.67 | 0.000 / 0.000 | 0.010 / 0.000 | 0.050 / 0.001 | 0.051 / 0.001 | 0.586 / 0.057 | 0.004 / 0.000 |
+| 200 | 3.67 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| 300 | 3.67 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| 400 | 3.67 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.014 / 0.000 | 0.080 / 0.002 |
+| 500 | 3.67 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.010 / 0.000 | 0.036 / 0.003 |
+| 600 | 2.93 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.006 / 0.000 | 0.244 / 0.214 |
+| 700 | 2.20 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.002 / 0.000 | 0.245 / 0.228 |
+| 800 | 1.47 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.002 / 0.000 | 0.234 / 0.200 |
+| 900 | 0.73 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.001 / 0.000 | 0.240 / 0.232 |
+| 1,000 | 0.00 | 0.000 | 0.000 | 0.000 | 0.000 | 0.001 | 0.200 |
+
+**the probe for K on x₁, with / without the head start:**
+
+| step | head start | main s0 | main s1 | main s2 | oracle s0 | oracle s1 | oracle s2 |
+|---|---|---|---|---|---|---|---|
+| 0 | 3.67 | 0.998 / 0.379 | 0.999 / 0.542 | 0.998 / 0.439 | 1.000 / 0.897 | 1.000 / 0.976 | 1.000 / 0.931 |
+| 10 | 3.67 | 0.998 / 0.364 | 0.999 / 0.528 | 0.996 / 0.428 | 1.000 / 0.902 | 1.000 / 0.977 | 1.000 / 0.926 |
+| 25 | 3.67 | 0.998 / 0.346 | 0.997 / 0.476 | 0.994 / 0.366 | 1.000 / 0.807 | 1.000 / 0.974 | 1.000 / 0.922 |
+| 50 | 3.67 | 0.362 / 0.260 | 0.943 / 0.300 | 0.988 / 0.314 | 1.000 / 0.608 | 1.000 / 0.922 | 1.000 / 0.905 |
+| 100 | 3.67 | 0.246 / 0.246 | 0.246 / 0.249 | 0.823 / 0.305 | 1.000 / 0.679 | 1.000 / 1.000 | 0.653 / 0.243 |
+| 200 | 3.67 | 0.257 / 0.257 | 0.234 / 0.234 | 0.256 / 0.256 | 0.255 / 0.255 | 0.255 / 0.254 | 0.241 / 0.241 |
+| 300 | 3.67 | 0.253 / 0.252 | 0.265 / 0.265 | 0.264 / 0.264 | 0.261 / 0.261 | 0.254 / 0.254 | 0.265 / 0.256 |
+| 400 | 3.67 | 0.263 / 0.263 | 0.267 / 0.268 | 0.267 / 0.267 | 0.260 / 0.260 | 0.945 / 0.265 | 1.000 / 0.926 |
+| 500 | 3.67 | 0.254 / 0.254 | 0.270 / 0.270 | 0.267 / 0.267 | 0.259 / 0.259 | 0.785 / 0.260 | 0.391 / 0.287 |
+| 600 | 2.93 | 0.255 / 0.255 | 0.266 / 0.266 | 0.269 / 0.269 | 0.264 / 0.264 | 0.482 / 0.255 | 0.500 / 0.491 |
+| 700 | 2.20 | 0.269 / 0.270 | 0.258 / 0.258 | 0.269 / 0.269 | 0.265 / 0.265 | 0.307 / 0.269 | 0.486 / 0.487 |
+| 800 | 1.47 | 0.263 / 0.263 | 0.262 / 0.262 | 0.261 / 0.261 | 0.264 / 0.264 | 0.268 / 0.254 | 0.487 / 0.488 |
+| 900 | 0.73 | 0.255 / 0.255 | 0.256 / 0.256 | 0.260 / 0.260 | 0.267 / 0.267 | 0.259 / 0.258 | 0.495 / 0.494 |
+| 1,000 | 0.00 | 0.256 | 0.257 | 0.268 | 0.265 | 0.267 | 0.495 |
+
+- **The head start worked at the start:** at steps 0–25 layer 1 put 0.058–0.076 on O with it (E3's
+  oracles at step 10: 0.059–0.074), 0.002 without. The probe for K on x₁ was 0.994–1.000 with it; without it,
+  0.35–0.54 in main and 0.81–0.98 in the oracles.
+- **Layer 1 left O while the head start was at full value.** By step 200, layer 1's mass on O is 0.000
+  in all six runs, with or without the head start. The loss hadn't moved yet: 7.624–7.627 through step
+  100 in every run. At step 100 the mass on O was 0.000–0.010 in main s0, s1 and oracle s2, 0.050–0.051
+  in main s2 and oracle s0, and 0.586 in oracle s1. From step 200 on, accuracy with and without the head
+  start agrees within 0.003, except oracle s2 at step 600 (0.480 / 0.460).
+- **Then, as in E4:** layer 1 on the lock (0.88–0.99 at step 200 in five runs; oracle s2 1.000 on the
+  prompt), accuracy about 0.2–0.25 (main s2 and oracle s2 below) and the loss falling: the four lock
+  exits copied without the key.
+- **Main s0 escaped at step 1,500.** The feedback head found the keyed step before it did (K1–K4: 0.06 /
+  0.92 / 0.59 / 0.15 at step 1,000, 0.19 / 0.89 / 0.84 / 0.70 at 1,400, 0.99–1.00 at 1,500). The probes
+  on o′ and f dipped (o′ 0.30–0.32 at steps 600–900, f 0.36 at 900) and recovered (0.84–0.88 at 1,200–
+  1,400). At 1,500 accuracy was 0.755 with layer 1 0.440 on O; at 1,700, 0.999 (O 0.693). It ends with
+  E3 main s2's split: 0.755 on O, 0.245 on the lock.
+- **Main s1 lost the key and got it back.** From step 200 to 4,000: the feedback head 0.000 on the keyed
+  step for every key, the probes on o′ and f at chance (0.25–0.30), accuracy 0.21–0.25. At step 4,500
+  the head was back (1.00 / 1.00 / 0.84 / 0.50 by key) with the probes at 0.96–0.97, accuracy 0.751
+  and layer 1 0.487 on O; 1.000 from step 6,500. Its reader uses o′ in both layers (layer 2 0.249 on O;
+  the layer-1 swap followed 0.663, the layer-2 swap 0.165).
+- **Main s2 stops at half:** from step 400, accuracy 0.44–0.50. The feedback head attends to the keyed
+  step for K4 only (1.00; K1–K3 0.00 to 0.11), so f and o′ carry "K4 or not" (probes 0.51–0.52):
+  0.25 + 0.75 · 1/3 = 0.50, the pattern of E3 main s0 and E4 main s0's interlude. Layer 1 is on the lock
+  (0.999); the decision follows o′ through layer 2 (0.243 on O; the layer-2 swap followed 0.496).
+- **The oracles:** s0 and s1 at chance throughout (0.11–0.25 at every check from step 200). Oracle s1's layer 1 came
+  back to O briefly with the head start (0.014 and 0.010 at steps 400 and 500, the probe on x₁ 0.945
+  and 0.785 with it, 0.265 and 0.260 without) and lost it again by step 700 (0.002). Oracle s2 stops at half
+  from step 600 (0.480–0.500): layer 1 0.15–0.25 on O, layer 2 0.492 on the correct e, its attention on
+  the lock's e tokens one-hot per sample (entropy 0.000) and right in half of them. The oracles' probe
+  on o′ stays 1.000.
+- **Against my recorded readings:**
+  - the diagnosis's "E4's early phase is a flat start": with E3's starting share restored, layer 1 still
+    left O in all six runs within 100–200 steps, before the loss moved. The flat start doesn't explain
+    the failure on its own (the "neither" reading);
+  - E4's "in main the feedback head then drops the keyed step and the key leaves o′ and f, which makes
+    the plateau permanent": in main s1 the head dropped the keyed step and the probes fell to chance
+    for 3,800 steps, and both came back. Not permanent here.
+- **Untested:** my readings are these.
+  - What drives layer 1 off O isn't measured. The split measured O's gradient only without the head
+    start (E4), where it was too weak to show; with E3's share restored, O's score fell by more than
+    the head start within about 100 steps, which fits a force against O that the dilution was hiding;
+  - main passing 2 of 3 while every oracle fails fits the feedback head's learned key being easier for
+    the block to read than the oracle's rms(o) · unit(K) added to o.
+- **The loss split wasn't logged in E5.** The runs logged the total loss, the exits' mass and each
+  layer's W_q / W_k gradient norms at the checks, not −log P(any exit) and −log P(correct | any exit)
+  or either term's gradient on layer 1's score for O; no new runs. So this reading stays untested: the
+  "any exit" term pushes O's score down, because with the lock at 13/509 of layer 1, finding and
+  copying the four exits is the first key-free gain.
 
 ## Open directions
 
