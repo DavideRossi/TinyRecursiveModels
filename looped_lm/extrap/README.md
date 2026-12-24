@@ -195,6 +195,8 @@ extrap/lock_expand.py   stage E4's diagnosis, context expansion (no training): E
 extrap/lock_split.py    stage E4's diagnosis, the gradient split: E4's and E3's oracles rerun to step 200; the loss split into -log P(any exit) and -log P(correct | any exit), each term's gradient on layer 1's logit for O; the reading: python -m looped_lm.extrap.lock_split
 extrap/lock_keys.py     stage E3's key check (no training): K1–K4's cosine similarities, the confusion matrix of implied keys over the sweep, per-key probes on o′ and f with their confusion matrices, layer 1's attention on O and on lock: by key, and the readings (where the key merged; whether a layer-1 split encodes the key): python -m looped_lm.extrap.lock_keys
 extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline); --context full (stage E4): the block also over the prompt's iteration-1 states, layer 1's and layer 2's mass on the prompt and on the exits' tokens there, the feedback head's mass on the keyed step by key, the comparison with E3; --head_start 1 (stage E5): ln(508/13) added to layer 1's logit for O, faded from step 500 to 0 at 1,000, a step-0 check and the checks through 1,000 scored with and without it, the reading: python -m looped_lm.extrap.lock_open
+extrap/hint_data.py     the hintable walker's pilot, the episodes: C1's requirement sample, the two-level tree in stage C's prompt shape, the types, the latents; the procedural walkers' retry tables and the enumerations of optimal policies
+extrap/hint_pilot.py    the hintable walker's pilot: the frozen walker teacher-forced along the first path, C1's frozen merge (or the oracle), the second merge with two heads and null entries, the two hint projections over all names plus empty, the 49-pair objective; 8 head sets per (walker, seed); the score, the causal check, ablation, the learned policy, probes, the report: python -m looped_lm.extrap.hint_pilot
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -5847,6 +5849,152 @@ start is 0, one scoring):
   "any exit" term pushes O's score down, because with the lock at 13/509 of layer 1, finding and
   copying the four exits is the first key-free gain.
 
+## Hintable walker, step 1: the pilot with procedural walkers (built; not run)
+
+The question, the criteria and the predictions are in `docs/Hintable_walker_proposal.md` (the
+reference for this line). This section records how the pilot is built, the decisions the proposal
+leaves open, and the predictions added before results. Code: `hint_data.py` (the episodes),
+`hint_pilot.py` (the pieces, training, scoring, the report).
+
+**One episode.**
+- **The requirement:** C1's sample exactly (`retention_data.lock_sample`, its own streams), walked by
+  the frozen stage A walker `blrA_s` (walk 1 to `⊥`, n_max 10). One of the two types is required;
+  its embedding E(type) is added to entry j + 1 if the walk crossed the marked edge, at the entry's
+  RMS (C1's `attach_key`, the key E(type) in place of E(e*)). C1's merge (`blrC_c1_main_s`, frozen:
+  e_O, u, the feedback head, the gate, W_f) gives o′.
+  - **The oracle variant:** o′ = o + rms(o) · unit(E(type)), with o from C1 main's frozen e_O on the
+    same requirement prompt, so the two variants differ only in the merge.
+  - **C1's readout** (frozen) also scores the two types as candidates on o′: the fraction choosing
+    the required one is the direct check of C1's merge on absent names.
+- **The tree:** stage C's prompt shape (160 edges, 8 listed targets, "?" at slot 494): X > A, X > B,
+  A > A₁, A > A₂, B > B₁, B > B₂, a self-loop on each leaf, the four leaves listed as targets; four
+  distractor components of stage A's proposal shape, padding, the filler chain and `⊥ > ⊥`; the
+  query "Q: X try A ?" for the first path's child A. Types and leaf status are never in the tokens,
+  so one walker pass serves all 16 combinations of a tree.
+- **Types:** two distinct node names absent from both graphs (the tree's and the requirement's).
+  A fixed set H of 256 names is never drawn as a type in training; the held-out set draws both types
+  from H. H's names can still be graph nodes.
+
+**The record** (the stage A walker teacher-forced along X → A → A₁, the hard handoff): iteration 1
+(the prompt pass at "?") decodes A, copied from the query; iteration 2 has E(A) as input and decodes
+a guess at A's child (a fork the walker never saw); iteration 3 has E(A₁) as input and decodes A₁,
+its self-loop, the stop. The record is [h₁, h₂, h₃, outcome]: stop = 3 from the path, not from the
+decodes, so every record has the same length. A is identifiable from h₁, A₁ only from h₃.
+- **A's type** goes on entry 1, the step that decodes A (C1's convention: the key on the step that
+  decodes the marked hop's arrival): h₁ + rms(h₁) · unit(E(type of A)).
+- **The outcome entry:** failure, the second merge's own learned embedding (by stage A's rule the walk
+  would count as a success, A₁ being a listed target; the experiment supplies failure). Constant,
+  because only failures are merged; kept so the record has C1's form.
+- **The identity check,** before training and at the score: h₁ decodes A, h₃ decodes A₁; h₂'s mass on
+  A₁, on A₂ and elsewhere, reported.
+
+**The procedural walkers.** At a fork: the favorite if it is a child; otherwise any child but the
+disfavorite; if both slots name the same node, the disfavorite wins; a name that is no child of the
+fork has no effect there.
+- **Uniform:** uniform over the eligible children.
+- **Deterministic:** the first eligible child in a fixed order: the children ranked by where their
+  edge appears in the prompt's edge list, earliest first (the edges are shuffled, so A is uniform
+  over X's children). Labels follow the order: A is X's first child, A₁ A's first, B₁ B's first.
+- **The first path:** the deterministic walker's by the order; the uniform walker's by a coin at X and
+  one at the chosen branch, drawn per tree, the same for all 16 combinations.
+- **Retries are exact, not sampled:** one table per walker, P(retry ends at leaf t | favorite,
+  disfavorite) over 7 × 7 hint classes and the 4 leaves, the same for every tree.
+- **Training data:** the latents (the required type, which type is on A, each branch's working leaf)
+  drawn uniformly, failures kept (rejection); on a match the first attempt fails half the time, so a
+  third of the failures are matches.
+
+**The second merge** (one per arm and variant; the walker and C1's pieces get no gradient):
+- **Two heads:** head i's query fb_q,i([unit(o′); u(failure)]), its keys and values over
+  [null_i; RMSNorm(h₁, h₂, h₃); u(failure)]; the null entry a learned key with value 0.
+- **Gate:** g = sigmoid(W_g [unit(o′); f₁; f₂] + b_g); o″ = o′ + g ⊙ W_f [f₁; f₂].
+- **W_f's initialization:** E's `o_rms`: the N(0, 0.02) draw multiplied by mean rms(o′) / mean
+  rms(g · W_f f) on the step-0 batch, so the update starts at about o′'s RMS (the factor and both RMS
+  values in config.json); every arm, every arm having the merge.
+- **The projections,** one per slot: score(v) = (W_q,s RMSNorm_s(o″)) · (W_k,s E(v)) / √W over the
+  2,048 node names (the walker's frozen embeddings) and empty (a learned vector in place of E(v)),
+  softmax over 2,049. Each slot collapses to seven classes: A, B, A₁, A₂, B₁, B₂, and empty, which
+  also takes X, the distractors' names and every other name that is no child.
+- **The objective:** J = log Σ over the 49 pairs (c_f, c_d) of P_f(c_f) P_d(c_d) · (1/|T|) Σ_{t ∈ T}
+  P_W(t | c_f, c_d), in log space; −J averaged over the failures. T: main, {A₂} on a match and
+  {B₁, B₂} on a mismatch; every control, {A₂, B₁, B₂}.
+
+**Arms:** main; the required type withheld (C1 variant: the requirement record without the key;
+oracle variant: o′ = o); the observed type withheld (A's entry without the type); both withheld.
+Each with the oracle and with C1's merge, for both walkers: 4 × 2 × 2 × 3 seeds = 48 head sets.
+Seed s uses `blrA_s`, `blrC_c1_main_s` and data seed s.
+- **One job per (walker, seed),** training its 8 head sets on the same batches: everything up to the
+  record and o′ is frozen and shared, so the arms see matched data, at about an eighth of the walker
+  passes. Each head set has its own optimizer, gradient clip and subdirectory; the same
+  initialization seed.
+- **Requirement walks that miss the marked edge** (about 0.3% in C1: no key) stay out of the loss in
+  every head set, and are reported separately at the score.
+- **C1's settings:** 10,000 steps, batch 128 failures, AdamW at 1e-3, 200 warmup steps, weight decay
+  0.1, clip 1.0; checks every 500 steps on 1,000 trees, logged only.
+
+**Scoring** (the final weights; 2,000 held-out trees per seed, all 16 combinations each):
+- **Hints:** each slot's argmax over the 2,049 entries, collapsed to its class; the expected success
+  under the full softmax (the objective's value) is reported too.
+- **Overall:** per tree, (first-attempt successes + the exact retry success on the 12 failures) / 16;
+  mean ± SE over trees. Also retries alone and each of the four (required, observed) conditions.
+- **The causal check:** A₁ defective. With the requirement graph and the record fixed per tree, a swap
+  of o′, of A's type or of both lands on the tree's other three conditions, so a matched group is one
+  tree, passing if all four conditions make the acceptable revision (keep: X → A → A₂; revise: X → B →
+  B₁ or B₂; whole paths). The deterministic walker gives one path; the uniform walker's condition
+  counts as acceptable only if all its path probability is on acceptable paths. No cross-tree donors.
+- **Slot ablation:** each slot set to empty at inference; overall.
+- **The learned policy:** the argmax hint pairs per condition (7 × 7 counts), matched against the
+  optimal policies enumerated from the tables, over all seven classes (24 uniform, 120
+  deterministic) and over the names the record can supply: {empty, A, A₁}, 3 and 9; with A₂ added,
+  4 and 20. Any hint naming A₂, B or a leaf under B is reported.
+- **Probes** (fit on even trees, scored on odd): the match, 2-way logistic regression on o″; A and A₁,
+  a ridge map from o″ into the embedding space, scored by the nearest name among the tree's seven
+  nodes (chance 1/7) and among all 2,048. The floor on o′, the ceiling on h₁ (A) and h₃ (A₁).
+- **Held-out types:** a second set of 2,000 trees per seed with both types from H, reported separately.
+- **C1's merge against the oracle:** main's overall with each, and C1's readout on o′.
+- **The criterion** (the proposal's): per walker and variant, in at least 2 of 3 seeds, overall ≥ 0.70
+  and the acceptable revision in all four conditions for ≥ 90% of matched groups. A control reliably
+  above 0.50 overall: check for leakage before interpreting.
+
+**Decisions on points the proposal leaves open:** the type on entry 1; stop from the path; the
+uniform walker's whole-path rule (all its probability on acceptable paths); types absent from both
+graphs, H out of the type draws only; "invalid walks count as failures" has no case (a procedural
+walker can't make one); retraining the first merge with held-out types, if C1's merge falls short,
+is conditional and not built here.
+
+**Predictions,** set before results (the proposal's table, plus these):
+
+| | Prediction |
+|---|---|
+| The pilot, either walker | Pass; report which optimal policy the head learned |
+| C1's merge on absent names | Within 0.02 of the oracle (main's overall) |
+| Held-out types | Within 0.02 of trained types |
+| The identity check | Passes: h₁ decodes A and h₃ decodes A₁ in ≥ 0.98 of trees |
+| Every control | Within 0.02 of 0.50 overall |
+| Slot ablation, a record-reachable policy | Deterministic 75% (favorite disabled) / 25% (disfavorite disabled); uniform 62.5% / 50% or 37.5% |
+
+**A note on the last row, from the enumeration (not a change to it):** over {empty, A, A₁} every
+optimal policy gives those numbers. With A₂ added, two of the deterministic walker's five optimal
+match pairs differ: (favor A₂, empty) gives 50% / 50%, and (favor A₂, avoid A₁) gives 75% / 50%.
+The uniform walker's numbers are the same over both sets.
+
+The report reads the ablation row as met when both values are within 0.02 of a predicted one (the
+numbers are the table's for the learned policy only if every tree uses it).
+
+**Commands** (bench first; the bench writes nothing and gives the step time of one job's 8 head sets):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrH_bench --time=00:20:00 slurm/extrap.sbatch hint_pilot \
+    --walker checkpoints/extrap/blrA_s0 --c1 checkpoints/extrap/blrC_c1_main_s0 --policy deterministic --bench_steps 200
+for s in 0 1 2; do
+    for p in uniform deterministic; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrH_${p}_s$s --time=02:00:00 slurm/extrap.sbatch hint_pilot \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s --policy $p --seed $s \
+            --run_name blrH_${p}_s$s
+    done
+done
+python -m looped_lm.extrap.hint_pilot --report checkpoints/extrap/blrH_*
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -6438,3 +6586,16 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     with the head start at 0 the two scorings are identical, above 0 they differ; the readings on
     hand-set checks; refusals; a run: the step-0 check, the checks scored twice, the reading in the
     result, the report, the side-by-side table, prediction 3's counts.
+  - the hintable walker's pilot: the episodes (stage C's prompt shape with the tree, the leaves listed
+    and self-looped, the query; the deterministic labels by edge order, the uniform walker's coins, the
+    same graph for both; the types absent from both graphs and from the tokens, outside the held-out
+    names in training and inside them in the held-out sets; the requirement is C1's sample on its own
+    stream; failures only, about a third matches); the tables reproduce the proposal's numbers (the
+    ceilings, the slots, no feedback, the intended hints' ablation, 24 / 120, 3 / 9 and 4 / 20 optimal
+    policies, the ablation ranges, the record-reachable predictions and the A₂ exceptions, log(P(B)/2));
+    the pieces on a tiny walker (the forced record's dependence on the path; A's type on entry 1 at h₁'s
+    RMS; the first merge reproduces C1's forward with E(type) as the key, the oracle's formula; withheld
+    means unkeyed; the null entry's value is 0; W_f's scale; the collapse and the classes; T per arm; no
+    gradient into the walker or C1; a deterministic head set learns a fixed batch; load_c1's refusals);
+    tiny runs of both walkers (the checks, the 8 head sets scored, resume equal to an uninterrupted run,
+    refusals, the report) and compare on hand-set results.

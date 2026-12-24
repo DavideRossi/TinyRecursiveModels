@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 
+import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -5211,6 +5212,356 @@ def test_lock_e5_head_start():
                 fake("oracle", 2, 0.9, 0.85, 1.0, 1.0), fake("main", 0, 0.9, 0.95, 0.5, 1.0)]
         e5 = lo.compare(runs)["dot, two layers, the full context, the head start"]["e5"]
         assert e5 == {"l1_o": 3, "lock_e": 3, "swap1": 3, "swap2": 4, "all": 1}
+
+
+# ---------------------------------------------------------------- the hintable walker's pilot
+
+def _fake_c1(d, wd, step=10000, arm="main", walker=None):
+    """A random C1 main merge saved as retention.py saves its runs (for the given walker)."""
+    from looped_lm.extrap import retention as rt
+    from looped_lm.extrap.exclusion import load_walker
+    model, *_ = load_walker(wd, "cpu")
+    torch.manual_seed(1)
+    h = rt.Heads("c1", arm, model.config.width, model.embed.weight[ASK])
+    rd = os.path.join(d, f"c1_{arm}_{step}_{os.path.basename(walker or wd)}")
+    os.makedirs(rd)
+    torch.save({"heads": h.state_dict(), "step": step, "config": {"variant": "c1", "arm": arm, "walker": walker or wd}},
+               os.path.join(rd, "ckpt_latest.pt"))
+    return rd
+
+
+def _all_visited(dec, bt, stop):
+    """visited_of for a tiny random walker, which never crosses the marked edge: every walk counts as visited."""
+    return torch.ones_like(stop, dtype=torch.bool)
+
+
+def test_hint_episodes():
+    """The pilot's episodes (hint_data.py): stage C's prompt shape (495 tokens, "?" at 494) with the two-level tree,
+    its leaves listed and self-looped, "Q: X try A ?"; the deterministic labels by edge order, the uniform walker's
+    coins, the same graph for both walkers; types absent from both graphs and from the tokens, outside the held-out
+    names in training and inside them in the held-out sets; the requirement is C1's sample on its own stream; a pure
+    function; failure_only; about a third of the failures are matches; refusals."""
+    from looped_lm.dataset_generation.vocab import ARROW, DEAD_END, PROPOSE, QUERY
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap.retention_data import FIRST_NODE, lock_sample
+    H = hd.held_out_types()
+    assert len(H) == 256 and len(set(H.tolist())) == 256 and list(H) == sorted(H) and H.min() >= FIRST_NODE
+    assert (H == hd.held_out_types()).all()
+    agree, succ, fails, matches = 0, 0, 0, 0
+    for i in range(40):
+        e = hd.episode("train", 3, i, 160, 8, policy="deterministic")
+        u = hd.episode("train", 3, i, 160, 8, policy="uniform")
+        tok = e["tok"].tolist()
+        assert len(tok) == 495 and tok[494] == ASK and tok[490] == QUERY and tok[492] == PROPOSE
+        assert tok[491] == e["x"] and tok[493] == e["nodes"][0] and (e["path"] == e["nodes"][[0, 2]]).all()
+        assert all(tok[2 + 3 * k] == ARROW for k in range(160)) and tok[481] == TARGETS
+        E = [(tok[1 + 3 * k], tok[3 + 3 * k]) for k in range(160)]
+        a, b, a1, a2, b1, b2 = e["nodes"].tolist()
+        x = e["x"]
+        for s, t in ((x, a), (x, b), (a, a1), (a, a2), (b, b1), (b, b2), (a1, a1), (a2, a2), (b1, b1), (b2, b2)):
+            assert (s, t) in E
+        for v, kids in ((x, {a, b}), (a, {a1, a2}), (b, {b1, b2})):
+            assert {t for s, t in E if s == v} == kids
+        assert set(tok[482:490]) >= {a1, a2, b1, b2} and E.count((DEAD_END, DEAD_END)) == 1
+        assert E.index((x, a)) < E.index((x, b)) and E.index((a, a1)) < E.index((a, a2))
+        assert E.index((b, b1)) < E.index((b, b2))
+        ut = u["tok"].tolist()
+        assert ut[:493] == tok[:493] and set(u["nodes"].tolist()) == set(e["nodes"].tolist())
+        ub = u["nodes"].tolist()[1]
+        assert E.index((ub, u["nodes"][4])) < E.index((ub, u["nodes"][5]))       # B1 by the order, both walkers
+        agree += int(u["nodes"][0] == a)
+        types = e["types"].tolist()
+        assert len(set(types)) == 2 and not set(types) & (set(tok) | set(e["req_tok"].tolist()))
+        assert not set(types) & set(H.tolist())
+        h = hd.episode("eval", 3, i, 160, 8, stream=2, policy="deterministic", held_out=True)
+        assert set(h["types"].tolist()) <= set(H.tolist()) and not set(h["types"].tolist()) & set(h["tok"].tolist())
+        assert (e["req_tok"] == lock_sample("train", 3, i, 160, 8, stream=hd.REQ_STREAM)["tok"]).all()
+        assert e["req_j"] == lock_sample("train", 3, i, 160, 8, stream=hd.REQ_STREAM)["j"]
+        again = hd.episode("train", 3, i, 160, 8, policy="deterministic")
+        assert all((np.asarray(again[k]) == np.asarray(e[k])).all() for k in e)
+        succ += int(e["r"] == e["a"] and e["wa"] == 0)
+    assert 5 < agree < 35 and succ > 0
+    for i in range(300):
+        f = hd.episode("train", 4, i, 160, 8, policy="uniform", failure_only=True)
+        assert not (f["r"] == f["a"] and f["wa"] == 0)
+        matches += int(f["r"] == f["a"])
+        fails += 1
+    assert 0.25 < matches / fails < 0.42
+    bt = hd.episode_batch("train", 0, 0, 4, 160, 8, policy="uniform", failure_only=True)
+    assert bt["tok"].shape == (4, 495) and bt["types"].shape == (4, 2) and bt["nodes"].shape == (4, 6)
+    for bad in (dict(policy="greedy"), dict(edges=40)):
+        try:
+            hd.episode("train", 0, 0, **{"edges": 160, "num_targets": 8, **bad})
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+
+
+def test_hint_tables():
+    """The procedural walkers' tables reproduce the proposal's numbers: the ceilings (50, 50, 50, 75; retries 1/3
+    and 2/3), the slots (75 / 75; disfavorite only 62.5 / 75), no feedback 25 / 43.75, the intended hints' ablation
+    (62.5 / 50, 75 / 25), the optimal policies (24 / 120 over all classes; 3 / 9 over {empty, A, A1}; 4 / 20 with A2)
+    and the ablation ranges (37.5-62.5, 25-75); the record-reachable predictions and the A2 exceptions; collisions,
+    hints naming no child, log(P(B)/2); the whole-path rule."""
+    import itertools
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_pilot as hp
+    E_, A, B, A1, A2, B1, B2 = range(7)
+    tu, td = hd.retry_table("uniform"), hd.retry_table("deterministic")
+    for t in (tu, td):
+        assert np.allclose(t.sum(-1), 1)
+    assert np.allclose(tu[E_, E_], 0.25) and np.allclose(tu[A, A1], [0, 1, 0, 0]) and np.allclose(tu[A, A], [0, 0, .5, .5])
+    assert np.allclose(tu[B1, E_], [.25, .25, .5, 0]) and np.allclose(tu[A2, B], [0, 1, 0, 0])
+    assert np.allclose(td[E_, E_], [1, 0, 0, 0]) and np.allclose(td[E_, A], [0, 0, 1, 0]) and np.allclose(td[A2, E_], [0, 1, 0, 0])
+    assert np.allclose(td[B, B], [1, 0, 0, 0]) and np.allclose(td[B1, A1], [0, 1, 0, 0])
+    pairs = list(itertools.product(range(7), range(7)))
+    for t in (tu, td):
+        const = max(0.25 + 0.75 * t[p][1:].mean() for p in pairs)                 # T = {A2, B1, B2}: one observation or none
+        assert abs(const - 0.5) < 1e-12 and abs((const - 0.25) / 0.75 - 1 / 3) < 1e-12
+        best = max(hd.overall_of(t, p, q) for p in pairs for q in pairs)
+        assert abs(best - 0.75) < 1e-12 and abs((best - 0.25) / 0.75 - 2 / 3) < 1e-12
+    dis_only = lambda t: max(hd.overall_of(t, (E_, a), (E_, b)) for a in range(7) for b in range(7))  # noqa: E731
+    assert abs(dis_only(tu) - 0.625) < 1e-12 and abs(dis_only(td) - 0.75) < 1e-12
+    assert abs(hd.overall_of(td, (E_, E_), (E_, E_)) - 0.25) < 1e-12 and abs(hd.overall_of(tu, (E_, E_), (E_, E_)) - 0.4375) < 1e-12
+    iu, idt = ((A, A1), (E_, A)), ((E_, A1), (E_, A))
+    assert hd.overall_of(tu, *iu) == 0.75 and hd.overall_of(td, *idt) == 0.75
+    assert hd.ablation(tu, iu) == (0.625, 0.5) and hd.ablation(td, idt) == (0.75, 0.25)
+    counts = {(t, k): len(hd.optimal_policies(tab, s)) for t, tab in (("u", tu), ("d", td)) for k, s in hp.REACH.items()}
+    assert counts == {("u", "all"): 24, ("d", "all"): 120, ("u", "empty, A, A1, A2"): 4, ("d", "empty, A, A1, A2"): 20,
+                      ("u", "empty, A, A1"): 3, ("d", "empty, A, A1"): 9}
+    assert hd.optimal_pairs(tu, True, hp.REACH["empty, A, A1"]) == [(A, A1)]
+    for tab, lo, hi in ((tu, 0.375, 0.625), (td, 0.25, 0.75)):
+        ab = [x for p in hd.optimal_policies(tab) for x in hd.ablation(tab, p)]
+        assert abs(min(ab) - lo) < 1e-12 and abs(max(ab) - hi) < 1e-12
+    rr = lambda tab, k: {hd.ablation(tab, p) for p in hd.optimal_policies(tab, hp.REACH[k])}  # noqa: E731
+    assert rr(td, "empty, A, A1") == {(0.75, 0.25)} and rr(tu, "empty, A, A1") == {(0.625, 0.5), (0.625, 0.375)}
+    assert rr(td, "empty, A, A1, A2") == {(0.75, 0.25), (0.75, 0.5), (0.5, 0.5)}
+    assert rr(tu, "empty, A, A1, A2") == rr(tu, "empty, A, A1")
+    assert hd.ablation(td, ((A2, E_), (E_, A))) == (0.5, 0.5) and hd.ablation(td, ((A2, A1), (E_, A))) == (0.75, 0.5)
+    # log(P(B)/2) on a mismatch, whatever the walker does at B
+    mm = hp.target_mask("main", torch.tensor([False]))
+    for t in (tu, td):
+        tt = torch.tensor(t, dtype=torch.float64)
+        for (f, d_), pb in (((E_, A), 1.0), ((E_, E_), 0.5 if t is tu else 0.0)):
+            lp = torch.full((1, 2, 7), -1e9, dtype=torch.float64)
+            lp[0, 0, f], lp[0, 1, d_] = 0.0, 0.0
+            J = float(hp.objective(lp, tt, mm.double()))
+            assert (pb == 0 and J < -100) or abs(J - math.log(pb / 2)) < 1e-9
+    assert hd.acceptable(tu, (A, A1), True) and not hd.acceptable(tu, (E_, A1), True)
+    assert hd.acceptable(tu, (E_, A), False) and hd.acceptable(td, (E_, A1), True) and not hd.acceptable(td, (E_, E_), False)
+
+
+def test_hint_parts():
+    """The pilot's pieces on a tiny walker: the forced record (h1 and h2 don't depend on A1, h3 does; h2 depends on
+    A); A's type on entry 1 only, at h1's RMS; the first merge reproduces C1's forward with E(type) as the key, and
+    the oracle's o' = o + rms(o) unit(k); withheld means unkeyed; the second merge's null entry has value 0 and the
+    attention sums to 1; W_f's scale; the collapse sums to 1 and puts X and outside names in empty; the hint classes;
+    T per arm; no gradient reaches the walker or C1; per_tree on hand-set hints; load_c1's refusals; a deterministic
+    head set learns the acceptable revision on a fixed batch."""
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import retention as rt
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.frozen import rms
+    from looped_lm.extrap.retention_data import FIRST_NODE, collate, lock_sample
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited), \
+            um.patch.object(rt, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        model, t, data, n, _ = load_walker(wd, "cpu")
+        c1 = hp.load_c1(c1p, model, wd, "cpu")
+        iso, Ed, nt = isolation(t), t["edges"], data.num_targets
+        E = hp.name_embeddings(model)
+        assert E.shape == (2048, 32)
+        bt = hd.episode_batch("train", 0, 0, 6, Ed, nt, policy="deterministic", failure_only=True)
+        B = 6
+        # the forced record
+        tr = hp.forced_record(model, bt["tok"], bt["path"], iso, False)
+        assert tr["hs"].shape == (B, 3, 32) and tr["dec"].shape == (B, 3) and torch.allclose(tr["p2"].sum(-1), torch.ones(B))
+        p_other = bt["path"].clone()
+        p_other[:, 1] = bt["nodes"][:, 3]                                       # A2 in place of A1
+        t2 = hp.forced_record(model, bt["tok"], p_other, iso, False)
+        assert torch.allclose(t2["hs"][:, :2], tr["hs"][:, :2]) and not torch.allclose(t2["hs"][:, 2], tr["hs"][:, 2])
+        p_b = bt["path"].clone()
+        p_b[:, 0] = bt["nodes"][:, 1]
+        t3 = hp.forced_record(model, bt["tok"], p_b, iso, False)
+        assert torch.allclose(t3["hs"][:, 0], tr["hs"][:, 0]) and not torch.allclose(t3["hs"][:, 1], tr["hs"][:, 1])
+        k = torch.randn(B, 32)
+        keyed = hp.key_entry1(tr["hs"], k)
+        assert torch.equal(keyed[:, 1:], tr["hs"][:, 1:])
+        assert torch.allclose(rms(keyed[:, 0] - tr["hs"][:, 0]), rms(tr["hs"][:, 0]), rtol=1e-4)
+        # the first merge: C1's forward with E(type) as the key
+        req = hp.requirement(model, c1, bt, n, iso, nt, False)
+        assert req["visited"].all()
+        kt = E[bt["types"][:, 0] - FIRST_NODE]
+        cs = collate([lock_sample("train", 0, i, Ed, nt, stream=hd.REQ_STREAM) for i in range(B)])
+        assert torch.equal(cs["tok"], bt["req_tok"])
+        cs["exits"][:, 0] = bt["types"][:, 0]
+        cs["istar"] = torch.zeros(B, dtype=torch.long)
+        ref = rt.forward(model, c1, cs, n, iso, nt, False)
+        assert torch.allclose(hp.first_merge(c1, req, kt, "c1"), ref["o2"], atol=1e-5)
+        assert torch.allclose(req["o"], ref["o"], atol=1e-6)
+        assert not torch.allclose(hp.first_merge(c1, req, None, "c1"), ref["o2"])
+        o = req["o"]
+        assert torch.allclose(hp.first_merge(c1, req, kt, "oracle"), o + rms(o) * kt / rms(kt))
+        assert torch.equal(hp.first_merge(c1, req, None, "oracle"), o)
+        fe = hp.frozen_features(model, c1, bt, n, iso, nt, False, E, conds=False)
+        fc = hp.frozen_features(model, c1, bt, n, iso, nt, False, E, conds=True)
+        ar = torch.arange(B)
+        for v in hp.VARIANTS:
+            for r in (0, 1):
+                sel = bt["r"] == r
+                assert torch.allclose(fe["o1"][(v, "r")][sel], fc["o1"][(v, r)][sel])
+        for arm in hp.ARMS:
+            o1, hs = hp.headset_input(fe, "c1", arm, "r", "a")
+            assert torch.equal(o1, fe["o1"][("c1", "r" if arm in ("main", "obs_off") else None)])
+            assert torch.equal(hs, fe["rec"]["a" if arm in ("main", "req_off") else None])
+        assert torch.allclose(fe["rec"]["a"], hp.key_entry1(tr["hs"], E[bt["types"][ar, bt["a"]] - FIRST_NODE]))
+        # the second merge
+        torch.manual_seed(0)
+        h = hp.HintHeads(32)
+        assert {nm.split(".")[0] for nm, _ in h.named_parameters()} == {
+            "u_fail", "fb_norm", "fb_q", "fb_k", "fb_v", "null_k", "gate", "w_f", "p_norm", "p_q", "p_k", "empty"}
+        o1, hs = hp.headset_input(fe, "oracle", "main", "r", "a")
+        o2, att = h.merge(o1, hs, return_attn=True)
+        assert att.shape == (B, 2, 5) and torch.allclose(att.sum(-1), torch.ones(B, 2))
+        with torch.no_grad():
+            for m in h.fb_k:
+                m.weight.zero_()
+            f, a_ = h.heads(o1, hs)
+            rec = torch.cat([h.fb_norm(hs), h.u_fail.expand(B, 1, 32)], 1)
+            assert torch.allclose(a_, torch.full_like(a_, 0.2))
+            assert torch.allclose(f[:, :32], h.fb_v[0](rec).sum(1) / 5, atol=1e-6)
+        torch.manual_seed(0)
+        h = hp.HintHeads(32)
+        w = hp.wf_scale(h, o1, hs)
+        assert abs(w["rms_update_after"] - w["rms_o"]) / w["rms_o"] < 1e-3
+        # the collapse and the classes
+        lg = h.logits(o2, E)
+        assert lg.shape == (B, 2, 2049)
+        lp = hp.collapse(lg, bt["nodes"])
+        assert torch.allclose(lp.exp().sum(-1), torch.ones(B, 2), atol=1e-5)
+        z = torch.zeros(B, 2, 2049)
+        z[:, 0, bt["x"] - FIRST_NODE] = 50.0
+        z[ar, 1, bt["nodes"][:, 2] - FIRST_NODE] = 50.0                          # A1 in the disfavorite slot
+        cz = hp.collapse(z, bt["nodes"])
+        assert (cz[:, 0, 0] > -1e-6).all() and (cz[:, 1, 3] > -1e-6).all()
+        cls, et = hp.hint_classes(z, bt["nodes"])
+        assert (cls[:, 0] == 0).all() and (cls[:, 1] == 3).all() and not et.any()
+        z2 = torch.zeros(B, 2, 2049)
+        z2[:, :, -1] = 9.0
+        z2[ar, 1, bt["nodes"][:, 0] - FIRST_NODE] = 20.0
+        cls, et = hp.hint_classes(z2, bt["nodes"])
+        assert (cls[:, 0] == 0).all() and et[:, 0].all() and (cls[:, 1] == 1).all() and not et[:, 1].any()
+        mt = torch.tensor([True, False])
+        assert hp.target_mask("main", mt).tolist() == [[0, 1, 0, 0], [0, 0, 1, 1]]
+        assert all(hp.target_mask(a, mt).tolist() == [[0, 1, 1, 1]] * 2 for a in hp.ARMS[1:])
+        # per_tree: the intended hints of the deterministic walker give 0.75, retries 2/3
+        td = torch.tensor(hd.retry_table("deterministic"))
+        leaf = torch.stack([td[0, 3] if r == a else td[0, 1] for r, a in hp.CONDS])[None]
+        pt = hp.per_tree(leaf)
+        assert abs(float(pt["overall"][0]) - 0.75) < 1e-9 and abs(float(pt["retries"][0]) - 2 / 3) < 1e-9
+        assert float(pt["match"][0]) == 1.0 and float(pt["mismatch"][0]) == 0.5
+        none = torch.stack([td[0, 0]] * 4)[None]
+        assert abs(float(hp.per_tree(none)["overall"][0]) - 0.25) < 1e-9
+        # no gradient reaches the walker or C1; a deterministic head set learns a fixed batch
+        bt = hd.episode_batch("train", 0, 0, 32, Ed, nt, policy="deterministic", failure_only=True)
+        fe = hp.frozen_features(model, c1, bt, n, iso, nt, False, E, conds=False)
+        table = torch.tensor(hd.retry_table("deterministic"), dtype=torch.float32)
+        torch.manual_seed(0)
+        h = hp.HintHeads(32)
+        o1, hs = hp.headset_input(fe, "oracle", "main", "r", "a")
+        hp.wf_scale(h, o1, hs)
+        opt = torch.optim.AdamW(h.parameters(), lr=3e-3)
+        match = bt["r"] == bt["a"]
+        for i in range(200):
+            J = hp.objective(hp.collapse(h.logits(h.merge(o1, hs), E), bt["nodes"]), table, hp.target_mask("main", match))
+            opt.zero_grad()
+            (-J.mean()).backward()
+            opt.step()
+        assert all(p.grad is None for p in list(model.parameters()) + list(c1.parameters()))
+        cls, _ = hp.hint_classes(h.logits(h.merge(o1, hs), E), bt["nodes"])
+        tn = hd.retry_table("deterministic")
+        ok = [hd.acceptable(tn, tuple(c.tolist()), bool(m)) for c, m in zip(cls, match)]
+        assert sum(ok) >= 29, sum(ok)
+        # load_c1's refusals
+        for kw in (dict(arm="oracle"), dict(step=9000), dict(walker=os.path.join(d, "other"))):
+            p = _fake_c1(d, wd, **kw)
+            try:
+                hp.load_c1(p, model, wd, "cpu")
+                raise AssertionError(kw)
+            except ValueError:
+                pass
+
+
+def test_hint_pilot_runs():
+    """Tiny pilot runs (both walkers, every walk counted as visited): the step-0 check with the identity check, the
+    checks, the 8 head sets scored (trained and held-out types), W_f's scale per head set in config.json; an
+    interrupted run resumed matches an uninterrupted one; refusals; the report; compare on hand-set results (the
+    criterion, the controls near 0.50 and above it, C1 against the oracle, held-out types, the identity check, the
+    ablation of a record-reachable policy)."""
+    import contextlib
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_pilot as hp
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        kw = dict(walker=wd, c1=c1p, out_dir=d, steps=4, batch_size=8, check_interval=2, check_trees=8, score_trees=8,
+                  log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2, walker_step=5)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = {p: hp.train(hp.HintConfig(run_name=p, policy=p, **kw)) for p in ("uniform", "deterministic")}
+            first = hp.train(hp.HintConfig(run_name="cut", policy="uniform", **kw), stop_after=2)
+            again = hp.train(hp.HintConfig(run_name="cut", policy="uniform", **kw))
+        assert first == {"interrupted_at": 2}
+        r = res["uniform"]
+        assert set(r["score"]) == set(r["held_out"]) == {f"{v}_{a}" for v in hp.VARIANTS for a in hp.ARMS}
+        assert all(s["case"] in ("pass", "fail") and s["n"] == 8 and "probes" in s for s in r["score"].values())
+        assert {"h1_decodes_A", "h3_decodes_A1", "h2_on_A1", "visit_rate", "c1_readout"} <= set(r["identity"])
+        assert [c["step"] for c in r["checks"]] == [0, 2, 4]
+        with open(os.path.join(d, "uniform", "metrics.jsonl")) as f:
+            rows = [json.loads(line) for line in f]
+        assert "identity" in [x for x in rows if "check" in x][0]
+        with open(os.path.join(d, "uniform", "config.json")) as f:
+            assert len(json.load(f)["wf_scale"]) == 8
+        a = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)["heads"]
+        b = torch.load(os.path.join(d, "uniform", "ckpt_latest.pt"), weights_only=False)["heads"]
+        assert all(torch.allclose(a[k][p], b[k][p]) for k in a for p in a[k])
+        assert again["score"]["c1_main"]["overall"] == r["score"]["c1_main"]["overall"]
+        for bad in (dict(policy="greedy"), dict(c1=""), dict(steps=5), dict(score_seed=hp.EVAL_SEED)):
+            try:
+                hp.HintConfig(**{**kw, "run_name": "x", **bad}).validate()
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hp.main(["--report", os.path.join(d, "uniform"), os.path.join(d, "deterministic")])
+        for want in ("**uniform walker**", "**deterministic walker**", "| oracle_main |", "the identity check",
+                     "controls' overall (prediction: within 0.02 of 0.50)", "C1's merge minus the oracle"):
+            assert want in out.getvalue(), want
+    # compare on hand-set results
+    def fake(seed, main_c1, main_or, ctrl, ho, ident, pol=((0, 3), (0, 1)), fo=0.75, do=0.25):
+        p = {"optimal": {"all": True, "empty, A, A1, A2": True, "empty, A, A1": True}}
+        sc = {}
+        for v in hp.VARIANTS:
+            for arm in hp.ARMS:
+                ov = (main_c1 if v == "c1" else main_or) if arm == "main" else ctrl
+                sc[f"{v}_{arm}"] = {"overall": {"mean": ov}, "case": "pass" if ov >= 0.7 else "fail", "policy": p,
+                                    "fav_off": {"mean": fo}, "dis_off": {"mean": do}}
+        return {"run": f"r{seed}", "policy": "deterministic", "seed": seed, "score": sc,
+                "held_out": {k: {"overall": {"mean": s["overall"]["mean"] + ho}} for k, s in sc.items()},
+                "identity": {"h1_decodes_A": ident, "h3_decodes_A1": ident}}
+    c = hp.compare([fake(0, 0.74, 0.75, 0.5, 0.0, 0.99), fake(1, 0.6, 0.75, 0.51, -0.01, 0.99),
+                    fake(2, 0.74, 0.75, 0.49, 0.0, 0.99)])["deterministic"]
+    assert c["c1_main_passes"] == 2 and c["c1_criterion"] == "holds" and c["oracle_main_passes"] == 3
+    assert c["controls_near_half"] and not c["controls_above_half"] and not c["c1_near_oracle"]
+    assert c["held_out_near"] and c["identity_passes"] and all(x["met"] for x in c["ablation_record_reachable"])
+    c = hp.compare([fake(s, 0.75, 0.75, 0.6, 0.05, 0.9, fo=0.5) for s in range(3)])["deterministic"]
+    assert not c["controls_near_half"] and len(c["controls_above_half"]) == 6 and c["c1_near_oracle"]
+    assert not c["held_out_near"] and not c["identity_passes"] and not any(x["met"] for x in c["ablation_record_reachable"])
 
 
 if __name__ == "__main__":
