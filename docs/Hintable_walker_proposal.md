@@ -44,12 +44,13 @@ The second has two new feedback heads and a gate. Each head can attend to a
 null entry, and training decides how the heads divide the work. Sharing
 weights between the two merges is a separate question, kept for later.
 
-**The records.** The requirement walk uses the stage A walker that C1 was
-trained with, so C1’s frozen merge sees the records it knows. The component
-walk’s record always comes from the hint-trained walker, teacher-forced
-along whichever path was taken, including in the pilot. The pilot and the
-learned-walker stages then differ only in who picks the path and runs the
-retry.
+**The records.** Every record comes from the stage A walker that C1 was
+trained with, teacher-forced along whichever path was taken, whatever
+walker took it. C1’s frozen merge then sees the records it knows, and the
+second merge reads the same kind of record in every stage. The pilot
+therefore needs no trained walker, and it differs from the learned-walker
+stages only in who picks the path and runs the retry. The cost is that in
+those stages the record is not the walking network’s own states.
 
 **Hint semantics.** At each fork, if a child is the favorite, choose it.
 Otherwise choose any child except the disfavorite. If both slots name the
@@ -170,12 +171,26 @@ objective serves named and continuous hints, so their comparison is fair.
 
 ## How to run it
 
-Both learned-walker arms depend on the first two steps, which are gates.
-After them, named and continuous hints run in parallel, each read against
-the gates of the components it uses. A failed gate means a result is not
-interpreted, not that it is not run.
+**Test the feedback head with procedural walkers first.** Invest in a
+learned walker only if the pilot shows that evidence from a failed walk
+improves the retry. Steps 2 and 3 are then gates for both learned-walker
+arms. After them, named and continuous hints run in parallel, each read
+against the gates of the components it uses. A failed gate means a result
+is not interpreted, not that it is not run.
 
-1. **Train the walker.** First teach it to reach any leaf by following
+1. **Pilot with procedural walkers.** Use a uniform walker and a
+   deterministic one that follows a fixed child order; the deterministic
+   walker is the reference for the learned walker, whose greedy choices are
+   deterministic too. Train the second merge with named hints and the
+   objective above. First inject the requirement directly into `o′`, then
+   use the frozen C1 merge. If C1’s merge falls short of the injected
+   requirement, retrain the first merge with held-out types. Any name that
+   is never a child (X, or a name outside the tree) acts as empty, so each
+   slot collapses to seven classes and the sum over hints is exact over 49
+   pairs. If the pilot fails, read the probes on `o″` before deciding. If
+   `o″` encodes the match and the identities of A and A₁, the failure lies
+   in naming, and the continuous arm may still justify a learned walker.
+2. **Train the walker.** First teach it to reach any leaf by following
    edges from an arbitrary internal node in a forest. Then add the two hint
    slots, each naming one node or empty, with the semantics above. Include
    three-way forks, to separate favoring one child from excluding another,
@@ -201,21 +216,10 @@ interpreted, not that it is not run.
      favorite at its own node;
    - stability: the greedy choice is unchanged when a hint names a
      non-child.
-2. **Retry with hints supplied by hand.** Freeze the walker and give it the
+3. **Retry with hints supplied by hand.** Freeze the walker and give it the
    intended hints from the table. It must make the acceptable revision in at
    least 0.98 of failures. This shows the frozen walker can carry out the
    revision before any failure of the feedback is interpreted.
-3. **Pilot with algorithmic walkers.** Use a uniform walker and a
-   deterministic one that follows a fixed child order; the deterministic
-   walker is the reference for the learned walker, whose greedy choices are
-   deterministic too. Train the second merge with named hints and the
-   objective above. First inject the requirement directly into `o′`, then
-   use the frozen C1 merge. If C1’s merge falls short of the injected
-   requirement, retrain the first merge with held-out types. Any name that
-   is never a child (X, or a name outside the tree) acts as empty, so each
-   slot collapses to seven classes and the sum over hints is exact over 49
-   pairs. The pilot is the reference for named hints. It does not gate the
-   continuous arm.
 4. **Learned named hints.** Keep the walker frozen and train the second
    merge and the projections. Greedy stability does not make the walker’s
    distributions match, so the sum over 49 pairs is exact only if the
@@ -233,11 +237,11 @@ interpreted, not that it is not run.
 
 | Stage | Prediction |
 |---|---|
-| Walker gate | Pass; stability is the least certain part |
-| Retry with hints supplied by hand | Pass |
-| Pilot, either algorithmic walker | Pass; report which optimal policy the head learned |
+| Pilot, either procedural walker | Pass; report which optimal policy the head learned |
 | C1’s merge on absent names | Within 0.02 of the injected requirement |
 | Held-out types | Within 0.02 of trained types |
+| Walker gate | Pass; stability is the least certain part |
+| Retry with hints supplied by hand | Pass |
 | Learned named hints, with the mapping | Probably pass, if the walker passed the stability gate |
 | Learned named hints, unassisted | Reported only |
 | Continuous hints | Genuinely uncertain |
