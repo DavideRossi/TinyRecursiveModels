@@ -198,8 +198,8 @@ extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-l
 extrap/hint_data.py     the hintable walker's pilot, the episodes: C1's requirement sample, the two-level tree in stage C's prompt shape, the types, the latents; the procedural walkers' retry tables and the enumerations of optimal policies
 extrap/hint_pilot.py    the hintable walker's pilot: the frozen walker teacher-forced along the first path, C1's frozen merge (or the oracle), the second merge with two heads and null entries, the two hint projections over all names plus empty, the 49-pair objective; 8 head sets per (walker, seed); the score, the causal check, ablation, the learned policy, probes, the report: python -m looped_lm.extrap.hint_pilot
 extrap/hint_forest.py   the hintable walker, steps 2 and 3, the data: forests in stage C's prompt shape (160 edges, 8 listed leaves, branching 2–3, depth up to 3), 4 starts × 4 hint variants per prompt, the hint table, the eligible-set rule, the reference variants, the query mask (each query sees the prompt and itself), the pilot's trees in the walker's format
-extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term; the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
-extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
+extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term (--cons_weight) and the commitment term (--commit_weight, the entropy over the eligible set); the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
+extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training; run at the end of each hint_walker job, or alone): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -6346,6 +6346,47 @@ below 0.7, short of the first reading's 0.8, yet stability rises steeply with th
 0.5–0.6, 0.998–1.000 at ≥ 0.99), not flips spread across confident forks. **A flaw in the rule:** it had
 no case for the gap between its two readings.
 
+### Three arms: a commitment term, a stronger consistency term, both (planned)
+
+Steps 2 and 3 rerun from the same `blrA` checkpoints with the same seeds (the same forests in the same
+order and the same empty-token row: the arms differ only in the loss), a fixed 10,000 steps, everything
+else as above; the gate and step 3 unchanged, read on the final checkpoint; the margin check
+(`hint_margin`) run on each final checkpoint at the end of the same job (`margins.json`).
+
+| arm | consistency weight | commitment weight | runs |
+|---|---|---|---|
+| commit | 1 | 0.1 | `blrW_commit_s{0,1,2}` |
+| consist | 5 | 0 | `blrW_consist_s{0,1,2}` |
+| both | 5 | 0.1 | `blrW_both_s{0,1,2}` |
+
+**The commitment term:** the entropy of the walker's distribution renormalized over the eligible set,
+at the eligible-set loss's positions (the original queries, teacher-forced) with two or more eligible
+children, averaged over those positions. Elsewhere the entropy is 0 by definition (a leaf, or one
+eligible child); those positions are 92% of the eligible loss's (788 of 10,240 on a batch of 256
+forests have two or more), and averaging over them would cut the weight to about 0.008 in effect.
+
+**Predictions,** set before results:
+- both passes the stability cell in ≥ 2 of 3 seeds, with s2 the likeliest miss;
+- commit alone raises stability on s0 and s1 to about 0.98 at most (if it removed every flip below
+  0.7, s0 would reach 0.981 and s1 0.984), and leaves s2 below 0.98;
+- consist alone helps s2 more than commit does;
+- the three-way eligibility cell, which neither change targets, stays the likeliest miss on s0 and s1.
+
+**Commands** (nine jobs; the step costs as before, so no bench):
+
+```bash
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrW_commit_s$s --time=02:00:00 slurm/extrap.sbatch hint_walker \
+        --init checkpoints/extrap/blrA_s$s --seed $s --run_name blrW_commit_s$s --commit_weight 0.1
+    sbatch -p "${PART:-l40s}" -J extrap_blrW_consist_s$s --time=02:00:00 slurm/extrap.sbatch hint_walker \
+        --init checkpoints/extrap/blrA_s$s --seed $s --run_name blrW_consist_s$s --cons_weight 5
+    sbatch -p "${PART:-l40s}" -J extrap_blrW_both_s$s --time=02:00:00 slurm/extrap.sbatch hint_walker \
+        --init checkpoints/extrap/blrA_s$s --seed $s --run_name blrW_both_s$s --cons_weight 5 --commit_weight 0.1
+done
+python -m looped_lm.extrap.hint_walker --report checkpoints/extrap/blrW_*
+python -m looped_lm.extrap.hint_margin --report checkpoints/extrap/blrW_*
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -6968,3 +7009,7 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     one-child row, the fraction of flips below 0.7 on hand rows; step 3's per-tree rows with oracle
     walkers (all kept) and with walkers failing at X or at A; a tiny run evaluated, stability and keep
     equal to result.json's; refusals (no checkpoint, a checkpoint short of the final step); the report.
+  - the arms: the commitment term by hand (the entropy renormalized over the eligible set, at positions
+    with two or more eligible children), it trains down on a fixed batch; the arm labels; a tiny run of
+    the both arm records its weights, logs the entropy, writes margins.json; the report by arm; negative
+    weights refused.

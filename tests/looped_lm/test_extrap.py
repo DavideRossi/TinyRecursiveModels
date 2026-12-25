@@ -5728,6 +5728,16 @@ def test_hint_walker_parts():
                         ids = [int(v) - 11 for v in el[b, q, k] if v >= 0]
                         man.append(-torch.logsumexp(lp[b, q, k, ids], 0))
         assert torch.allclose(le, torch.stack(man).mean(), atol=1e-5) and info["n_cons"] == int((bt["ref"] >= 0).sum())
+        ents = []
+        for b in range(2):
+            for q in range(16):
+                for k in range(n):
+                    ids = [int(v) - 11 for v in el[b, q, k] if v >= 0]
+                    if bt["orig"][b, q] and len(ids) >= 2:
+                        pq = lp[b, q, k, ids].softmax(0)
+                        ents.append(-(pq * pq.log()).sum())
+        assert info["n_commit"] == len(ents) > 0 and torch.allclose(info["entropy"], torch.stack(ents).mean(), atol=1e-5)
+        assert info["entropy"].requires_grad
         same = dict(bt, tok=bt["tok"].clone())
         for q in range(16):
             p = int(bt["qpos"][0, q])
@@ -5835,9 +5845,12 @@ def test_hint_walker_runs():
         b = torch.load(os.path.join(d, "hw", "ckpt_latest.pt"), weights_only=False)["model"]
         assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
         for want in ("| held-out forests |", "| the pilot's trees |", "step 3: the deterministic column",
-                     "**The gate** passes in", "**Step 3, the deterministic column**"):
+                     "**main, the gate** passes in", "**main, step 3, the deterministic column**",
+                     "| main | s0 |"):
             assert want in out.getvalue(), want
-        for bad in (dict(init=""), dict(steps=5), dict(score_seed=hw.EVAL_SEED)):
+        assert os.path.exists(os.path.join(d, "hw", "margins.json"))
+        for bad in (dict(init=""), dict(steps=5), dict(score_seed=hw.EVAL_SEED), dict(commit_weight=-0.1),
+                    dict(cons_weight=-1.0)):
             try:
                 hw.WalkerConfig(**{**kw, "run_name": "x", **bad}).validate()
                 raise AssertionError(bad)
@@ -5955,6 +5968,42 @@ def test_hint_margin():
                 raise AssertionError(bad)
             except (ValueError, FileNotFoundError):
                 pass
+
+
+def test_hint_walker_arms():
+    """The arms (consistency weight 1 or 5, commitment weight 0 or 0.1): the labels; a commitment step lowers the
+    eligible-set entropy of a fixed batch; a tiny run of the both arm records its weights, writes margins.json, and
+    the report puts the arms side by side."""
+    import contextlib
+    import io
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_walker as hw
+    assert [hw.arm({"cons_weight": c, "commit_weight": m}) for c, m in ((1.0, 0.0), (1.0, 0.1), (5.0, 0.0), (5.0, 0.1))] == \
+        ["main", "commit", "consist", "both"] and hw.arm({}) == "main" and hw.arm({"cons_weight": 2.0}).startswith("consistency")
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        torch.manual_seed(0)
+        model, t, data, n, _ = hw.build_model(wd, "cpu", 0, 5)
+        bt = hf.forest_batch("train", 0, 0, 4, t["edges"], data.num_targets, n)
+        opt = torch.optim.SGD(model.parameters(), lr=0.5)
+        e0 = float(hw.losses(model, bt, n, True, False)[2]["entropy"])
+        for _ in range(5):
+            opt.zero_grad()
+            hw.losses(model, bt, n, True, False)[2]["entropy"].backward()
+            opt.step()
+        assert float(hw.losses(model, bt, n, True, False)[2]["entropy"]) < e0
+        kw = dict(init=wd, out_dir=d, steps=2, batch_size=2, check_interval=2, check_forests=3, score_forests=4,
+                  pilot_trees=4, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(run_name="m", **kw))
+            r = hw.train(hw.WalkerConfig(run_name="b", cons_weight=5.0, commit_weight=0.1, **kw))
+            rep = hw.report([os.path.join(d, "m"), os.path.join(d, "b")])
+        assert r["cons_weight"] == 5.0 and r["commit_weight"] == 0.1 and os.path.exists(os.path.join(d, "b", "margins.json"))
+        with open(os.path.join(d, "b", "metrics.jsonl")) as f:
+            assert any("train/entropy" in json.loads(line) for line in f)
+        assert set(rep) == {"main", "both"} and "| both | s0 |" in out.getvalue() and "(both: consistency weight 5" in out.getvalue()
 
 
 if __name__ == "__main__":

@@ -77,6 +77,7 @@ class WalkerConfig:
     beta2: float = 0.95
     grad_clip: float = 1.0
     cons_weight: float = 1.0
+    commit_weight: float = 0.0
     check_interval: int = 500
     check_forests: int = 500
     score_forests: int = 2000
@@ -89,6 +90,7 @@ class WalkerConfig:
     device: str = "cuda"
     bench_steps: int = 0
     eval_bs: int = 64
+    margins: int = 1
 
     @property
     def run_dir(self) -> str:
@@ -99,6 +101,8 @@ class WalkerConfig:
             raise ValueError("--init is required")
         if not self.run_name and not self.bench_steps:
             raise ValueError("--run_name is required")
+        if self.cons_weight < 0 or self.commit_weight < 0:
+            raise ValueError("cons_weight and commit_weight must be >= 0")
         if self.score_seed == EVAL_SEED:
             raise ValueError(f"score_seed and the checks' seed {EVAL_SEED} must differ")
         if self.steps < 1 or self.check_interval < 1 or self.steps % self.check_interval:
@@ -150,12 +154,22 @@ def run_queries(model, tok: torch.Tensor, qpos: torch.Tensor, n: int, isolate_ta
 
 
 def losses(model, bt: dict, n: int, isolate_targets: bool, amp: bool) -> tuple:
-    """(eligible-set loss, consistency term, {the number of consistency terms}) for a training batch."""
+    """(eligible-set loss, consistency term, {the number of consistency terms, the commitment term, the number of
+    its forks}) for a training batch. The commitment term: the entropy of the walker's distribution renormalized
+    over the eligible set, averaged over the eligible loss's positions with two or more eligible children."""
     lp = run_queries(model, bt["tok"], bt["qpos"][0], n, isolate_targets, amp, bt["teacher"])
     el = bt["elig"]
-    g = lp.gather(-1, widx(el).clamp(min=0)).masked_fill(el < 0, float("-inf")).logsumexp(-1)    # [B, Q, n]
+    ge = lp.gather(-1, widx(el).clamp(min=0)).masked_fill(el < 0, float("-inf"))                 # [B, Q, n, 3]
+    g = ge.logsumexp(-1)                                                                           # [B, Q, n]
     m = bt["orig"][:, :, None] & (el[..., 0] >= 0)
     l_el = -g[m].mean()
+    multi = m & ((el >= 0).sum(-1) >= 2)
+    if bool(multi.any()):
+        ok = el[multi] >= 0
+        lq = ge[multi].log_softmax(-1).masked_fill(~ok, 0.0)
+        ent = -(lq.exp().masked_fill(~ok, 0.0) * lq).sum(-1).mean()
+    else:
+        ent = lp.sum() * 0.0
     rm = bt["ref"] >= 0
     if bool(rm.any()):
         b, q, k = rm.nonzero(as_tuple=True)
@@ -163,7 +177,7 @@ def losses(model, bt: dict, n: int, isolate_targets: bool, amp: bool) -> tuple:
         cons = (lr.exp() * (lr - lo)).sum(-1).mean()
     else:
         cons = lp.sum() * 0.0
-    return l_el, cons, {"n_cons": int(rm.sum())}
+    return l_el, cons, {"n_cons": int(rm.sum()), "entropy": ent, "n_commit": int(multi.sum())}
 
 
 # ---------------------------------------------------------------- the gate
@@ -419,6 +433,8 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
     result_path = os.path.join(cfg.run_dir, "result.json")
     if not bench and os.path.exists(result_path):
         print(f"{cfg.run_dir}: done ({result_path})", flush=True)
+        if cfg.margins:
+            _margins(cfg)
         with open(result_path) as f:
             return json.load(f)
     device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
@@ -463,7 +479,7 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
                         num_workers=cfg.num_workers, pin_memory=device.type == "cuda",
                         prefetch_factor=4 if cfg.num_workers > 0 else None)
     it = iter(loader)
-    acc = {"el": [], "cons": []}
+    acc = {"el": [], "cons": [], "ent": []}
     times = []
     model.train()
     total = cfg.bench_steps if bench else cfg.steps
@@ -472,8 +488,8 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
         bt = {k: v.to(device, non_blocking=True) for k, v in next(it).items()}
         for g in opt.param_groups:
             g["lr"] = lr_at(step, cfg)
-        l_el, cons, _ = losses(model, bt, n, iso, amp)
-        loss = l_el + cfg.cons_weight * cons
+        l_el, cons, info = losses(model, bt, n, iso, amp)
+        loss = l_el + cfg.cons_weight * cons + cfg.commit_weight * info["entropy"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -481,6 +497,7 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
         step += 1
         acc["el"].append(l_el.item())
         acc["cons"].append(cons.item())
+        acc["ent"].append(info["entropy"].item())
         if device.type == "cuda":
             torch.cuda.synchronize()
         times.append(time.time() - t0)
@@ -488,8 +505,9 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
             continue
         if step % cfg.log_interval == 0:
             log({"step": step, "train/eligible": statistics.mean(acc["el"]), "train/consistency": statistics.mean(acc["cons"]),
+                 "train/entropy": statistics.mean(acc["ent"]),
                  "lr": lr_at(step - 1, cfg), "time/step_ms": 1000 * statistics.median(times)})
-            acc, times = {"el": [], "cons": []}, []
+            acc, times = {"el": [], "cons": [], "ent": []}, []
         if step % cfg.check_interval == 0:
             model.eval()
             c = forest_gate(model, EVAL_SEED, cfg.check_forests, edges, nt, n, iso, amp, cfg.eval_bs, device)
@@ -512,6 +530,7 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
     model.eval()
     trees = hd.episode_set(cfg.pilot_seed, cfg.pilot_trees, edges, nt, "deterministic")
     res = {"run": cfg.run_name, "seed": cfg.seed, "init": cfg.init, "walker_step": wstep, "status": "completed",
+           "cons_weight": cfg.cons_weight, "commit_weight": cfg.commit_weight,
            "end_step": step, "num_params": model.num_params(), "n_max": n,
            "gate_forests": forest_gate(model, cfg.score_seed, cfg.score_forests, edges, nt, n, iso, amp, cfg.eval_bs, device),
            "gate_pilot": pilot_gate(model, trees, cfg.pilot_seed, n, iso, amp, cfg.eval_bs, device),
@@ -522,7 +541,15 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
     with open(result_path, "w") as f:
         json.dump(res, f, indent=1)
     print_run(res)
+    if cfg.margins:
+        _margins(cfg)
     return res
+
+
+def _margins(cfg: WalkerConfig) -> None:
+    """The margin check (hint_margin.py) on the final checkpoint: margins.json."""
+    from .hint_margin import evaluate
+    evaluate(cfg.run_dir, cfg.device, cfg.eval_bs)
 
 
 # ---------------------------------------------------------------- the report
@@ -532,8 +559,16 @@ def _split_line(s: dict) -> str:
                      f"{_f(v['outside_mean'])}, hist {v['hist']}" for k, v in s.items()) or "–"
 
 
+def arm(r: dict) -> str:
+    """The arm by its weights (runs before the arms carry neither: consistency 1, no commitment)."""
+    cw, mw = r.get("cons_weight", 1.0), r.get("commit_weight", 0.0)
+    return {(1.0, 0.0): "main", (1.0, 0.1): "commit", (5.0, 0.0): "consist", (5.0, 0.1): "both"}.get(
+        (cw, mw), f"consistency {cw:g}, commitment {mw:g}")
+
+
 def print_run(r: dict) -> None:
-    print(f"\n{r['run']}: seed {r['seed']}, {r['end_step']} steps, from {r['init']} (step {r['walker_step']}). "
+    print(f"\n{r['run']} ({arm(r)}: consistency weight {r.get('cons_weight', 1.0):g}, commitment weight "
+          f"{r.get('commit_weight', 0.0):g}): seed {r['seed']}, {r['end_step']} steps, from {r['init']} (step {r['walker_step']}). "
           f"The gate {'passes' if r['gate_passes'] else 'fails'}; step 3 "
           f"{'passes' if r['retry']['passes'] else 'fails'}.")
     print("| set | valid walks | eligible: all / three-way / favorite at its own node | stability: all / in-tree / "
@@ -559,6 +594,9 @@ def print_run(r: dict) -> None:
           f"{_f(t['overall_uniform'])}")
 
 
+ARMS = ("main", "commit", "consist", "both")
+
+
 def report(run_dirs: list) -> dict:
     runs = []
     for d in run_dirs:
@@ -568,22 +606,37 @@ def report(run_dirs: list) -> dict:
             continue
         with open(p) as f:
             runs.append(json.load(f))
-    for r in sorted(runs, key=lambda r: r["seed"]):
-        print_run(r)
-    gate = sum(r["gate_passes"] for r in runs)
-    step3 = sum(r["retry"]["passes"] for r in runs)
-    weakest = {}
+    order = lambda r: (ARMS.index(arm(r)) if arm(r) in ARMS else len(ARMS), arm(r), r["seed"])  # noqa: E731
+    runs.sort(key=order)
     for r in runs:
-        for key in ("gate_forests", "gate_pilot"):
-            for k, v in r[key]["cells"].items():
-                weakest.setdefault(k, []).append(v)
-    out = {"runs": len(runs), "gate": gate, "step3": step3,
-           "cells_min": {k: min((x for x in v if x is not None), default=None) for k, v in weakest.items()}}
-    print(f"\n**The gate** passes in {gate} of {len(runs)} (prediction: 3 of 3, stability the least certain): "
-          + ", ".join(f"{k} lowest {_f(v)}" for k, v in out["cells_min"].items()))
-    print(f"**Step 3, the deterministic column** ≥ 0.98 in {step3} of {len(runs)} (prediction: 3 of 3): "
-          + " / ".join(_f(r["retry"]["deterministic"]) for r in sorted(runs, key=lambda r: r["seed"]))
-          + "; the uniform column " + " / ".join(_f(r["retry"]["uniform"]) for r in sorted(runs, key=lambda r: r["seed"])))
+        print_run(r)
+    out = {}
+    print("\n| arm | seed | valid walks | eligible: all / three-way / own node | stability: forests / pilot's trees | "
+          "step 3, deterministic / uniform | gate |")
+    print("|---|---|---|---|---|---|---|")
+    for r in runs:
+        g, gp, t = r["gate_forests"], r["gate_pilot"], r["retry"]
+        print(f"| {arm(r)} | s{r['seed']} | {_f(min(g['valid'], gp['valid']))} | {_f(g['eligible'])} / "
+              f"{_f(g['eligible_three_way'])} / {_f(g['eligible_favorite_at_own_node'])} | {_f(g['stable'])} / "
+              f"{_f(gp['stable'])} | {_f(t['deterministic'])} / {_f(t['uniform'])} | {'passes' if r['gate_passes'] else 'fails'} |")
+    for a in dict.fromkeys(arm(r) for r in runs):
+        rs = [r for r in runs if arm(r) == a]
+        weakest = {}
+        for r in rs:
+            for key in ("gate_forests", "gate_pilot"):
+                for k, v in r[key]["cells"].items():
+                    weakest.setdefault(k, []).append(v)
+        stab = sum(all(r[k]["cells"]["stability"] is not None and r[k]["cells"]["stability"] >= LINE - 1e-9
+                       for k in ("gate_forests", "gate_pilot")) for r in rs)
+        o = {"runs": len(rs), "gate": sum(r["gate_passes"] for r in rs), "step3": sum(r["retry"]["passes"] for r in rs),
+             "stability_passes": stab,
+             "cells_min": {k: min((x for x in v if x is not None), default=None) for k, v in weakest.items()}}
+        out[a] = o
+        print(f"\n**{a}, the gate** passes in {o['gate']} of {len(rs)}; the stability cell (both sets) in {stab} of "
+              f"{len(rs)}; " + ", ".join(f"{k} lowest {_f(v)}" for k, v in o["cells_min"].items()))
+        print(f"**{a}, step 3, the deterministic column** ≥ 0.98 in {o['step3']} of {len(rs)}: "
+              + " / ".join(_f(r["retry"]["deterministic"]) for r in rs)
+              + "; the uniform column " + " / ".join(_f(r["retry"]["uniform"]) for r in rs))
     return out
 
 

@@ -182,14 +182,16 @@ def report(run_dirs: list) -> list:
             continue
         with open(p) as f:
             runs.append(json.load(f))
-    runs.sort(key=lambda r: r["seed"])
+    runs.sort(key=lambda r: r["run"])
     for r in runs:
         print_run(r)
     if runs:
         print(f"\n**The readings' line** (≥ {READ_LINE} of flips at top share < {LOW}: a margin problem), the "
-              "fraction per seed: forests " + " / ".join(_f(r["forests"]["fails_low_frac"]) for r in runs)
-              + "; the pilot's trees " + " / ".join(_f(r["pilot"]["fails_low_frac"]) for r in runs)
-              + "; step 3's keep failures " + " / ".join(_f(r["keep"]["fails_low_frac"]) for r in runs))
+              "fraction (forests / the pilot's trees / step 3's keep failures) and stability (forests / the pilot's "
+              "trees):")
+        for r in runs:
+            print(f"- {r['run']}: {_f(r['forests']['fails_low_frac'])} / {_f(r['pilot']['fails_low_frac'])} / "
+                  f"{_f(r['keep']['fails_low_frac'])}; stability {_f(r['forests']['rate'])} / {_f(r['pilot']['rate'])}")
     return runs
 
 
