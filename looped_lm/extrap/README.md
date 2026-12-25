@@ -6346,7 +6346,7 @@ below 0.7, short of the first reading's 0.8, yet stability rises steeply with th
 0.5–0.6, 0.998–1.000 at ≥ 0.99), not flips spread across confident forks. **A flaw in the rule:** it had
 no case for the gap between its two readings.
 
-### Three arms: a commitment term, a stronger consistency term, both (planned)
+### Three arms: a commitment term, a stronger consistency term, both (no arm passes the gate on any seed)
 
 Steps 2 and 3 rerun from the same `blrA` checkpoints with the same seeds (the same forests in the same
 order and the same empty-token row: the arms differ only in the loss), a fixed 10,000 steps, everything
@@ -6386,6 +6386,58 @@ done
 python -m looped_lm.extrap.hint_walker --report checkpoints/extrap/blrW_*
 python -m looped_lm.extrap.hint_margin --report checkpoints/extrap/blrW_*
 ```
+
+**Result.** All nine jobs completed their 10,000 steps, the margin check at the end of each. As
+produced (`hint_walker --report`, `main` the first runs):
+
+| arm | seed | valid walks | eligible: all / three-way / own node | stability: forests / pilot's trees | step 3, deterministic / uniform |
+|---|---|---|---|---|---|
+| main | s0 | 0.989 | 0.986 / 0.970 / 0.986 | 0.946 / 0.950 | 0.976 / 0.993 |
+| main | s1 | 0.992 | 0.986 / 0.978 / 0.991 | 0.948 / 0.949 | 0.966 / 0.981 |
+| main | s2 | 0.993 | 0.957 / 0.950 / 0.990 | 0.876 / 0.889 | 0.909 / 0.958 |
+| commit | s0 | 0.991 | 0.974 / 0.964 / 0.987 | 0.936 / 0.944 | 0.927 / 0.943 |
+| commit | s1 | 0.988 | 0.977 / 0.960 / 0.989 | 0.959 / 0.968 | 0.969 / 0.974 |
+| commit | s2 | 0.994 | 0.971 / 0.956 / 0.985 | 0.938 / 0.953 | 0.955 / 0.967 |
+| consist | s0 | 0.972 | 0.894 / 0.897 / 0.943 | 0.941 / 0.946 | 0.561 / 0.581 |
+| consist | s1 | 0.986 | 0.884 / 0.872 / 0.948 | 0.926 / 0.938 | 0.641 / 0.654 |
+| consist | s2 | 0.979 | 0.876 / 0.856 / 0.948 | 0.925 / 0.931 | 0.662 / 0.683 |
+| both | s0 | 0.982 | 0.874 / 0.873 / 0.948 | 0.933 / 0.940 | 0.550 / 0.561 |
+| both | s1 | 0.976 | 0.880 / 0.866 / 0.962 | 0.925 / 0.936 | 0.603 / 0.619 |
+| both | s2 | 0.984 | 0.871 / 0.863 / 0.951 | 0.938 / 0.949 | 0.590 / 0.595 |
+
+No arm passes the gate on any seed; the stability cell passes in 0 of 9.
+
+- **The margin check** (the fraction of flips below 0.7: forests / the pilot's trees / step 3's keep
+  failures): commit 0.30 / 0.37 / 0.24, 0.29 / 0.28 / 0.33, 0.18 / 0.26 / 0.22; consist 0.54 / 0.66 /
+  0.16, 0.59 / 0.66 / 0.26, 0.62 / 0.65 / 0.29; both 0.48 / 0.53 / 0.14, 0.53 / 0.58 / 0.22, 0.43 /
+  0.44 / 0.12. Under commit the mean top share among eligible children (empty hints) rose from
+  0.85–0.89 to 0.96–0.98, more than half the stability forks at ≥ 0.99 (3,494 / 3,904 / 3,801), and the
+  flips there and at 0.9–0.99 are 116 / 78 / 165 (of 432 / 274 / 416).
+- **Eligible by fork tag** (forests): consist and both: favorite applies 0.67–0.70 (consist s0 0.899),
+  disfavorite applies 0.83–0.87, a collision on a child 0.42–0.68; non-child hints only and nothing
+  0.97–0.99. Main: favorite applies 0.90–0.97, disfavorite applies 0.98–1.00.
+- **Step 3's keep failures, where they left X → A → A₂** (at X / at A): main 99 / 6, 95 / 16, 291 / 71;
+  commit 68 / 86, 32 / 18, 67 / 54; consist 123 / 821, 122 / 620, 159 / 584; both 103 / 757, 156 / 673,
+  121 / 717. Commit s0's step 3 fell from 0.976 to 0.927 (keep failures at A 6 → 86; the uniform column
+  0.993 → 0.943).
+- **The final training loss on the eligible set:** main 0.010–0.021, commit 0.017–0.018, consist
+  0.047–0.052, both 0.065–0.075.
+
+**The predictions:**
+
+| | Prediction | Result |
+|---|---|---|
+| both | Passes the stability cell in ≥ 2 of 3, s2 the likeliest miss | **Missed:** 0 of 3 (0.925–0.938 on the forests) |
+| commit | Raises s0 and s1 to about 0.98 at most; s2 below 0.98 | **Partly met:** s0 fell (0.946 → 0.936); s1 rose to 0.959, within the bound; s2 below (0.938) |
+| consist | Helps s2 more than commit | **Missed:** s2 0.925 / 0.931 under consist, 0.938 / 0.953 under commit (main 0.876 / 0.889) |
+| three-way eligibility | Stays the likeliest miss on s0 and s1 | **Mixed:** it was never the lowest cell in main (stability was); under commit stability stays the lowest on both (s1 0.959 against 0.960); three-way is the lowest in consist s1, both s0, both s1; consist s0's lowest is eligible at all forks (0.894 against 0.897). Below 0.98 in every run |
+
+**Readings:**
+- **Under commit, flips moved to confident forks,** so the instability is mainly hints pushing the
+  walker, not the margin.
+- **Untested: why a consistency weight of 5 breaks the hints that should act.** At X the KL penalizes
+  any effect of A₁ (not X's child); at A the same token must act. At weight 5, ignoring the hint tokens
+  is cheaper than making their effect depend on the current node.
 
 ## Open directions
 
