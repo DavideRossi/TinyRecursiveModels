@@ -197,6 +197,8 @@ extrap/lock_keys.py     stage E3's key check (no training): K1–K4's cosine sim
 extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-layer models trained with cross-entropy over all 2,048 node names, decoded over all of them (off-list a failure); the exit mass, accuracy within the four exits and over the vocabulary, the sweep with off-list predictions invalid, the mechanism's z-scores and decomposition at every check (every 100 steps to 2,000, every 500 after) and at the end, the report per attention type; --layers 2 --early_checks 10,25,50 (stage E3): the two-layer block at D, the probe on x₁, per-layer gradients at each check, the swap test with exact donors, the comparison with E2 (--baseline); --context full (stage E4): the block also over the prompt's iteration-1 states, layer 1's and layer 2's mass on the prompt and on the exits' tokens there, the feedback head's mass on the keyed step by key, the comparison with E3; --head_start 1 (stage E5): ln(508/13) added to layer 1's logit for O, faded from step 500 to 0 at 1,000, a step-0 check and the checks through 1,000 scored with and without it, the reading: python -m looped_lm.extrap.lock_open
 extrap/hint_data.py     the hintable walker's pilot, the episodes: C1's requirement sample, the two-level tree in stage C's prompt shape, the types, the latents; the procedural walkers' retry tables and the enumerations of optimal policies
 extrap/hint_pilot.py    the hintable walker's pilot: the frozen walker teacher-forced along the first path, C1's frozen merge (or the oracle), the second merge with two heads and null entries, the two hint projections over all names plus empty, the 49-pair objective; 8 head sets per (walker, seed); the score, the causal check, ablation, the learned policy, probes, the report: python -m looped_lm.extrap.hint_pilot
+extrap/hint_forest.py   the hintable walker, steps 2 and 3, the data: forests in stage C's prompt shape (160 edges, 8 listed leaves, branching 2–3, depth up to 3), 4 starts × 4 hint variants per prompt, the hint table, the eligible-set rule, the reference variants, the query mask (each query sees the prompt and itself), the pilot's trees in the walker's format
+extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term; the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -6084,6 +6086,133 @@ from the learned walker's greedy retry, not its soft probabilities. Its training
 eligible children, not how that mass is split among them, and a near-even split would make the
 objective behave like the uniform walker's. Step 5 is unchanged.
 
+## Hintable walker, steps 2 and 3: the learned walker and the retry with hand-supplied hints (planned)
+
+`docs/Hintable_walker_proposal.md`, steps 2 and 3, is the reference. This section records how they are
+built, the decisions and the predictions set before results. Code: `hint_forest.py` (the forests, the
+hint semantics, the query mask, the pilot's trees in the walker's format), `hint_walker.py` (the model,
+training, the gate, the retry, the report).
+
+**Fixed interfaces.** Every record still comes from the frozen stage A walker (`blrA_s`), teacher-forced.
+The hints are two tokens in the query before "?", "Q: s f d ?" (f the favorite, d the disfavorite), each
+a node name or a learned empty token; continuous hints (step 5) later replace those two embeddings.
+Leaves have self-loops; the walk halts by fixed point; hints don't apply at a leaf.
+
+**The model.** For seed s, a copy of `blrA_s` at its gated step (the same LoopedLM: prelude 1, core 2,
+coda 1, width 256, frozen context, the hard handoff, the head tied to the embedding), all of it trained.
+- **The empty token:** one new token (id 2070, vocabulary 2,071), its row a random draw at the RMS of
+  the node-name rows; never decoded (the walk's outputs stay the 2,048 names and ⊥). "try" stays,
+  unused. 4,857,856 parameters (`blrA_s`'s 4,857,600 plus the row).
+- **Stage A's convention:** iteration k decodes the current node a_{k−1}. Iteration 1 copies the start s
+  from the query; iteration k ≥ 2, handed E(a_{k−2}), decodes the next node, so every decision, the first
+  included, is made by an iteration handed the fork's node. A walk from s at depth h halts by iteration
+  h + 2 (the leaf decoded twice); n = 10 iterations, as stage A's n_max.
+- **The query mask:** stage A's mask lets a query attend causally to the queries before it. Here each
+  query attends to the prompt (the edges and the target list, isolated as in stage A) and to its own
+  tokens only, so every query behaves like the pilot's single query 0, and several share a prompt pass.
+
+**The forests** (stage C's shape: 160 edges, 8 listed targets, `⊥ > ⊥`):
+- **Trees:** every internal node has 2 or 3 children (never 1: a disfavorite naming an only child would
+  leave nothing eligible); below the root a child is internal with probability 0.6 up to tree depth 3,
+  else a leaf. Every leaf has a self-loop and is listed: the trees hold the 8 listed leaves together
+  (trees drawn while 2 or more leaves are left, a draw over the budget redrawn, 32 failures in a row
+  giving a two-leaf tree; one leaf left: one stage A proposal-shape component). Then stage C's padding
+  (a source with two dead-end chains into ⊥) and the filler chain.
+- **Queries:** 4 starts per prompt, each a uniformly drawn internal node of any tree (walk depth 1–3),
+  each run as 4 queries (below): 16 queries, 80 tokens after the target list.
+
+**The hints** (each slot drawn independently, given the start s):
+
+| | favorite | disfavorite |
+|---|---|---|
+| empty | 0.25 | 0.25 |
+| a descendant of s (half of these a child of s) | 0.45 | 0.50 |
+| s itself | 0.05 | – |
+| in the tree, not a descendant (an ancestor, another branch; off-tree if none) | 0.10 | 0.10 |
+| off the tree, a node of another component | 0.08 | 0.08 |
+| a name absent from the prompt | 0.07 | 0.07 |
+
+Then with probability 0.05 the disfavorite is set equal to a non-empty favorite (a collision).
+- **Eligible set at x:** the favorite alone if it is a child of x and not also the disfavorite; else
+  x's children minus the disfavorite; at a leaf, {leaf}. At iteration 1, {s}.
+
+**Training.**
+- **The eligible-set loss** at every iteration k: −log Σ_{v ∈ A} p(v) over the walk's outputs (the 2,048
+  names and ⊥), A the iteration's eligible set; mean over iterations and queries.
+- **Teacher forcing:** the next input is E(u), u uniform over the eligible set (the hard handoff, as
+  stage A's).
+- **The consistency term:** each start runs as 4 queries in the same prompt: the original and three
+  variants (favorite emptied, disfavorite emptied, both), all teacher-forced along the original's path.
+  At each iteration k ≥ 2 where some slot names a non-child of the current node (at a leaf, any
+  non-empty slot), the reference is the variant with exactly those slots emptied:
+  KL(stop-grad(p_ref) ‖ p_orig) over the walk's outputs, weight 1. There the reference's eligible set
+  is the original's; the variants carry no eligible-set loss (elsewhere the original's path need not be
+  valid for them).
+- **Settings:** a fixed 10,000 steps, no early stop; batch 128 prompts; AdamW at 3e-4 (stage A's), 200
+  warmup steps, weight decay 0.1, clip 1.0; checks every 500 steps on 500 held-out forests, logged only.
+
+**The gate** (the final checkpoint; 2,000 held-out forests per seed, and the pilot's 2,000 two-level
+trees in the walker's format, "Q: X f d ?" with hints from the same distribution, the start X):
+1. **Valid walks with empty hints:** the greedy walk copies s, follows edges, reaches a leaf and halts
+   by fixed point within 10 iterations. Reported by the start's height.
+2. **Eligible choices per fork with hints:** at each fork on the greedy walk (an iteration handed an
+   internal node), the argmax is eligible; a walk that leaves the edges ends there (its later forks
+   uncounted). Three cells, each ≥ 0.98: all forks, three-way forks, a favorite at its own node (the
+   favorite names the fork). Every fork tag reported (favorite applies, disfavorite applies, both, a
+   collision on a child, non-child hints only, nothing).
+3. **Stability:** at each fork on the greedy walk where some slot names a non-child, the greedy choice
+   equals the reference variant's, teacher-forced along the same walk. Off-tree and in-tree hints
+   reported separately.
+
+Each part ≥ 0.98 on the held-out forests and on the pilot's trees.
+
+**How the walker splits probability among eligible children** (reported, decides nothing): at forks
+with two or more eligible children on the greedy walk, the top child's share of the eligible mass
+(mean; histogram 0.5–0.6, …, 0.9–0.99, ≥ 0.99), the entropy within the eligible set, the mass outside
+it; by fork type, on the forests, and at X and at A on the pilot's trees.
+
+**Step 3, the retry with hand-supplied hints** (the walker frozen; the pilot's 2,000 held-out trees per
+seed, `hint_data`'s score sets, all 16 combinations):
+- **The first attempt:** the walker's greedy walk from X with empty hints; its own choices define A and
+  A₁ (they may differ from `hint_data`'s edge order). An invalid first walk counts as a failure of every
+  combination of its tree, and is reported.
+- **The retry:** the deterministic column (avoid A₁ on a match, avoid A on a mismatch) and the uniform
+  column (favor A and avoid A₁; avoid A), each a greedy walk. Whole paths: keep, X → A → A₂ halted;
+  revise, X → B → B₁ or B₂ halted; anything else (A₁ again, invalid, no halt) wrong.
+- **Scored over the 12 failures per tree** (4 on a match, 8 on a mismatch), per condition, and overall
+  success (0.75 if every retry is acceptable). **Passes:** the deterministic column ≥ 0.98; the uniform
+  column reported beside it (it also tests a favorite at its own node: the favorite A at the fork A).
+
+**Decisions:** step 3 gated on the deterministic column, the uniform column reported; 8 listed leaves
+(the pilot's prompt shape); three-way forks and a favorite at its own node separate ≥ 0.98 cells; a
+fixed 10,000 steps, the gate read on the final checkpoint; the consistency term as above. **For later
+(no change now):** step 4 scores names in `blrA`'s frozen embedding space, as the pilot did, and hands
+the walker discrete tokens; step 5 learns its projection into the walker's own space (the walker's name
+embeddings train here, so they drift from `blrA`'s).
+
+**One job per seed** runs training, the gate and step 3. A failed gate means step 3 isn't interpreted,
+not that it isn't run.
+
+**Predictions,** set before results:
+
+| | Prediction |
+|---|---|
+| The gate | Passes in 3 of 3; stability the least certain part |
+| Step 3, the deterministic column | ≥ 0.98 in 3 of 3 |
+| How the walker splits probability among eligible children | No prediction |
+
+**Commands** (bench first; the bench writes nothing and gives the step time):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrW_bench --time=00:20:00 slurm/extrap.sbatch hint_walker \
+    --init checkpoints/extrap/blrA_s0 --bench_steps 200
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrW_s$s --time=02:00:00 slurm/extrap.sbatch hint_walker \
+        --init checkpoints/extrap/blrA_s$s --seed $s --run_name blrW_s$s
+done
+python -m looped_lm.extrap.hint_walker --report checkpoints/extrap/blrW_*
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -6688,3 +6817,16 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     gradient into the walker or C1; a deterministic head set learns a fixed batch; load_c1's refusals);
     tiny runs of both walkers (the checks, the 8 head sets scored, resume equal to an uninterrupted run,
     refusals, the report) and compare on hand-set results.
+  - the hintable walker, steps 2 and 3: the forests (570 tokens, 16 queries, query 0's "?" at 494; internal
+    nodes with 2 or 3 children, the 8 leaves self-looped and listed; starts internal, of height 1 to 3; a
+    pure function; the hint kinds' shares, collisions, absent names absent; the eligible set, the non-child
+    slots, the reference variant and the fork tags on hand cases; the teacher path eligible at every step,
+    the targets and references; the variants' tokens; the pilot's trees in the walker's format; the query
+    mask); the model on a tiny walker (vocabulary 2,071, the empty row at the names' RMS and never decoded,
+    every other weight the stage A walker's; a query's outputs independent of another query's tokens and
+    equal to a single-query prompt's; the eligible-set loss by hand; the consistency term 0 when the
+    variants equal the original, no gradient into the reference; the losses fit a fixed batch);
+    walk_check; the gate's analysis on oracle decodes (every cell 1.0) and on decodes that ignore the
+    disfavorite or change under non-child hints; step 3 with oracle walkers (both columns 1.0, overall
+    0.75) and with one that ignores the disfavorite; tiny runs (the checks, the gate on forests and on the
+    pilot's trees, step 3, resume equal to an uninterrupted run, refusals, the report).

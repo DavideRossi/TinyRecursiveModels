@@ -5564,6 +5564,287 @@ def test_hint_pilot_runs():
     assert not c["held_out_near"] and not c["identity_passes"] and not any(x["met"] for x in c["ablation_record_reachable"])
 
 
+# ---------------------------------------------------------------- the hintable walker, steps 2 and 3
+
+def _oracle_walk(st, s, f, d, n, rule=None):
+    """A walk by the hint semantics, the first eligible child in edge order (rule: another choice function)."""
+    from looped_lm.extrap import hint_forest as hf
+    rule = rule or (lambda st_, x, f_, d_: hf.eligible(st_, x, f_, d_)[0])
+    out = [s]
+    while len(out) < n:
+        out.append(rule(st, out[-1], f, d))
+    return out
+
+
+def _oracle_decodes(tok, qpos, n, rule=None):
+    """(dec [Q, n], tdec [Q, n]) of an oracle walker on one prompt: tdec teacher-forced along each group's
+    original walk."""
+    from looped_lm.extrap import hint_forest as hf
+    st = hf.structure(tok)
+    rule = rule or (lambda st_, x, f_, d_: hf.eligible(st_, x, f_, d_)[0])
+    qs = [(tok[p - 3], tok[p - 2], tok[p - 1]) for p in qpos]
+    dec = np.array([_oracle_walk(st, s, f, d, n, rule) for s, f, d in qs])
+    tdec = dec.copy()
+    for q, (s, f, d) in enumerate(qs):
+        o = dec[(q // hf.VARIANTS) * hf.VARIANTS]
+        for k in range(1, n):
+            tdec[q, k] = rule(st, int(o[k - 1]), f, d)
+    return dec, tdec
+
+
+def test_hint_forest():
+    """The forests (hint_forest.py): stage C's shape (570 tokens with 16 queries, query 0's "?" at 494 as the
+    pilot's); internal tree nodes with 2 or 3 children, the 8 leaves self-looped and listed; starts internal, of
+    height 1 to 3; a pure function; the hint kinds' shares and collisions; absent names absent; the eligible set,
+    the non-child slots, the reference variant and the fork tags on hand cases; the teacher path eligible at every
+    step, the targets and the references; the variants' tokens; the pilot's trees in the walker's format; the query
+    mask (a query sees the prompt and its own tokens only)."""
+    import collections
+    from looped_lm.dataset_generation.vocab import ARROW, QUERY
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_forest as hf
+    E = hf.HINT_EMPTY
+    kinds, heights, ways = collections.Counter(), collections.Counter(), collections.Counter()
+    for i in range(120):
+        s = hf.forest_sample("train", 1, i)
+        tok = s["tok"].tolist()
+        assert len(tok) == 570 and list(s["qpos"]) == [494 + 5 * q for q in range(16)] and tok[494] == ASK
+        assert all(tok[2 + 3 * k] == ARROW for k in range(160)) and tok[481] == TARGETS and tok[490] == QUERY
+        st = hf.structure(tok)
+        assert set(tok[482:490]) == st["leaves"] - {2059} and len(set(tok[482:490])) == 8
+        for j in range(4):
+            x = int(s["starts"][j])
+            assert x in st["kids"] and x not in st["leaves"] and 1 <= hf.height(st, x) <= 3
+            heights[hf.height(st, x)] += 1
+            for y in [x] + sorted(hf.descendants(st, x)):
+                if y not in st["leaves"]:
+                    assert len(st["kids"][y]) in (2, 3)
+                    ways[len(st["kids"][y])] += 1
+                else:
+                    assert y in tok[482:490]
+            f, d = (int(v) for v in s["hints"][j])
+            kinds["f", s["kinds"][j][0]] += 1
+            kinds["d", s["kinds"][j][1]] += 1
+            if s["kinds"][j][0] == hf.KINDS.index("absent"):
+                assert f not in st["nodes"]
+            if s["kinds"][j][1] == 6:
+                assert d == f
+            q = 4 * j
+            assert [tok[p] for p in range(s["qpos"][q] - 3, s["qpos"][q] + 1)] == [x, f, d, ASK]
+            for v in range(1, 4):
+                assert tuple(tok[s["qpos"][q + v] - 2:s["qpos"][q + v]]) == hf.variant_hints(f, d, v)
+            path = [int(v) for v in s["teacher"][q]]
+            assert path[0] == x and all(path[k + 1] in hf.eligible(st, path[k], f, d) for k in range(len(path) - 1))
+            assert (s["teacher"][q:q + 4] == s["teacher"][q]).all()
+            assert s["orig"][q] and not s["orig"][q + 1:q + 4].any() and (s["elig"][q + 1:q + 4] == -1).all()
+            assert list(s["elig"][q][0]) == [x, -1, -1]
+            for k in range(2, 11):
+                cur = path[k - 2]
+                el = [int(v) for v in s["elig"][q][k - 1] if v >= 0]
+                assert el == hf.eligible(st, cur, f, d)
+                rv = hf.ref_variant(st, cur, f, d)
+                assert s["ref"][q][k - 1] == (q + rv if rv else -1)
+        again = hf.forest_sample("train", 1, i)
+        assert all((np.asarray(again[k]) == np.asarray(s[k])).all() for k in s)
+    tot = sum(v for (sl, _), v in kinds.items() if sl == "f")
+    share = lambda sl, k: kinds[sl, hf.KINDS.index(k)] / tot  # noqa: E731
+    assert 0.18 < share("f", "empty") < 0.32 and 0.37 < share("f", "descendant") < 0.53 and share("f", "start") > 0.01
+    assert share("d", "start") == 0 and kinds["d", 6] > 0
+    assert set(heights) == {1, 2, 3} and ways[3] > 0 and ways[2] > ways[3]
+    # hand cases: x > a, b, c; a > a1, a2; leaves b, c, a1, a2
+    x, a, b, c, a1, a2, z = 20, 21, 22, 23, 24, 25, 26
+    st = {"kids": {x: [a, b, c], a: [a1, a2]}, "leaves": {b, c, a1, a2}, "nodes": {x, a, b, c, a1, a2}}
+    assert hf.eligible(st, x, E, E) == [a, b, c] and hf.eligible(st, x, b, E) == [b] and hf.eligible(st, x, E, b) == [a, c]
+    assert hf.eligible(st, x, b, b) == [a, c] and hf.eligible(st, x, x, E) == [a, b, c] and hf.eligible(st, x, a1, a) == [b, c]
+    assert hf.eligible(st, b, a, b) == [b] and hf.eligible(st, a, a, a1) == [a2]
+    assert hf.nonchild_slots(st, x, a1, b) == (True, False) and hf.nonchild_slots(st, b, b, E) == (True, False)
+    assert hf.ref_variant(st, x, a1, b) == 1 and hf.ref_variant(st, x, b, z) == 2 and hf.ref_variant(st, x, z, z) == 3
+    assert hf.ref_variant(st, x, b, b) == 0 and hf.ref_variant(st, x, E, E) == 0 and hf.ref_variant(st, a1, E, a1) == 2
+    assert hf.fork_tag(st, x, b, b) == "collision on a child" and hf.fork_tag(st, x, b, c) == "both"
+    assert hf.fork_tag(st, x, a1, E) == "non-child hints only" and hf.fork_tag(st, x, E, E) == "nothing"
+    assert hf.fork_tag(st, x, x, c) == "disfavorite applies"
+    # the pilot's trees in the walker's format
+    trees = hd.episode_set(5, 6, 160, 8, "deterministic")
+    g = hf.pilot_gate_set(trees, 5)
+    assert g["tok"].shape == (6, 510) and g["qpos"].tolist() == [494, 499, 504, 509]
+    assert (g["tok"][:, :490] == trees["tok"][:, :490]).all() and (g["tok"][:, 491] == trees["x"]).all()
+    for i in range(6):
+        f, d = g["hints"][i, 0].tolist()
+        assert g["tok"][i, 492].item() == f and g["tok"][i, 493].item() == d
+    # the query mask
+    s = hf.forest_sample("eval", 2, 0)
+    m = hf.query_mask(torch.as_tensor(s["tok"])[None])[0, 0]
+    qp = s["qpos"]
+    assert m[qp[1], qp[1] - 4:qp[1] + 1].all() and not m[qp[1], qp[0] - 4:qp[0] + 1].any()
+    assert m[qp[1], :490].sum() == m[qp[0], :490].sum() and not m[qp[0], qp[0] + 1:].any()
+    assert torch.equal(m[:490, :490], hf.prompt_mask(torch.as_tensor(s["tok"])[None])[0, 0, :490, :490])
+
+
+def test_hint_walker_parts():
+    """The learned walker's pieces on a tiny walker: the empty token (vocabulary 2,071, its row at the names' RMS,
+    never decoded; every other weight the stage A walker's); with the query mask a query's outputs don't depend on
+    another query's tokens and equal those of a single-query prompt; the eligible-set loss by hand; the consistency
+    term 0 when the variants equal the original and no gradient into the reference; the losses fit a fixed batch;
+    walk_check; the gate's analysis on oracle decodes (every cell 1.0) and on decodes that ignore the disfavorite,
+    or change under non-child hints; step 3 with oracle walkers (both columns 1.0, overall 0.75) and with one that
+    ignores the disfavorite."""
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.frozen import rms, walk_ids
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        base, *_ = load_walker(wd, "cpu", 5)
+        torch.manual_seed(0)
+        model, t, data, n, _ = hw.build_model(wd, "cpu", 0, 5)
+        Ed, nt = t["edges"], data.num_targets
+        W = model.embed.weight
+        assert W.shape[0] == 2071 and torch.equal(W[:2070], base.embed.weight)
+        assert torch.allclose(rms(W[2070:]), W[11:2059].float().square().mean().sqrt(), rtol=1e-4)
+        assert all(torch.equal(p, base.state_dict()[k]) for k, p in model.state_dict().items() if k != "embed.weight")
+        assert 2070 not in walk_ids(2071, "cpu", True).tolist() and all(p.requires_grad for p in model.parameters())
+        # the query mask
+        bt = hf.forest_batch("train", 0, 0, 2, Ed, nt, n)
+        with torch.no_grad():
+            lp = hw.run_queries(model, bt["tok"], bt["qpos"][0], n, True, False, bt["teacher"])
+            t2 = bt["tok"].clone()
+            p1 = int(bt["qpos"][0, 1])
+            t2[:, p1 - 2] = t2[:, p1 - 3]                                         # query 1's favorite changed
+            lp2 = hw.run_queries(model, t2, bt["qpos"][0], n, True, False, bt["teacher"])
+            assert torch.allclose(lp2[:, 0], lp[:, 0], atol=1e-5) and torch.allclose(lp2[:, 2:], lp[:, 2:], atol=1e-5)
+            assert not torch.allclose(lp2[:, 1], lp[:, 1])
+            one = hw.run_queries(model, bt["tok"][:, :495], bt["qpos"][0][:1], n, True, False, bt["teacher"][:, :1])
+            assert torch.allclose(one[:, 0], lp[:, 0], atol=1e-5)
+        # the losses
+        le, cons, info = hw.losses(model, bt, n, True, False)
+        el = bt["elig"]
+        man = []
+        for b in range(2):
+            for q in range(16):
+                for k in range(n):
+                    if bt["orig"][b, q] and el[b, q, k, 0] >= 0:
+                        ids = [int(v) - 11 for v in el[b, q, k] if v >= 0]
+                        man.append(-torch.logsumexp(lp[b, q, k, ids], 0))
+        assert torch.allclose(le, torch.stack(man).mean(), atol=1e-5) and info["n_cons"] == int((bt["ref"] >= 0).sum())
+        same = dict(bt, tok=bt["tok"].clone())
+        for q in range(16):
+            p = int(bt["qpos"][0, q])
+            base_q = (q // 4) * 4
+            same["tok"][:, p - 2:p] = bt["tok"][:, int(bt["qpos"][0, base_q]) - 2:int(bt["qpos"][0, base_q])]
+        _, c0, _ = hw.losses(model, same, n, True, False)
+        assert abs(float(c0.detach())) < 1e-6
+        leaf = lp.detach().clone().requires_grad_(True)
+        with um.patch.object(hw, "run_queries", lambda *a, **k: leaf):
+            _, cons2, _ = hw.losses(model, bt, n, True, False)
+        cons2.backward()
+        rm = bt["ref"] >= 0
+        b_, _, k_ = rm.nonzero(as_tuple=True)
+        refs = torch.zeros_like(rm)
+        refs[b_, bt["ref"][rm], k_] = True
+        assert bool(refs.any()) and not bool((refs & rm).any())
+        assert leaf.grad[refs].abs().max() == 0 and leaf.grad[rm].abs().max() > 0
+        opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+        first = None
+        for i in range(150):
+            le, cons, _ = hw.losses(model, bt, n, True, False)
+            first = first if first is not None else float(le)
+            opt.zero_grad()
+            (le + cons).backward()
+            opt.step()
+        assert float(le) < 0.25 * first, (first, float(le))
+    # walk_check
+    x, a, b, a1, a2 = 20, 21, 22, 23, 24
+    st = {"kids": {x: [a, b], a: [a1, a2]}, "leaves": {b, a1, a2}, "nodes": {x, a, b, a1, a2}}
+    w = hw.walk_check([x, a, a2, a2, a2], x, st)
+    assert w["valid"] and w["path"] == [x, a, a2] and w["forks"] == [(1, x, a), (2, a, a2)]
+    assert not hw.walk_check([a, a, a2], x, st)["valid"] and not hw.walk_check([x, a, a2, a1], x, st)["valid"]
+    w = hw.walk_check([x, a1, a1], x, st)
+    assert not w["valid"] and w["forks"] == [(1, x, a1)]
+    assert not hw.walk_check([x, a, a2], x, st)["valid"]                     # no fixed point
+    # the gate's analysis on oracle decodes
+    fb = hf.forest_batch("eval", 3, 0, 20, 160, 8, 10)
+    trees = hd.episode_set(6, 20, 160, 8, "deterministic")
+    pg = hf.pilot_gate_set(trees, 6)
+    for rule, good in ((None, True), (lambda st_, x_, f_, d_: hf.eligible(st_, x_, f_, hf.HINT_EMPTY)[0], False)):
+        for tok, qpos, starts, hints in ((fb["tok"], fb["qpos"][0], fb["starts"], fb["hints"]),
+                                         (pg["tok"], pg["qpos"], pg["starts"], pg["hints"])):
+            acc = hw.new_acc()
+            for i in range(len(tok)):
+                dec, tdec = _oracle_decodes(tok[i].tolist(), qpos.tolist(), 10, rule)
+                P = np.full((len(qpos), 10, 2049), 1 / 2049)
+                hw.analyze(acc, tok[i].tolist(), starts[i].tolist(), hints[i].tolist(), dec, tdec, P)
+            g = hw.finish(acc, pilot=starts.shape[1] == 1)
+            assert g["valid"] == 1.0
+            if good:
+                assert all(v == 1.0 for v in g["cells"].values() if v is not None) and g["passes"] == (g["n"]["three_way"] > 0
+                                                                                                   and g["n"]["favorite_at_own_node"] > 0)
+                assert g["split_empty"]["all"]["share_mean"] == 0.5 or g["split_empty"]["all"]["share_mean"] > 0.33
+            else:
+                assert g["eligible_by_tag"].get("disfavorite applies", {"rate": 0.0})["rate"] < 1.0
+    acc = hw.new_acc()
+    flip = lambda st_, x_, f_, d_: hf.eligible(st_, x_, f_, d_)[-1 if (f_, d_) == (hf.HINT_EMPTY, hf.HINT_EMPTY) else 0]  # noqa: E731
+    for i in range(len(fb["tok"])):
+        tok = fb["tok"][i].tolist()
+        dec, tdec = _oracle_decodes(tok, fb["qpos"][0].tolist(), 10, flip)
+        hw.analyze(acc, tok, fb["starts"][i].tolist(), fb["hints"][i].tolist(), dec, tdec, np.full((16, 10, 2049), 1 / 2049))
+    assert hw.finish(acc)["stable"] < 1.0
+    # step 3 with oracle walkers
+
+    def fake_walks(rule):
+        def go(model, prompt, queries, n, iso, amp, bs, dev):
+            out = []
+            for i in range(len(prompt)):
+                st_ = hf.structure(prompt[i].tolist())
+                out.append([_oracle_walk(st_, *[int(v) for v in q], n, rule) for q in queries[i]])
+            return np.array(out)
+        return go
+    with um.patch.object(hw, "greedy_walks", fake_walks(None)):
+        r = hw.retry(None, trees, 10, True, False, 8, "cpu")
+    assert r["deterministic"] == 1.0 and r["uniform"] == 1.0 and r["first_valid"] == 1.0 and r["passes"]
+    assert abs(r["overall_deterministic"] - 0.75) < 1e-9
+    with um.patch.object(hw, "greedy_walks", fake_walks(lambda st_, x_, f_, d_: hf.eligible(st_, x_, f_, hf.HINT_EMPTY)[0])):
+        r = hw.retry(None, trees, 10, True, False, 8, "cpu")
+    assert r["keep_deterministic"] == 0.0 and r["revise"] == 0.0 and r["keep_uniform"] == 0.0 and not r["passes"]
+
+
+def test_hint_walker_runs():
+    """Tiny walker runs: training, the checks, the gate on forests and on the pilot's trees, step 3, result.json;
+    an interrupted run resumed matches an uninterrupted one; refusals; the report."""
+    import contextlib
+    import io
+    from looped_lm.extrap import hint_walker as hw
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(init=wd, out_dir=d, steps=4, batch_size=2, check_interval=2, check_forests=3, score_forests=4,
+                  pilot_trees=4, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r = hw.train(hw.WalkerConfig(run_name="hw", **kw))
+            assert hw.train(hw.WalkerConfig(run_name="cut", **kw), stop_after=2) == {"interrupted_at": 2}
+            hw.train(hw.WalkerConfig(run_name="cut", **kw))
+            hw.main(["--report", os.path.join(d, "hw")])
+        assert {"gate_forests", "gate_pilot", "retry", "gate_passes", "checks"} <= set(r)
+        assert [c["step"] for c in r["checks"]] == [2, 4] and r["gate_pilot"]["n"]["walks"] == 4
+        assert r["gate_forests"]["n"]["walks"] == 16 and set(r["gate_forests"]["cells"]) == {
+            "valid walks", "eligible, all forks", "eligible, three-way forks", "eligible, a favorite at its own node",
+            "stability"}
+        a = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)["model"]
+        b = torch.load(os.path.join(d, "hw", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+        for want in ("| held-out forests |", "| the pilot's trees |", "step 3: the deterministic column",
+                     "**The gate** passes in", "**Step 3, the deterministic column**"):
+            assert want in out.getvalue(), want
+        for bad in (dict(init=""), dict(steps=5), dict(score_seed=hw.EVAL_SEED)):
+            try:
+                hw.WalkerConfig(**{**kw, "run_name": "x", **bad}).validate()
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
