@@ -198,8 +198,9 @@ extrap/lock_open.py     stage E2 (an open-vocabulary objective): stage E's one-l
 extrap/hint_data.py     the hintable walker's pilot, the episodes: C1's requirement sample, the two-level tree in stage C's prompt shape, the types, the latents; the procedural walkers' retry tables and the enumerations of optimal policies
 extrap/hint_pilot.py    the hintable walker's pilot: the frozen walker teacher-forced along the first path, C1's frozen merge (or the oracle), the second merge with two heads and null entries, the two hint projections over all names plus empty, the 49-pair objective; 8 head sets per (walker, seed); the score, the causal check, ablation, the learned policy, probes, the report: python -m looped_lm.extrap.hint_pilot
 extrap/hint_forest.py   the hintable walker, steps 2 and 3, the data: forests in stage C's prompt shape (160 edges, 8 listed leaves, branching 2–3, depth up to 3), 4 starts × 4 hint variants per prompt, the hint table, the eligible-set rule, the reference variants, the query mask (each query sees the prompt and itself), the pilot's trees in the walker's format
-extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term (--cons_weight) and the commitment term (--commit_weight, the entropy over the eligible set); the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
+extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term (--cons_weight) and the commitment term (--commit_weight, the entropy over the eligible set), or continued from another run (--resume_from); the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
 extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training; run at the end of each hint_walker job, or alone): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
+extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs: python -m looped_lm.extrap.hint_pairs
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -6439,6 +6440,54 @@ No arm passes the gate on any seed; the stability cell passes in 0 of 9.
   any effect of A₁ (not X's child); at A the same token must act. At weight 5, ignoring the hint tokens
   is cheaper than making their effect depend on the current node.
 
+### The long runs and the 49 hint pairs (planned)
+
+**1. The long runs** (`blrW_long_s{0,1,2}`): main's three walkers resumed from their final checkpoints
+(`blrW_s*`, step 10,000: the weights and the optimizer state) for 20,000 more steps, 30,000 in all.
+The original recipe, nothing else changed (`--resume_from`, refused if any recipe field differs: the
+learning rate is constant after warm-up, and the forests continue where step 10,000 left them, as in
+one uninterrupted run). Checks (stability and eligibility on 500 forests) every 2,000 steps; the gate,
+step 3, the margin check and the 49 pairs on the final checkpoint, at the end of the same job.
+
+**2. The 49 hint pairs** (`hint_pairs.py`; no training), on main's walkers and on the long runs' final
+checkpoints: on the pilot's 2,000 trees per seed, all 12 failures per tree, the greedy retry from X
+for each of the 49 (favorite, disfavorite) pairs over the classes empty, A, B, A₁, A₂, B₁, B₂ (names
+that are never children, X or names outside the tree, mapped to empty). The first attempt and its
+labels as step 3's (the walker's own A and A₁; B₁, B₂ in edge order); the whole-path classes as step
+3's (on a match keep is acceptable, on a mismatch revise); an invalid first walk fails all 12.
+Reported: (a) the fraction of failures for which some pair gives an acceptable retry; (b) the best
+fixed policy: the single pair for match cases and the single pair for mismatch cases that maximize
+acceptable retries, with their rate ((4 keep + 8 revise) / 12) and overall success ((4 first walk valid
++ 4 keep + 4 revise) / 16). Also: the best fixed policy chosen on the even trees and scored on the odd
+ones (the choice over 49 pairs is made on the trees it is scored on); the intended pairs (empty, A₁) and
+(empty, A), which reproduce step 3's deterministic column up to the query's slot (16 queries to a
+prompt, each seeing the prompt and itself, the last ending at slot 570 as in training).
+
+**Predictions,** set before results:
+- the long runs pass the gate on s0 and s1, not s2;
+- the best fixed policy reaches ≥ 0.98 acceptable retries on s0 and s1 with main's walkers.
+
+**Decision rule,** set now:
+- if a long run passes the gate, step 4 uses that walker as planned;
+- if not, but a walker's best fixed policy reaches ≥ 0.98, step 4 goes ahead with that walker under a
+  revised step 3, recorded as a revision with its reason: the walker carries out the revision with some
+  hint policy, not necessarily the intended one, and the deterministic-replay reading is dropped;
+- if neither, the learned-walker line stops and the pilot's result stands.
+
+**Commands** (the long runs; then, independent of them, the pairs on main's walkers):
+
+```bash
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrW_long_s$s --time=03:00:00 slurm/extrap.sbatch hint_walker \
+        --init checkpoints/extrap/blrA_s$s --seed $s --run_name blrW_long_s$s \
+        --resume_from checkpoints/extrap/blrW_s$s --steps 30000 --check_interval 2000
+done
+sbatch -p "${PART:-l40s}" -J extrap_blrW_pairs --time=00:30:00 slurm/extrap.sbatch hint_pairs \
+    checkpoints/extrap/blrW_s0 checkpoints/extrap/blrW_s1 checkpoints/extrap/blrW_s2
+python -m looped_lm.extrap.hint_walker --report checkpoints/extrap/blrW_s? checkpoints/extrap/blrW_long_s?
+python -m looped_lm.extrap.hint_pairs --report checkpoints/extrap/blrW_s? checkpoints/extrap/blrW_long_s?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -7065,3 +7114,9 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     with two or more eligible children), it trains down on a fixed batch; the arm labels; a tiny run of
     the both arm records its weights, logs the entropy, writes margins.json; the report by arm; negative
     weights refused.
+  - a run started from another's final checkpoint (resume_from) equals one uninterrupted run of the
+    same recipe; its start step and checks; refusals (a recipe that differs, no more steps, the source
+    not completed, its own directory). The 49 hint pairs: the queries; (a), the best fixed policy, the
+    held-out choice, the intended pairs on hand tables; with an oracle walker everything 1.0 (overall
+    0.75); a walker that ignores the disfavorite fails the intended pairs but keeps by favoring A₂ and
+    revises by favoring B; a tiny run evaluated, refusals, the report.

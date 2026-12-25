@@ -91,6 +91,7 @@ class WalkerConfig:
     bench_steps: int = 0
     eval_bs: int = 64
     margins: int = 1
+    resume_from: str = ""
 
     @property
     def run_dir(self) -> str:
@@ -101,6 +102,8 @@ class WalkerConfig:
             raise ValueError("--init is required")
         if not self.run_name and not self.bench_steps:
             raise ValueError("--run_name is required")
+        if self.resume_from and os.path.abspath(self.resume_from) == os.path.abspath(self.run_dir):
+            raise ValueError("resume_from must be another run's directory")
         if self.cons_weight < 0 or self.commit_weight < 0:
             raise ValueError("cons_weight and commit_weight must be >= 0")
         if self.score_seed == EVAL_SEED:
@@ -353,33 +356,56 @@ def greedy_walks(model, prompt: torch.Tensor, queries: torch.Tensor, n: int, iso
     return dec if p_at is None else (dec, torch.cat(ps).numpy())
 
 
-def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, rows: bool = False) -> dict:
-    """Step 3 on the pilot's trees (module docstring); rows: also, per tree with a valid first walk, the first
-    walk's top share at X and where the deterministic keep walk left X > A > A2."""
+def first_attempt(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, p_at: int = None) -> tuple:
+    """Step 3's first attempt on the pilot's trees: (prompts, structures, labels, the first walk's probabilities at
+    iteration p_at or None). The walker's greedy walk from X with empty hints; its own choices define A and A1, B
+    the other child of X, A2 the other child of A, B1 and B2 the children of B in edge order; labels[i] is None
+    when the first walk is invalid (a failure of every combination of its tree)."""
     prompt = hf.pilot_prompt(trees["tok"])
     N, E = len(prompt), hf.HINT_EMPTY
     X = trees["x"]
     q0 = torch.stack([X, torch.full_like(X, E), torch.full_like(X, E)], -1)[:, None]
-    if rows:
-        first, p1 = greedy_walks(model, prompt, q0, n, iso, amp, bs, dev, p_at=1)
+    p1 = None
+    if p_at is not None:
+        first, p1 = greedy_walks(model, prompt, q0, n, iso, amp, bs, dev, p_at=p_at)
         first, p1 = first[:, 0], p1[:, 0]
     else:
         first = greedy_walks(model, prompt, q0, n, iso, amp, bs, dev)[:, 0]
     sts = [hf.structure(prompt[i].tolist()) for i in range(N)]
-    labels, qs = [], []
+    labels = []
     for i in range(N):
         x, st = int(X[i]), sts[i]
         w = walk_check(first[i].tolist(), x, st)
-        ok = w["valid"] and len(w["path"]) == 3
-        if ok:
+        if w["valid"] and len(w["path"]) == 3:
             a, a1 = w["path"][1], w["path"][2]
             b = [c for c in st["kids"][x] if c != a][0]
             a2 = [c for c in st["kids"][a] if c != a1][0]
-            labels.append({"A": a, "A1": a1, "A2": a2, "B": b, "Bs": set(st["kids"][b])})
-            qs.append([[x, E, a1], [x, E, a], [x, a, a1]])
+            labels.append({"X": x, "A": a, "A1": a1, "A2": a2, "B": b, "B1": st["kids"][b][0], "B2": st["kids"][b][1],
+                           "Bs": set(st["kids"][b])})
         else:
             labels.append(None)
-            qs.append([[x, E, E]] * 3)
+    return prompt, sts, labels, p1
+
+
+def classify(dec: list, lab: dict, st: dict) -> str:
+    """A retry's whole path: keep (X > A > A2, halted), revise (X > B > B1 or B2, halted), or other."""
+    w = walk_check(dec, lab["X"], st)
+    if not w["valid"] or len(w["path"]) != 3:
+        return "other"
+    if w["path"] == [lab["X"], lab["A"], lab["A2"]]:
+        return "keep"
+    if w["path"][1] == lab["B"] and w["path"][2] in lab["Bs"]:
+        return "revise"
+    return "other"
+
+
+def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, rows: bool = False) -> dict:
+    """Step 3 on the pilot's trees (module docstring); rows: also, per tree with a valid first walk, the first
+    walk's top share at X and where the deterministic keep walk left X > A > A2."""
+    prompt, sts, labels, p1 = first_attempt(model, trees, n, iso, amp, bs, dev, p_at=1 if rows else None)
+    N, E = len(prompt), hf.HINT_EMPTY
+    qs = [[[lab["X"], E, lab["A1"]], [lab["X"], E, lab["A"]], [lab["X"], lab["A"], lab["A1"]]] if lab
+          else [[int(trees["x"][i]), E, E]] * 3 for i, lab in enumerate(labels)]
     dec = greedy_walks(model, prompt, torch.tensor(qs), n, iso, amp, bs, dev)
     keep_det, keep_uni, rev, valid = [], [], [], []
     for i in range(N):
@@ -390,13 +416,10 @@ def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, rows: 
             keep_uni.append(False)
             rev.append(False)
             continue
-        x, st = int(X[i]), sts[i]
-        walks = [walk_check(dec[i, q].tolist(), x, st) for q in range(3)]
-        keep = lambda w: w["valid"] and w["path"] == [x, lab["A"], lab["A2"]]  # noqa: E731
-        keep_det.append(keep(walks[0]))
-        keep_uni.append(keep(walks[2]))
-        w = walks[1]
-        rev.append(w["valid"] and len(w["path"]) == 3 and w["path"][1] == lab["B"] and w["path"][2] in lab["Bs"])
+        cl = [classify(dec[i, q].tolist(), lab, sts[i]) for q in range(3)]
+        keep_det.append(cl[0] == "keep")
+        keep_uni.append(cl[2] == "keep")
+        rev.append(cl[1] == "revise")
     kd, ku, rv, va = (np.array(v, dtype=float) for v in (keep_det, keep_uni, rev, valid))
     det, uni = (4 * kd + 8 * rv) / 12, (4 * ku + 8 * rv) / 12
     extra = {}
@@ -406,7 +429,7 @@ def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, rows: 
             lab = labels[i]
             if lab is None:
                 continue
-            x = int(X[i])
+            x = lab["X"]
             path = walk_check(dec[i, 0].tolist(), x, sts[i])["path"]
             at = ("kept" if keep_det[i] else "other" if path[0] != x else "at X" if len(path) < 2 or path[1] != lab["A"]
                   else "at A" if len(path) < 3 or path[2] != lab["A2"] else "other")
@@ -422,6 +445,26 @@ def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, rows: 
 
 # ---------------------------------------------------------------- training
 
+RECIPE = ("init", "seed", "walker_step", "batch_size", "lr", "warmup_steps", "weight_decay", "beta1", "beta2", "grad_clip",
+          "cons_weight", "commit_weight")
+
+
+def load_source(cfg: WalkerConfig, device) -> dict:
+    """The checkpoint cfg.resume_from ends at (ckpt_latest.pt), refused unless its run completed, its recipe equals
+    cfg's (RECIPE) and it ends before cfg.steps."""
+    p = os.path.join(cfg.resume_from, "ckpt_latest.pt")
+    if not os.path.exists(p) or not os.path.exists(os.path.join(cfg.resume_from, "result.json")):
+        raise FileNotFoundError(f"{cfg.resume_from}: a completed run with ckpt_latest.pt is needed")
+    ck = torch.load(p, map_location=device, weights_only=False)
+    src = ck["config"]
+    diff = [k for k in RECIPE if src.get(k, getattr(WalkerConfig, k)) != getattr(cfg, k)]
+    if diff:
+        raise ValueError(f"{cfg.resume_from}: the recipe differs in {diff}")
+    if ck["step"] != src["steps"] or ck["step"] >= cfg.steps:
+        raise ValueError(f"{p}: step {ck['step']} (its run's steps {src['steps']}), the new run's steps {cfg.steps}")
+    return ck
+
+
 def lr_at(step: int, cfg: WalkerConfig) -> float:
     return cfg.lr * min(1.0, (step + 1) / cfg.warmup_steps)
 
@@ -435,6 +478,7 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
         print(f"{cfg.run_dir}: done ({result_path})", flush=True)
         if cfg.margins:
             _margins(cfg)
+            _pairs(cfg)
         with open(result_path) as f:
             return json.load(f)
     device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
@@ -455,9 +499,16 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
             step = ck["step"]
             print(f"resumed {cfg.run_dir} at step {step}", flush=True)
         else:
+            start = None
+            if cfg.resume_from:
+                ck = load_source(cfg, device)
+                model.load_state_dict(ck["model"])
+                opt.load_state_dict(ck["optimizer"])
+                step = start = ck["step"]
+                print(f"{cfg.run_dir}: from {cfg.resume_from} at step {step}", flush=True)
             with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
                 json.dump({"hint_walker": dataclasses.asdict(cfg), "walker_step": wstep, "n_max": n,
-                           "num_params": model.num_params(), "isolate_targets": iso}, f, indent=1)
+                           "num_params": model.num_params(), "isolate_targets": iso, "start_step": start}, f, indent=1)
             open(os.path.join(cfg.run_dir, "metrics.jsonl"), "w").close()
     print(f"{cfg.run_name or 'bench'}: {model.num_params():,} parameters, from {cfg.init} (step {wstep}), n {n}, "
           f"{hf.STARTS} starts x {hf.VARIANTS} queries per prompt", flush=True)
@@ -530,7 +581,7 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
     model.eval()
     trees = hd.episode_set(cfg.pilot_seed, cfg.pilot_trees, edges, nt, "deterministic")
     res = {"run": cfg.run_name, "seed": cfg.seed, "init": cfg.init, "walker_step": wstep, "status": "completed",
-           "cons_weight": cfg.cons_weight, "commit_weight": cfg.commit_weight,
+           "cons_weight": cfg.cons_weight, "commit_weight": cfg.commit_weight, "resume_from": cfg.resume_from,
            "end_step": step, "num_params": model.num_params(), "n_max": n,
            "gate_forests": forest_gate(model, cfg.score_seed, cfg.score_forests, edges, nt, n, iso, amp, cfg.eval_bs, device),
            "gate_pilot": pilot_gate(model, trees, cfg.pilot_seed, n, iso, amp, cfg.eval_bs, device),
@@ -543,7 +594,14 @@ def train(cfg: WalkerConfig, stop_after: int = None) -> dict:
     print_run(res)
     if cfg.margins:
         _margins(cfg)
+        _pairs(cfg)
     return res
+
+
+def _pairs(cfg: WalkerConfig) -> None:
+    """The 49 hint pairs (hint_pairs.py) on the final checkpoint: pairs.json."""
+    from .hint_pairs import evaluate
+    evaluate(cfg.run_dir, cfg.device, cfg.eval_bs)
 
 
 def _margins(cfg: WalkerConfig) -> None:
@@ -560,10 +618,12 @@ def _split_line(s: dict) -> str:
 
 
 def arm(r: dict) -> str:
-    """The arm by its weights (runs before the arms carry neither: consistency 1, no commitment)."""
+    """The arm by its weights (runs before the arms carry neither: consistency 1, no commitment); a run started from
+    another's checkpoint (resume_from) also by its steps."""
     cw, mw = r.get("cons_weight", 1.0), r.get("commit_weight", 0.0)
-    return {(1.0, 0.0): "main", (1.0, 0.1): "commit", (5.0, 0.0): "consist", (5.0, 0.1): "both"}.get(
+    a = {(1.0, 0.0): "main", (1.0, 0.1): "commit", (5.0, 0.0): "consist", (5.0, 0.1): "both"}.get(
         (cw, mw), f"consistency {cw:g}, commitment {mw:g}")
+    return f"{a}, {r['end_step']:,} steps" if r.get("resume_from") else a
 
 
 def print_run(r: dict) -> None:
@@ -587,6 +647,11 @@ def print_run(r: dict) -> None:
     print("- the split, with hints: " + _split_line(g["split_hints"]))
     sp = r["gate_pilot"].get("split_pilot", {})
     print("- the split on the pilot's trees: " + "; ".join(f"at {k}: {_split_line(v)}" for k, v in sp.items()))
+    ch = [c for c in r.get("checks", []) if c["step"] % 2000 == 0]
+    if ch:
+        print("- checks every 2,000 steps (stability / eligible, all forks): " + ", ".join(
+            f"{c['step']}: {_f(c['check']['cells']['stability'])} / {_f(c['check']['cells']['eligible, all forks'])}"
+            for c in ch))
     t = r["retry"]
     print(f"- step 3: the deterministic column {_f(t['deterministic'])} ± {_f(t['deterministic_se'])} (≥ 0.98), the "
           f"uniform column {_f(t['uniform'])}; keep {_f(t['keep_deterministic'])} / {_f(t['keep_uniform'])}, revise "
@@ -606,7 +671,8 @@ def report(run_dirs: list) -> dict:
             continue
         with open(p) as f:
             runs.append(json.load(f))
-    order = lambda r: (ARMS.index(arm(r)) if arm(r) in ARMS else len(ARMS), arm(r), r["seed"])  # noqa: E731
+    order = lambda r: (ARMS.index(arm(r).split(",")[0]) if arm(r).split(",")[0] in ARMS else len(ARMS), arm(r),  # noqa: E731
+                       r["seed"])
     runs.sort(key=order)
     for r in runs:
         print_run(r)

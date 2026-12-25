@@ -6006,6 +6006,132 @@ def test_hint_walker_arms():
         assert set(rep) == {"main", "both"} and "| both | s0 |" in out.getvalue() and "(both: consistency weight 5" in out.getvalue()
 
 
+def test_hint_pairs():
+    """The 49 hint pairs (hint_pairs.py): the queries (classes to tokens, empty for an invalid first walk); (a), the
+    best fixed policy, the held-out choice and the intended pairs on hand tables; with an oracle walker every
+    failure has an acceptable pair, the intended and the best policies give 1.0 (overall 0.75), and a walker that
+    ignores the disfavorite fails the intended pairs but keeps by favoring A2 and revises by favoring B; a tiny run evaluated, refusals, the report."""
+    import contextlib
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_pairs as hp
+    from looped_lm.extrap import hint_walker as hw
+    E = hf.HINT_EMPTY
+    lab = {"X": 20, "A": 21, "B": 22, "A1": 23, "A2": 24, "B1": 25, "B2": 26, "Bs": {25, 26}}
+    q = hp.pair_queries(lab, 20)
+    assert len(q) == 49 and q[0] == [20, E, E] and q[hp.PAIRS.index(("A", "A1"))] == [20, 21, 23]
+    assert q[hp.PAIRS.index(("B2", "empty"))] == [20, 26, E] and hp.pair_queries(None, 20) == [[20, E, E]] * 49
+    # hand tables: 4 trees; tree 3 invalid
+    keep, rev = np.zeros((4, 49)), np.zeros((4, 49))
+    im, ix = hp.PAIRS.index(("empty", "A1")), hp.PAIRS.index(("empty", "A"))
+    keep[0, im] = keep[1, im] = keep[2, 5] = 1
+    rev[:3, ix] = 1
+    rev[1, 7] = 1
+    valid = np.array([1.0, 1, 1, 0])
+    sm = hp.summarize(keep, rev, valid)
+    assert abs(sm["some_pair"]["rate"] - 0.75) < 1e-12 and sm["some_pair"]["match"] == 0.75
+    b = sm["best"]
+    assert b["match"] == "favor empty, avoid A1" and b["mismatch"] == "favor empty, avoid A"
+    assert abs(b["rate"] - (4 * 0.5 + 8 * 0.75) / 12) < 1e-12 and abs(b["overall"] - (4 * .75 + 4 * .5 + 4 * .75) / 16) < 1e-12
+    assert sm["intended"] == b and sm["best_held_out"]["mismatch"] == "favor empty, avoid A"
+    assert sm["top_match"][0] == {"pair": "favor empty, avoid A1", "rate": 0.5}
+    # oracle walkers on the pilot's trees
+
+    def fake(rule):
+        def go(model, prompt, queries, n, iso, amp, bs, dev, p_at=None):
+            out = np.array([[_oracle_walk(hf.structure(prompt[i].tolist()), *[int(v) for v in qq], n, rule)
+                             for qq in queries[i]] for i in range(len(prompt))])
+            return out if p_at is None else (out, np.zeros((*out.shape[:2], 2049)))
+        return go
+    trees = hd.episode_set(6, 12, 160, 8, "deterministic")
+    ign = lambda st_, x, f, d: hf.eligible(st_, x, f, E)[0]  # noqa: E731
+    for rule in (None, ign):
+        with um.patch.object(hw, "greedy_walks", fake(rule)), um.patch.object(hp, "greedy_walks", fake(rule)):
+            prompt, sts, labels, _ = hw.first_attempt(None, trees, 10, True, False, 4, "cpu")
+            qs = torch.tensor([hp.pair_queries(lab_, int(trees["x"][i])) for i, lab_ in enumerate(labels)])
+            dec = hp.pair_walks(None, prompt, qs, 10, True, False, 4, "cpu")
+            assert dec.shape == (12, 49, 10)
+            sm = hp.summarize(*hp.tables(labels, sts, dec))
+        assert sm["first_valid"] == 1.0 and sm["some_pair"]["rate"] == 1.0
+        assert sm["best"]["rate"] == 1.0 and abs(sm["best"]["overall"] - 0.75) < 1e-12
+        if rule is None:
+            assert sm["intended"]["rate"] == 1.0
+        else:
+            assert sm["intended"]["keep"] == 0.0 and sm["intended"]["revise"] == 0.0
+            assert sm["best"]["match"] == "favor A2, avoid empty" and sm["best"]["mismatch"] == "favor B, avoid empty"
+    # a tiny run
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(init=wd, out_dir=d, steps=2, batch_size=2, check_interval=2, check_forests=3, score_forests=4,
+                  pilot_trees=4, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(run_name="hw", **kw))
+            rd = os.path.join(d, "hw")
+            assert os.path.exists(os.path.join(rd, "pairs.json"))
+            os.remove(os.path.join(rd, "pairs.json"))
+            r = hp.evaluate(rd, "cpu", 2)
+            assert hp.evaluate(rd, "cpu", 2) == r
+            hp.main(["--report", rd])
+        assert r["n"] == 4 and r["step"] == 2 and "| hw | 2 |" in out.getvalue() and "(b) the best fixed policy" in out.getvalue()
+        assert r["result_json"]["first_valid"] == r["first_valid"]
+        os.remove(os.path.join(rd, "pairs.json"))
+        os.remove(os.path.join(rd, "ckpt_latest.pt"))
+        try:
+            hp.evaluate(rd, "cpu", 2)
+            raise AssertionError("no checkpoint")
+        except FileNotFoundError:
+            pass
+
+
+def test_hint_walker_resume_from():
+    """A run started from another's final checkpoint (resume_from) for more steps equals one uninterrupted run of
+    the same recipe; its config records the start step, its checks cover only its own steps, the report labels it;
+    refusals: a recipe that differs, no more steps, the source not completed, the run's own directory."""
+    import contextlib
+    import io
+    import shutil
+    from looped_lm.extrap import hint_walker as hw
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(init=wd, out_dir=d, batch_size=2, check_forests=3, score_forests=4, pilot_trees=4, log_interval=1,
+                  ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2, margins=0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(run_name="src", steps=2, check_interval=2, **kw))
+            hw.train(hw.WalkerConfig(run_name="full", steps=4, check_interval=2, **kw))
+            r = hw.train(hw.WalkerConfig(run_name="long", steps=4, check_interval=2, resume_from=os.path.join(d, "src"), **kw))
+            hw.report([os.path.join(d, x) for x in ("src", "long")])
+        a = torch.load(os.path.join(d, "long", "ckpt_latest.pt"), weights_only=False)["model"]
+        b = torch.load(os.path.join(d, "full", "ckpt_latest.pt"), weights_only=False)["model"]
+        assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+        with open(os.path.join(d, "long", "config.json")) as f:
+            assert json.load(f)["start_step"] == 2
+        assert [c["step"] for c in r["checks"]] == [4] and r["end_step"] == 4
+        assert "| main, 4 steps | s0 |" in out.getvalue()
+        for bad, err in ((dict(steps=4, lr=1e-3), ValueError), (dict(steps=2), ValueError)):
+            try:
+                hw.train(hw.WalkerConfig(run_name="bad", check_interval=2, resume_from=os.path.join(d, "src"), **{**kw, **bad}))
+                raise AssertionError(bad)
+            except err:
+                pass
+            shutil.rmtree(os.path.join(d, "bad"), ignore_errors=True)
+        os.remove(os.path.join(d, "src", "result.json"))
+        try:
+            hw.train(hw.WalkerConfig(run_name="bad", steps=4, check_interval=2, resume_from=os.path.join(d, "src"), **kw))
+            raise AssertionError("not completed")
+        except FileNotFoundError:
+            pass
+        try:
+            hw.WalkerConfig(run_name="long", steps=4, check_interval=2, resume_from=os.path.join(d, "long"), **kw).validate()
+            raise AssertionError("own directory")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
