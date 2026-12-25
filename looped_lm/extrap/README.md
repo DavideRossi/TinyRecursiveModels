@@ -6086,7 +6086,7 @@ from the learned walker's greedy retry, not its soft probabilities. Its training
 eligible children, not how that mass is split among them, and a near-even split would make the
 objective behave like the uniform walker's. Step 5 is unchanged.
 
-## Hintable walker, steps 2 and 3: the learned walker and the retry with hand-supplied hints (planned)
+## Hintable walker, steps 2 and 3: the learned walker and the retry with hand-supplied hints (the gate fails in 0 of 3; step 3's deterministic column 0 of 3)
 
 `docs/Hintable_walker_proposal.md`, steps 2 and 3, is the reference. This section records how they are
 built, the decisions and the predictions set before results. Code: `hint_forest.py` (the forests, the
@@ -6212,6 +6212,69 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.hint_walker --report checkpoints/extrap/blrW_*
 ```
+
+### Result (the gate fails in 0 of 3; step 3's deterministic column ≥ 0.98 in 0 of 3)
+
+All three jobs completed their 10,000 steps (about 32 minutes each; the bench 186.8 ms per step).
+The gate on 2,000 held-out forests (split eval seed 91234) and the pilot's 2,000 trees (89012). As
+produced (`hint_walker --report`; each cell's line is ≥ 0.98, misses in bold):
+
+| seed | set | valid walks | eligible: all / three-way / favorite at its own node | stability: all / in-tree / off-tree | forks (three-way, own node, stability) |
+|---|---|---|---|---|---|
+| s0 | held-out forests | 0.989 | 0.986 / **0.970** / 0.986 | **0.946** / 0.939 / 0.956 | 10338 (3727, 811, 6726) |
+| s0 | the pilot's trees | 0.999 | 0.996 / – / 0.996 | **0.950** / 0.946 / 0.956 | 3996 (0, 472, 3204) |
+| s1 | held-out forests | 0.992 | 0.986 / **0.978** / 0.991 | **0.948** / 0.944 / 0.953 | 10353 (3736, 797, 6747) |
+| s1 | the pilot's trees | 0.993 | 0.993 / – / 0.996 | **0.949** / 0.940 / 0.965 | 3994 (0, 466, 3194) |
+| s2 | held-out forests | 0.993 | **0.957** / **0.950** / 0.990 | **0.876** / 0.872 / 0.882 | 10249 (3715, 793, 6639) |
+| s2 | the pilot's trees | 0.995 | 0.981 / – / 0.994 | **0.889** / 0.879 / 0.908 | 3992 (0, 470, 3202) |
+
+(The pilot's trees are binary: no three-way forks.)
+
+- **Step 3** (the pilot's 2,000 trees; 12 failures per tree), s0 / s1 / s2:
+
+  | | s0 | s1 | s2 |
+  |---|---|---|---|
+  | the deterministic column (≥ 0.98) | **0.976** ± 0.002 | **0.966** ± 0.003 | **0.909** ± 0.004 |
+  | the uniform column | 0.993 | 0.981 | 0.958 |
+  | keep: deterministic / uniform | 0.945 / 0.995 | 0.936 / 0.982 | 0.814 / 0.960 |
+  | revise | 0.992 | 0.980 | 0.957 |
+  | first walks valid | 0.998 | 0.992 | 0.996 |
+  | overall: deterministic / uniform (ceiling 0.75) | 0.734 / 0.746 | 0.727 / 0.739 | 0.692 / 0.728 |
+
+- **Valid walks by the start's height** (forests): 0.983–0.995 at every height, every seed.
+- **Eligible by fork tag** (forests), s0 / s1 / s2: favorite applies 0.972 / 0.964 / 0.904; a
+  collision on a child 0.975 / 0.975 / 0.775; disfavorite applies 0.997 / 0.995 / 0.981; both 0.992 /
+  0.989 / 0.986; non-child hints only 0.985 / 0.991 / 0.986; nothing 0.996 / 0.997 / 0.988.
+- **How the walker splits probability among eligible children** (no prediction), forests with empty
+  hints, s0 / s1 / s2: the top child's mean share 0.889 / 0.878 / 0.854 (two-way 0.904 / 0.896 /
+  0.867, three-way 0.860 / 0.844 / 0.831), the mass outside the eligible set 0.018 / 0.019 / 0.024;
+  share ≥ 0.99 at 36% / 31% / 21% of forks, below 0.7 at 14% / 16% / 19% (counting the 108 / 131 /
+  145 three-way forks below 0.5, which the report's histogram leaves out: its first bin starts at 0.5). With hints, about the same
+  (0.887 / 0.879 / 0.859). On the pilot's trees, at X 0.900 / 0.892 / 0.865, at A 0.904 / 0.891 / 0.869.
+- **Trajectory** (checks on 500 forests, stability / eligible, all forks, at steps 2,000, 6,000,
+  10,000): s0 0.872 / 0.932, 0.900 / 0.956, 0.942 / 0.984; s1 0.865 / 0.934, 0.903 / 0.975, 0.951 /
+  0.977; s2 0.890 / 0.928, 0.879 / 0.949, 0.882 / 0.961. s0 and s1 were still rising at the end, s2
+  flat; by decision 4 the gate reads the final checkpoint.
+
+**The predictions:**
+
+| | Prediction | Result |
+|---|---|---|
+| The gate | Passes in 3 of 3; stability the least certain part | **Missed:** 0 of 3. Stability fails on every seed and both sets (0.876–0.951); three-way forks on every seed (0.950–0.978); s2 also eligible at all forks (0.957). Valid walks and a favorite at its own node pass |
+| Step 3, the deterministic column | ≥ 0.98 in 3 of 3 | **Missed:** 0 of 3 (0.976, 0.966, 0.909) |
+| How the walker splits probability among eligible children | No prediction | Mean top share 0.85–0.89 |
+
+**Readings:**
+- **Step 3's deterministic shortfall is the stability failure.** On a match the deterministic hints
+  are (empty, A₁); at X, A₁ is not a child, so A and B are both eligible, and the walk keeps X → A only
+  if the non-child hint leaves the walker's own choice unchanged, which is what stability measures. The
+  keep rates track forest stability: 0.945 / 0.946, 0.936 / 0.948, 0.814 / 0.876. In the uniform
+  column the favorite A leaves A alone eligible at X, so nothing rests on stability (keep 0.960–0.995);
+  revise, which needs the disfavorite only, holds at 0.957–0.992.
+- **Untested: why stability fails (margins).** The eligible-set loss never asks the walker to commit
+  among eligible children (mean top share 0.85–0.89), so near-ties are common, and a near-tie's greedy
+  choice flips under any small push from an irrelevant hint; the consistency term brings the
+  distributions close, not their argmaxes equal.
 
 ## Open directions
 
