@@ -227,7 +227,12 @@ is not interpreted, not that it is not run.
    sees them. This stage always uses that mapping, recorded as harness
    assistance. The mapping also closes a channel through which a walker
    could communicate with irrelevant names. An unassisted run is reported
-   separately.
+   separately. Compute $P_W$ from the walker's greedy retry, not its soft
+   probabilities: for each of the 49 pairs, $P_W(t\mid G,h)$ is 1 for the leaf
+   the greedy retry reaches and 0 for the others. The walker's training fixes
+   only the mass on eligible children, not how that mass is split among them,
+   and a near-even split would make the objective behave like the uniform
+   walker's, which failed in the pilot.
 5. **Continuous hints,** in parallel with step 4. Write vectors directly
    into the same two slots. Fix them before the retry. During training,
    teacher-force each target path in *T* and propagate gradients through the

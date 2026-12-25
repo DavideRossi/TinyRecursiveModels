@@ -5849,7 +5849,7 @@ start is 0, one scoring):
   "any exit" term pushes O's score down, because with the lock at 13/509 of layer 1, finding and
   copying the four exits is the first key-free gain.
 
-## Hintable walker, step 1: the pilot with procedural walkers (built; not run)
+## Hintable walker, step 1: the pilot with procedural walkers (deterministic: the oracle passes 3 of 3, C1's merge 0 of 3; uniform: 0 of 3)
 
 The question, the criteria and the predictions are in `docs/Hintable_walker_proposal.md` (the
 reference for this line). This section records how the pilot is built, the decisions the proposal
@@ -5994,6 +5994,95 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.hint_pilot --report checkpoints/extrap/blrH_*
 ```
+
+### Result (deterministic walker: the oracle passes 3 of 3, C1's merge 0 of 3 on the matched groups; uniform walker: 0 of 3 with either)
+
+All six jobs completed their 10,000 steps (22–23 minutes each, L40S), scored on split eval seed 89012,
+2,000 trees per seed (and 2,000 with held-out types). As produced (`hint_pilot --report`), main:
+
+| walker, merge | overall (≥ 0.70), s0 / s1 / s2 | matched groups (≥ 0.90) | match / mismatch retry success | favorite off / disfavorite off | learned policy (match; mismatch), the modal pair |
+|---|---|---|---|---|---|
+| deterministic, oracle | 0.738 / 0.742 / 0.735 | 0.928 / 0.947 / 0.911 | 0.967 / 0.493; 0.974 / 0.497; 0.952 / 0.495 | 0.737 / 0.258; 0.740 / 0.257; 0.734 / 0.259 | favor A₁, avoid A₁; favor A, avoid A (all three) |
+| deterministic, C1 | 0.726 / 0.731 / 0.715 | 0.835 / 0.867 / 0.791 | 0.945 / 0.479; 0.961 / 0.481; 0.906 / 0.478 | 0.726 / 0.250; 0.731 / 0.251; 0.715 / 0.259 | favor empty, avoid A₁; favor empty, avoid A (s2: favor A₁, avoid A₁ on a match) |
+| uniform, oracle | 0.496 / 0.497 / 0.496 | 0.000 / 0.000 / 0.000 | 0.483 / 0.251; 0.486 / 0.250; 0.484 / 0.251 | 0.496 / 0.438 (each) | favor empty, avoid A₁ in both conditions |
+| uniform, C1 | 0.600 / 0.598 / 0.605 | 0.000 / 0.001 / 0.000 | 0.457 / 0.472; 0.456 / 0.468; 0.462 / 0.480 | 0.600 / 0.437; 0.598 / 0.437; 0.605 / 0.437 | favor empty, avoid A₁; favor empty, avoid A |
+
+- **The criterion:** deterministic walker, the oracle holds (3 of 3), C1's merge doesn't (0 of 3:
+  overall ≥ 0.70 in every seed, the matched groups 0.79–0.87). Uniform walker: 0 of 3 with either.
+- **The controls** (all 36): overall 0.494–0.500. Each learned a constant policy worth 0.50 (avoid A₁
+  everywhere, or avoid A everywhere); the match probe on their o″ is 0.500.
+- **The identity check:** h₁ decodes A and h₃ decodes A₁ in 1.000 of trees, every seed; iteration 2,
+  at the fork it never saw, splits about evenly (0.40–0.46 on A₁, 0.38–0.47 on A₂). The requirement's
+  visit rate 0.997–0.999.
+- **C1's merge on absent names:** C1's frozen readout picks the required type of the two on C1's o′ in
+  0.999–1.000 (on the oracle's o′, 0.48–0.51: that readout was trained on C1's code, not on the
+  injection).
+- **The learned policies, deterministic:** every main head set learned an optimal policy within
+  {empty, A, A₁} (trees with all four pairs optimal: oracle 0.90–0.93, C1 0.78–0.86). The oracle's names
+  the same node in both slots (favor A₁, avoid A₁; favor A, avoid A) and relies on the disfavorite
+  winning the collision; C1's is the intended one (s2: the collision form on a match). Disabling the
+  favorite leaves overall unchanged in all six (within 0.002); disabling the disfavorite gives
+  0.250–0.259.
+- **Uniform: the favorite slot never carries A.** The keep revision on a match (favor A, avoid A₁) is
+  made in 0.000–0.002 of trees in every uniform main head set. With C1's merge the head uses the match
+  through the disfavorite alone (revise on a mismatch in 0.87–0.93), the disfavorite-only policy,
+  whose ceiling is 62.5%; it reached 0.60. With the oracle it learned no use of the match at all: the
+  constant policy (0.50), the match probe on o″ 0.501 / 0.500 / 0.501, and neither feedback head
+  attends to h₁ (the entry carrying A and its type: 0.00–0.02), both on h₂ and h₃.
+- **Trajectory, uniform s0 (checks):** every head set at 0.438 at step 0 (no feedback); oracle main
+  rose to 0.49–0.50 from step 5,000; C1 main passed 0.50 at step 2,500 and was at 0.595–0.603 from step
+  6,000.
+- **Hints:** the argmax of an empty-class hint was never the learned empty entry (0.000 in every main
+  head set): it was always a name outside the tree. A₂ was named in 0.3–2.2% of hints; B, B₁, B₂ in at
+  most 0.1%.
+- **Probes on o″, main** (fit on even trees, scored on odd): the match 0.93–0.96 (deterministic, both
+  merges; uniform with C1), 0.50 (uniform, oracle); A₁ among the tree's seven 0.91–0.98; A among the
+  seven 0.55–0.59 deterministic, 0.52–0.54 uniform with C1, 0.14–0.27 uniform with the oracle, while
+  the deterministic head sets make the revise hint (avoid A) in 0.96–0.99 of mismatched trees: the
+  linear probe understates what the projection reads. Floor (A on o′) 0.14–0.16, chance 1/7; ceilings
+  (A on h₁, A₁ on h₃) 1.000.
+- **Held-out types, main:** deterministic −0.010 to −0.021, uniform −0.005 to +0.000.
+
+**The predictions,** as the rules produced them:
+
+| | Prediction | Result |
+|---|---|---|
+| The pilot, either walker | Pass | **Missed:** deterministic passes with the oracle only; uniform fails |
+| C1's merge on absent names | Within 0.02 of the oracle | Deterministic **met** (−0.013, −0.011, −0.020); uniform **missed** (+0.101 to +0.109, the oracle having learned no use of the match) |
+| Held-out types | Within 0.02 of trained types | Deterministic **missed** (oracle s1 −0.021; the others −0.010 to −0.015); uniform **met** |
+| The identity check | ≥ 0.98 | **Met** (1.000) |
+| Every control | Within 0.02 of 0.50 | **Met** (0.494–0.500) |
+| Slot ablation, record-reachable | Deterministic 75% / 25%; uniform 62.5% / 50% or 37.5% | Deterministic: **met in 4 of 6** by the report's rule; uniform: **not read** (no main head set learned an optimal policy) |
+
+**A flag on my ablation rule:** it compares the measured values with the table's for a perfect head.
+C1 s0 (0.726 / 0.250) and s2 (0.715 / 0.259) are "missed" only because those heads are below 0.75
+overall to begin with; in all six, disabling the favorite changes nothing and disabling the
+disfavorite drops to 0.25, the pattern the prediction describes.
+
+**Untested,** readings:
+- **why the uniform walker fails (the order in which the slots learn):** before the head detects the
+  match, favoring A helps on a match (1/2 against 1/4 with no hint) but hurts on a mismatch (0 against
+  1/4), and mismatches are twice as common among failures, so the favorite's probability on A sinks
+  early. Avoiding A₁ or A never hurts on average, so the disfavorite slot learns first. Once it has,
+  favoring A would help (on a mismatch, where the disfavorite names A, the collision rule makes it
+  harmless), but its probability is already tiny and the softmax gradient scales with it. The
+  deterministic walker never needs the favorite slot. This fits the caution from the tiny-walker check
+  before the runs (empty hints already earn a uniform walker 1 in 4, so naming gains less);
+- C1's merge falls short on the matched groups, not on overall: each condition is 0.90–0.96, and a
+  matched group needs all four.
+
+**The decision.** By the proposal's rule (if the pilot fails, read the probes on o″), the probes put
+the match and A₁ in o″, so the failure lies in naming, not in the merge. The learned walker (steps 2
+and 3) goes ahead on the deterministic walker's pass with the oracle (3 of 3), its reference. As
+measured, for the record: the match and A₁ read from o″ in the uniform runs with C1's merge (0.93–0.94,
+0.91–0.92); with the oracle the uniform head's o″ has no match (probe 0.50) and its feedback heads don't
+attend to h₁; A reads 0.52–0.54 by the linear probe, which understates what the projections read (the
+deterministic heads name A in 0.96–0.99 of trees with the probe at 0.55–0.59).
+
+**The proposal changed after the pilot** (`docs/Hintable_walker_proposal.md`, step 4): P_W is computed
+from the learned walker's greedy retry, not its soft probabilities. Its training fixes only the mass on
+eligible children, not how that mass is split among them, and a near-even split would make the
+objective behave like the uniform walker's. Step 5 is unchanged.
 
 ## Open directions
 
