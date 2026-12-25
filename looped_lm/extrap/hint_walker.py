@@ -287,6 +287,18 @@ def gate_set(model, tok: torch.Tensor, qpos: torch.Tensor, starts: torch.Tensor,
     """The gate's three parts on prompts tok [N, S] whose queries come in groups of VARIANTS (the original, then
     the variants), one per start: starts [N, J], hints [N, J, 2]."""
     acc = new_acc()
+    for i0, t, dec, tdec, P, _ in gate_passes(model, tok, qpos, n, isolate_targets, amp, bs, dev):
+        for b in range(len(t)):
+            analyze(acc, t[b].tolist(), starts[i0 + b].tolist(), hints[i0 + b].tolist(), dec[b], tdec[b], P[b])
+    return finish(acc, pilot=starts.shape[1] == 1)
+
+
+@torch.no_grad()
+def gate_passes(model, tok: torch.Tensor, qpos: torch.Tensor, n: int, isolate_targets: bool, amp: bool, bs: int, dev,
+                teacher_probs: bool = False):
+    """Per batch of bs prompts: (i0, tokens, dec [b, Q, n] the greedy decodes, tdec [b, Q, n] the argmax
+    teacher-forced along each group's original greedy walk, P the greedy pass's probabilities [b, Q, n, V], and the
+    teacher-forced pass's if teacher_probs, else None)."""
     wids = walk_ids(model.config.vocab_size, dev, True)
     base = (torch.arange(len(qpos), device=dev) // hf.VARIANTS) * hf.VARIANTS
     for i0 in range(0, len(tok), bs):
@@ -294,10 +306,8 @@ def gate_set(model, tok: torch.Tensor, qpos: torch.Tensor, starts: torch.Tensor,
         lp = run_queries(model, t, qpos, n, isolate_targets, amp)
         dec = wids[lp.argmax(-1)]                                                          # [b, Q, n]
         tf = run_queries(model, t, qpos, n, isolate_targets, amp, teacher=dec[:, base, :n - 1])
-        tdec, P, dec = wids[tf.argmax(-1)].cpu().numpy(), lp.exp().cpu().numpy(), dec.cpu().numpy()
-        for b in range(len(t)):
-            analyze(acc, t[b].tolist(), starts[i0 + b].tolist(), hints[i0 + b].tolist(), dec[b], tdec[b], P[b])
-    return finish(acc, pilot=starts.shape[1] == 1)
+        ptf = tf.exp().cpu().numpy() if teacher_probs else None
+        yield i0, t.cpu(), dec.cpu().numpy(), wids[tf.argmax(-1)].cpu().numpy(), lp.exp().cpu().numpy(), ptf
 
 
 def forest_gate(model, seed: int, size: int, edges: int, nt: int, n: int, iso: bool, amp: bool, bs: int, dev) -> dict:
@@ -313,24 +323,34 @@ def pilot_gate(model, trees: dict, seed: int, n: int, iso: bool, amp: bool, bs: 
 # ---------------------------------------------------------------- step 3
 
 @torch.no_grad()
-def greedy_walks(model, prompt: torch.Tensor, queries: torch.Tensor, n: int, iso: bool, amp: bool, bs: int, dev):
-    """[N, Q, n] greedy decodes (tokens) of queries [N, Q, 3] on prompts [N, P]."""
-    out = []
+def greedy_walks(model, prompt: torch.Tensor, queries: torch.Tensor, n: int, iso: bool, amp: bool, bs: int, dev,
+                 p_at: int = None):
+    """[N, Q, n] greedy decodes (tokens) of queries [N, Q, 3] on prompts [N, P]; with p_at, also the probabilities
+    over the walk's outputs at iteration p_at (0-based) [N, Q, V]."""
+    out, ps = [], []
     wids = walk_ids(model.config.vocab_size, dev, True)
     for i0 in range(0, len(prompt), bs):
         tok, qpos = hf.with_queries(prompt[i0:i0 + bs], queries[i0:i0 + bs])
         lp = run_queries(model, tok.to(dev), qpos, n, iso, amp)
         out.append(wids[lp.argmax(-1)].cpu())
-    return torch.cat(out).numpy()
+        if p_at is not None:
+            ps.append(lp[:, :, p_at].exp().cpu())
+    dec = torch.cat(out).numpy()
+    return dec if p_at is None else (dec, torch.cat(ps).numpy())
 
 
-def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev) -> dict:
-    """Step 3 on the pilot's trees (module docstring)."""
+def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, rows: bool = False) -> dict:
+    """Step 3 on the pilot's trees (module docstring); rows: also, per tree with a valid first walk, the first
+    walk's top share at X and where the deterministic keep walk left X > A > A2."""
     prompt = hf.pilot_prompt(trees["tok"])
     N, E = len(prompt), hf.HINT_EMPTY
     X = trees["x"]
-    first = greedy_walks(model, prompt, torch.stack([X, torch.full_like(X, E), torch.full_like(X, E)], -1)[:, None],
-                         n, iso, amp, bs, dev)[:, 0]
+    q0 = torch.stack([X, torch.full_like(X, E), torch.full_like(X, E)], -1)[:, None]
+    if rows:
+        first, p1 = greedy_walks(model, prompt, q0, n, iso, amp, bs, dev, p_at=1)
+        first, p1 = first[:, 0], p1[:, 0]
+    else:
+        first = greedy_walks(model, prompt, q0, n, iso, amp, bs, dev)[:, 0]
     sts = [hf.structure(prompt[i].tolist()) for i in range(N)]
     labels, qs = [], []
     for i in range(N):
@@ -365,7 +385,20 @@ def retry(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev) -> dic
         rev.append(w["valid"] and len(w["path"]) == 3 and w["path"][1] == lab["B"] and w["path"][2] in lab["Bs"])
     kd, ku, rv, va = (np.array(v, dtype=float) for v in (keep_det, keep_uni, rev, valid))
     det, uni = (4 * kd + 8 * rv) / 12, (4 * ku + 8 * rv) / 12
-    return {"n": N, "first_valid": float(va.mean()), "keep_deterministic": float(kd.mean()),
+    extra = {}
+    if rows:
+        extra["rows"] = []
+        for i in range(N):
+            lab = labels[i]
+            if lab is None:
+                continue
+            x = int(X[i])
+            path = walk_check(dec[i, 0].tolist(), x, sts[i])["path"]
+            at = ("kept" if keep_det[i] else "other" if path[0] != x else "at X" if len(path) < 2 or path[1] != lab["A"]
+                  else "at A" if len(path) < 3 or path[2] != lab["A2"] else "other")
+            extra["rows"].append({"share_x": _split_row(p1[i], sts[i]["kids"][x])[0], "keep_deterministic": keep_det[i],
+                                  "keep_uniform": keep_uni[i], "failed": at})
+    return {**extra, "n": N, "first_valid": float(va.mean()), "keep_deterministic": float(kd.mean()),
             "keep_uniform": float(ku.mean()), "revise": float(rv.mean()),
             "deterministic": float(det.mean()), "deterministic_se": float(det.std() / math.sqrt(N)),
             "uniform": float(uni.mean()), "overall_deterministic": float(((4 * va + 4 * kd + 4 * rv) / 16).mean()),

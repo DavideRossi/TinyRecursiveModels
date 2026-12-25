@@ -199,6 +199,7 @@ extrap/hint_data.py     the hintable walker's pilot, the episodes: C1's requirem
 extrap/hint_pilot.py    the hintable walker's pilot: the frozen walker teacher-forced along the first path, C1's frozen merge (or the oracle), the second merge with two heads and null entries, the two hint projections over all names plus empty, the 49-pair objective; 8 head sets per (walker, seed); the score, the causal check, ablation, the learned policy, probes, the report: python -m looped_lm.extrap.hint_pilot
 extrap/hint_forest.py   the hintable walker, steps 2 and 3, the data: forests in stage C's prompt shape (160 edges, 8 listed leaves, branching 2–3, depth up to 3), 4 starts × 4 hint variants per prompt, the hint table, the eligible-set rule, the reference variants, the query mask (each query sees the prompt and itself), the pilot's trees in the walker's format
 extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term; the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
+extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -6276,6 +6277,42 @@ produced (`hint_walker --report`; each cell's line is ≥ 0.98, misses in bold):
   choice flips under any small push from an irrelevant hint; the consistency term brings the
   distributions close, not their argmaxes equal.
 
+### The margin check (planned; no training)
+
+One evaluation job on the three trained walkers (`ckpt_latest.pt`, step 10,000), on the gate's own
+sets (the 2,000 held-out forests and the pilot's 2,000 trees). Code: `hint_margin.py`.
+
+- **Stability by margin:** at every fork in the stability measurement (the same forks as the gate's:
+  a fork on the original query's greedy walk where a slot names a non-child), the reference variant's
+  top share among the eligible children (its probabilities, teacher-forced along the original's walk,
+  renormalized over the eligible set), and whether the greedy choice flipped. Stability binned by that
+  share (0.5–0.6, 0.6–0.7, 0.7–0.8, 0.8–0.9, 0.9–0.99, ≥ 0.99), with counts, and the fraction of all
+  flips at forks below 0.7. Two rows added: below 0.5 (possible at three-way forks with three eligible
+  children; counted as below 0.7), and forks with one eligible child (share 1 by definition, so not a
+  margin; reported apart, their flips counted in the fraction's denominator, not its numerator).
+- **Step 3's keep cases** (trees with a valid first walk): the deterministic keep binned by the
+  empty-hint walk's top share at X (that walk is the match hints' reference at X), with counts, the
+  fraction of keep failures below 0.7, and where the failures left X → A → A₂ (at X, at A, other); the
+  uniform keep by bin beside it.
+- **A check of the checkpoint:** stability and keep recomputed, printed beside `result.json`'s.
+
+**Readings,** set before results:
+- if at least 0.8 of flips fall at forks with top share below 0.7, the instability is a margin
+  problem; the next run adds a commitment term (the entropy of the walker's distribution renormalized
+  over the eligible set, weight 0.1), everything else unchanged;
+- if the flips are spread across confident forks, irrelevant hints actively push the walker; the next
+  run raises the consistency term's weight to 5 instead.
+
+Either way the gate is unchanged, and the run waits for a go.
+
+**Command:**
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrW_margin --time=00:30:00 slurm/extrap.sbatch hint_margin \
+    checkpoints/extrap/blrW_s0 checkpoints/extrap/blrW_s1 checkpoints/extrap/blrW_s2
+python -m looped_lm.extrap.hint_margin --report checkpoints/extrap/blrW_*
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -6893,3 +6930,8 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     disfavorite or change under non-child hints; step 3 with oracle walkers (both columns 1.0, overall
     0.75) and with one that ignores the disfavorite; tiny runs (the checks, the gate on forests and on the
     pilot's trees, step 3, resume equal to an uninterrupted run, refusals, the report).
+  - the margin check: its forks are the gate's stability forks (oracle decodes, and a walker that flips
+    under non-child hints), the reference's share among eligible children by hand; the bins, the
+    one-child row, the fraction of flips below 0.7 on hand rows; step 3's per-tree rows with oracle
+    walkers (all kept) and with walkers failing at X or at A; a tiny run evaluated, stability and keep
+    equal to result.json's; refusals (no checkpoint, a checkpoint short of the final step); the report.

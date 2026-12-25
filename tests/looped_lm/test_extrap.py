@@ -5845,6 +5845,118 @@ def test_hint_walker_runs():
                 pass
 
 
+def test_hint_margin():
+    """The margin check (hint_margin.py): its forks are the gate's stability forks (oracle decodes, a walker that
+    flips under non-child hints), the reference's share among eligible children by hand; the bins, the one-child
+    row, the fraction of flips below 0.7 on hand rows; step 3's per-tree rows with oracle walkers (all kept) and with
+    walkers failing at X (a non-child disfavorite flips X's choice) or at A (the disfavorite ignored); a tiny run
+    evaluated, its recomputed stability and keep equal to result.json's; refusals; the report."""
+    import contextlib
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_margin as hm
+    from looped_lm.extrap import hint_walker as hw
+    E = hf.HINT_EMPTY
+    rng = np.random.default_rng(0)
+    fb = hf.forest_batch("eval", 3, 0, 30, 160, 8, 10)
+    flip = lambda st_, x_, f_, d_: hf.eligible(st_, x_, f_, d_)[-1 if (f_, d_) == (E, E) else 0]  # noqa: E731
+    for rule in (None, flip):
+        acc, rows = hw.new_acc(), []
+        for i in range(len(fb["tok"])):
+            tok = fb["tok"][i].tolist()
+            dec, tdec = _oracle_decodes(tok, fb["qpos"][0].tolist(), 10, rule)
+            P = rng.dirichlet(np.ones(2049), size=(16, 10))
+            hw.analyze(acc, tok, fb["starts"][i].tolist(), fb["hints"][i].tolist(), dec, tdec, P)
+            r = hm.stability_rows(tok, fb["starts"][i].tolist(), fb["hints"][i].tolist(), dec, tdec, P)
+            rows += r
+            st = hf.structure(tok)
+            s, (f, d) = int(fb["starts"][i][0]), fb["hints"][i][0].tolist()
+            for k, x, y in hw.walk_check(dec[0].tolist(), s, st)["forks"]:
+                rv = hf.ref_variant(st, x, f, d)
+                if rv:
+                    el = hf.eligible(st, x, f, d)
+                    pe = P[rv, k][[e - 11 for e in el]]
+                    assert abs(r[0][0] - pe.max() / pe.sum()) < 1e-9 and r[0][2] == len(el)
+                    break
+        assert [b for _, b, _ in rows] == acc["stable"] and len(rows) > 50
+        assert all(b for _, b, _ in rows) == (rule is None)
+    # the bins on hand rows
+    rows = [(0.45, False, 3), (0.55, True, 2), (0.65, False, 2), (0.75, False, 2), (0.995, True, 2), (1.0, False, 1),
+            (0.95, True, 3)]
+    b = hm.binned(rows)
+    assert [x["n"] for x in b["bins"]] == [1, 1, 1, 1, 0, 1, 1] and [x["fails"] for x in b["bins"]] == [1, 0, 1, 1, 0, 0, 0]
+    assert b["one"] == {"n": 1, "fails": 1, "rate": 0.0} and b["fails"] == 4 and b["fails_low"] == 2
+    assert b["fails_low_frac"] == 0.5 and abs(b["rate"] - 3 / 7) < 1e-12
+    assert [x["bin"] for x in b["bins"]] == ["< 0.5", "0.5–0.6", "0.6–0.7", "0.7–0.8", "0.8–0.9", "0.9–0.99", "≥ 0.99"]
+    assert hm.binned([(0.9, True, 2)])["fails_low_frac"] is None
+    # step 3's rows
+    trees = hd.episode_set(6, 16, 160, 8, "deterministic")
+
+    def fake_walks(rule):
+        def go(model, prompt, queries, n, iso, amp, bs, dev, p_at=None):
+            out = []
+            for i in range(len(prompt)):
+                st_ = hf.structure(prompt[i].tolist())
+                out.append([_oracle_walk(st_, *[int(v) for v in q], n, rule) for q in queries[i]])
+            out = np.array(out)
+            if p_at is None:
+                return out
+            P = np.zeros((*out.shape[:2], 2049))
+            for i in range(len(prompt)):
+                for q in range(out.shape[1]):
+                    st_ = hf.structure(prompt[i].tolist())
+                    kids = st_["kids"][int(out[i, q, 0])]
+                    P[i, q, out[i, q, 1] - 11] = 0.55 + 0.02 * i
+                    P[i, q, [c - 11 for c in kids if c != out[i, q, 1]]] = 0.45 - 0.02 * i
+            return out, P
+        return go
+    def at_x(st_, x, f, d):
+        el = hf.eligible(st_, x, f, d)
+        return el[-1] if d not in st_["kids"].get(x, [d]) and d != E and len(el) > 1 else el[0]
+    ign = lambda st_, x, f, d: hf.eligible(st_, x, f, E)[0]  # noqa: E731
+    for rule, where in ((None, "kept"), (at_x, "at X"), (ign, "at A")):
+        with um.patch.object(hw, "greedy_walks", fake_walks(rule)):
+            r = hw.retry(None, trees, 10, True, False, 8, "cpu", rows=True)
+        assert len(r["rows"]) == 16 and all(x["failed"] == where for x in r["rows"])
+        assert all(abs(x["share_x"] - (0.55 + 0.02 * i)) < 1e-9 for i, x in enumerate(r["rows"]))
+        k = hm.keep_set(r["rows"])
+        assert k["rate"] == (1.0 if where == "kept" else 0.0) and k["failed"].get(where, 16) == 16
+        assert k["fails_low_frac"] == (None if where == "kept" else 0.5)
+    # a tiny run
+    with tempfile.TemporaryDirectory() as d:
+        wd = _tiny_walker(d)
+        kw = dict(init=wd, out_dir=d, steps=2, batch_size=2, check_interval=2, check_forests=3, score_forests=4,
+                  pilot_trees=4, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(run_name="hw", **kw))
+            rd = os.path.join(d, "hw")
+            m = hm.evaluate(rd, "cpu", 2)
+            assert hm.evaluate(rd, "cpu", 2) == m
+            hm.main(["--report", rd])
+        rj, c = m["result_json"], m["recomputed"]
+        assert m["forests"]["rate"] == rj["stable_forests"] and m["pilot"]["rate"] == rj["stable_pilot"]
+        assert c["keep_deterministic"] == rj["keep_deterministic"] and c["keep_uniform"] == rj["keep_uniform"]
+        for want in ("Stability by the reference's top share", "| ≥ 0.99 |", "| one eligible child |",
+                     "**The readings' line**", "Step 3, the deterministic keep"):
+            assert want in out.getvalue(), want
+        os.remove(os.path.join(rd, "margins.json"))
+        ck = torch.load(os.path.join(rd, "ckpt_latest.pt"), weights_only=False)
+        ck["step"] = 1
+        torch.save(ck, os.path.join(rd, "ckpt_latest.pt"))
+        for bad in ("step", "missing"):
+            if bad == "missing":
+                os.remove(os.path.join(rd, "ckpt_latest.pt"))
+            try:
+                hm.evaluate(rd, "cpu", 2)
+                raise AssertionError(bad)
+            except (ValueError, FileNotFoundError):
+                pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
