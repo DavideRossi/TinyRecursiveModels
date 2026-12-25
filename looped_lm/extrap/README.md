@@ -6277,7 +6277,7 @@ produced (`hint_walker --report`; each cell's line is ≥ 0.98, misses in bold):
   choice flips under any small push from an irrelevant hint; the consistency term brings the
   distributions close, not their argmaxes equal.
 
-### The margin check (planned; no training)
+### The margin check (s2 meets the second reading; s0 and s1 meet neither, a gap the rule had no case for)
 
 One evaluation job on the three trained walkers (`ckpt_latest.pt`, step 10,000), on the gate's own
 sets (the 2,000 held-out forests and the pilot's 2,000 trees). Code: `hint_margin.py`.
@@ -6312,6 +6312,39 @@ sbatch -p "${PART:-l40s}" -J extrap_blrW_margin --time=00:30:00 slurm/extrap.sba
     checkpoints/extrap/blrW_s0 checkpoints/extrap/blrW_s1 checkpoints/extrap/blrW_s2
 python -m looped_lm.extrap.hint_margin --report checkpoints/extrap/blrW_*
 ```
+
+**Result.** One job, the three walkers' final checkpoints (a first submission failed at import, before
+the code reached the cluster). The check of the checkpoint holds: stability and keep recomputed equal
+`result.json`'s on every seed. As produced (`hint_margin`), stability by the reference's top share
+among eligible children on the held-out forests (n / stability / flips):
+
+| top share | s0 | s1 | s2 |
+|---|---|---|---|
+| < 0.5 | 55 / 0.545 / 25 | 54 / 0.519 / 26 | 52 / 0.385 / 32 |
+| 0.5–0.6 | 335 / 0.579 / 141 | 381 / 0.612 / 148 | 433 / 0.550 / 195 |
+| 0.6–0.7 | 322 / 0.792 / 67 | 379 / 0.805 / 74 | 422 / 0.692 / 130 |
+| 0.7–0.8 | 493 / 0.882 / 58 | 500 / 0.910 / 45 | 614 / 0.749 / 154 |
+| 0.8–0.9 | 526 / 0.962 / 20 | 609 / 0.959 / 25 | 726 / 0.833 / 121 |
+| 0.9–0.99 | 1446 / 0.979 / 31 | 1480 / 0.989 / 17 | 1600 / 0.939 / 98 |
+| ≥ 0.99 | 1755 / 0.998 / 3 | 1546 / 1.000 / 0 | 1004 / 0.987 / 13 |
+| one eligible child | 1794 / 0.991 / 17 | 1798 / 0.989 / 19 | 1788 / 0.955 / 80 |
+| all | 6726 / 0.946 / 362 | 6747 / 0.948 / 354 | 6639 / 0.876 / 823 |
+
+- **The fraction of flips below 0.7** (the readings' line 0.8), s0 / s1 / s2: forests 0.644 / 0.701 /
+  0.434; the pilot's trees 0.652 / 0.756 / 0.439 (stability by bin there as on the forests: 0.57–0.60
+  at 0.5–0.6, 0.998–0.999 at ≥ 0.99 on s0 and s1; 0.573 and 0.989 on s2).
+- **Step 3's deterministic keep by the empty-hint walk's share at X** (keep rate; s0 / s1 / s2):
+  0.5–0.6 0.667 / 0.599 / 0.500; 0.6–0.7 0.784 / 0.817 / 0.638; 0.7–0.8 0.898 / 0.925 / 0.693; 0.8–0.9
+  0.971 / 0.986 / 0.792; 0.9–0.99 0.998 / 0.995 / 0.917; ≥ 0.99 0.992 / 0.986 / 0.946. Keep failures
+  below 0.7: 0.705 / 0.721 / 0.399. Where they left X → A → A₂: at X 99 / 95 / 291, at A 6 / 16 / 71,
+  other 0 / 0 / 1. The uniform keep 0.96–1.00 in every bin.
+
+**The diagnosis, by the rule as written:** s2 meets the second reading: its flips are spread across
+confident forks (0.43–0.44 below 0.7; stability 0.939 at 0.9–0.99, and 80 flips at forks with one
+eligible child, where no margin is involved). s0 and s1 meet neither: 0.64 and 0.70 of their flips fall
+below 0.7, short of the first reading's 0.8, yet stability rises steeply with the share (0.58–0.61 at
+0.5–0.6, 0.998–1.000 at ≥ 0.99), not flips spread across confident forks. **A flaw in the rule:** it had
+no case for the gap between its two readings.
 
 ## Open directions
 
