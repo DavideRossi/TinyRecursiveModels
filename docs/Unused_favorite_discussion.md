@@ -1,6 +1,6 @@
 # Did the uniform head have no reason to use the favorite?
 
-*Latent reasoning project · Discussion draft 3 · 26 December 2026*
+*Latent reasoning project · Discussion draft 4 · 26 December 2026*
 
 **Proposal.** Before changing how the feedback head is trained, find out why
 the uniform pilot's head never used the favorite slot. First, measure on the
@@ -19,8 +19,8 @@ X; A, B; A₁, A₂; B₁, B₂.
 
 With the uniform walker and C1's merge, the head reached 0.600 / 0.598 / 0.605
 overall ([pilot]). It used only the disfavorite slot: avoid D on a match,
-avoid B on a mismatch (B was the disfavorite's top name in 87–93% of
-mismatched trees). The keep revision on a match, favor B and avoid D,
+avoid B on a mismatch (B was the disfavorite's top name in 87–92% of
+mismatched conditions). The keep revision on a match, favor B and avoid D,
 appeared in 0.000–0.002 of trees, and disabling the favorite changed nothing
 ([favorite]). That is the avoid-only policy, with a ceiling of 62.5%; using
 both slots would reach 75%.
@@ -94,8 +94,9 @@ the questions this check is for.
    untested reading names a cause: the early −⅓ push. The continuations can
    show that the saved weights were stuck, not when or why they got that way.
    Two things work against it: AdamW rescales small gradients, and its weight
-   decay (0.1 at a learning rate of 1e-3) slowly pulls the slot back toward
-   uniform.
+   decay (0.1 at a learning rate of 1e-3) shrinks the favorite's W_q and W_k by
+   about e⁻¹ over 10,000 steps when nothing opposes it, pulling the slot back
+   toward uniform.
 2. **Too little training.** The probability didn't fall far; the favorite just
    needed more steps than were left. The first table argues against this, but
    Adam's state and the shared merge make the two phases less alike than the
@@ -127,15 +128,25 @@ each failure, from the existing 49-pair table:
 - **The logit gradient:** ∂J/∂z_B = p_B (R_B/R − 1), with z_B the favorite's
   score for B.
 
+The head's input depends only on the tree and the condition (required type,
+observed type), so a tree's 12 failures reduce to its four conditions,
+weighted 2 per match and 4 per mismatch. Trees whose requirement walk missed
+the marked edge are left out, as in the pilot. Where R < 10⁻⁶ the slope is
+unstable: those conditions are left out and counted.
+
 Report the means on matched and on mismatched failures, and two summaries:
 - **favoring B everywhere:** the average weighted ⅓ and ⅔;
 - **favoring B on matches only:** ⅓ times the matched mean.
 
 Also report:
-- p_B as a multiple of 1/2049, on each kind of failure, and the ratio between
-  the two;
+- p_B as a multiple of 1/2049, on each kind of failure: the arithmetic mean
+  (what enters the mean gradient), with the geometric mean beside it, and the
+  ratio of the arithmetic means between the two kinds;
 - the disfavorite's probability on B on mismatched failures, and on D on
   matched ones.
+
+The same quantities are computed again on check 2's final weights, on the same
+trees, for a before-and-after comparison.
 
 **Probe B's identity in o″,** split by match status: the pilot's ridge probe,
 fit on even trees and scored on odd. The linear probe understates what a
@@ -162,8 +173,9 @@ oracle), 10,000 more steps each:
   rate is constant after warmup ([lr]), so this is the pilot trained to 20,000
   steps.
 - **Reset:** the same, except that the favorite's projection (its RMSNorm,
-  W_q, W_k and empty vector) is re-initialized as at step 0, and its
-  optimizer state is dropped.
+  W_q, W_k and empty vector) restarts as at step 0: the pilot's own initial
+  values for that seed, no optimizer state, and the pilot's 200-step warmup,
+  applied to those parameters only.
 
 Both empty vectors live in one parameter with one AdamW step count ([slots]).
 In both arms, split it into the favorite's and the disfavorite's, carrying
@@ -175,8 +187,8 @@ AdamW uses β₁ = 0.9 and β₂ = 0.95. After 100 steps the saved moments carry
 weights of 0.9¹⁰⁰ ≈ 3·10⁻⁵ and 0.95¹⁰⁰ ≈ 0.006, so the continue arm clears its
 own optimizer history within about a hundred steps. Over 10,000 steps, an arm
 that clears it at the start would be the continue arm. For the same reason,
-the state dropped in the reset arm can't explain a difference between the
-arms; only the weights can.
+neither the state dropped in the reset arm nor its 200 steps of warmup can
+explain a difference between the arms at the end; only the weights can.
 
 Everything else stays as in the pilot ([settings]): the original mix, the
 uniform walker's exact table, batch 128, AdamW at 1e-3. Both arms see the same
@@ -198,9 +210,10 @@ all three conditions:
 - the retry's success on matched failures reaches ≥ 0.75 (the pilot's C1
   head: 0.456–0.462; avoiding D alone gives ½, the keep revision 1);
 - the retry's success on mismatched failures stays at or above that seed's
-  pilot value minus 0.03 (0.472 / 0.468 / 0.480). This guards against
-  favoring B and avoiding D everywhere, which solves every match and fails
-  every mismatch;
+  pilot value minus 0.03: the pilot's C1 values are 0.472 / 0.468 / 0.480, so
+  the thresholds are 0.442 / 0.438 / 0.450 (for the oracle, 0.221 / 0.220 /
+  0.221, a nearly empty condition). This guards against favoring B and
+  avoiding D everywhere, which solves every match and fails every mismatch;
 - disabling the favorite lowers overall success by ≥ 0.05. Under uniform
   retries this nearly follows from the first condition, since nothing but
   favoring B lifts a matched failure above ½; it is kept as a check.
@@ -208,9 +221,15 @@ all three conditions:
 | Continue | Reset | Reading | Next |
 |---|---|---|---|
 | Fails | Passes | The saved favorite was stuck, in its weights | Fresh training with the favorite's probability logged from step 0 shows when and why |
-| Passes | Passes | Too little training | Longer training; the mix doesn't matter |
+| Passes | Passes, with p_B at the restart below a tenth of 1/2049 | Stuck, then freed within the extra steps (by the gradient or by weight decay) | As in the first row |
+| Passes | Passes, with p_B at the restart at least a tenth of 1/2049 | Too little training | Longer training; the mix doesn't matter |
 | Fails | Fails | Blocked, most likely because the favorite can't use the match | Check 1's probe split and its per-kind probabilities say where; reweighting won't help |
 | Passes | Fails | None of the three: the saved state helped | Record it and look before reading anything |
+
+p_B at the restart is check 1's arithmetic mean on matched failures, C1,
+read in at least 2 of 3 seeds. Weight decay alone can free a stuck favorite
+in the continue arm (see explanation 1), which is why the second row splits
+on it.
 
 The rule reads the C1 head sets. The oracle head sets are a control for
 conditioning: their o″ carries no match (probe 0.50), so their favorite can
@@ -220,11 +239,14 @@ learned to tell the types apart before reading anything.
 
 **My predictions:**
 
-- **Check 1, C1:** the matched slope is ≥ 0.9 in all three seeds; the
-  "everywhere" slope is positive, with the disfavorite's probability on B on
-  mismatched failures ≥ 0.8 on average; p_B on matched failures is below a
-  tenth of 1/2049. The probe split and the ratio of p_B between the two kinds
-  of failure are readings, with no prediction.
+- **Check 1, C1:** the "everywhere" slope is positive in all three seeds,
+  with the disfavorite's probability on B on mismatched failures ≥ 0.8 on
+  average; p_B on matched failures (arithmetic mean) is below a tenth of
+  1/2049. The probe split and the ratio of p_B between the two kinds of
+  failure are readings, with no prediction.
+- **A sanity check, not a prediction:** the matched slope is ≥ 0.9 in all
+  three seeds. It is nearly an identity, holding whenever the favorite sits on
+  empty.
 - **Check 1, oracle:** the "everywhere" slope is negative in all three seeds.
 - **Check 2, C1:** continue fails and reset passes. The reset arm also
   reaches ≥ 0.70 overall (a prediction, not part of the criterion).
