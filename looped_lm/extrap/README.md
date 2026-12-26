@@ -6536,8 +6536,24 @@ cell's line is ≥ 0.98, misses in bold):
 | The best fixed policy, main's walkers | ≥ 0.98 on s0 and s1 | **Met:** 0.994, 0.987 (s2 0.979) |
 
 **By the decision rule,** no long run passes, and main's walkers on s0 and s1 reach ≥ 0.98 with a best
-fixed policy: the second branch. The 49 pairs on the long runs' final checkpoints aren't recorded here;
-how step 4 picks its walkers waits for the step 4 decision.
+fixed policy: the second branch.
+
+**Choosing step 4's walkers,** a tightening of the decision rule above, set before the long runs' pairs
+were read. The long runs' `pairs.json` were already local when this rule was set: the fetch filter
+added for this section brought them in, and `hint_pairs --report` printed them in the session that
+recorded the main results. They weren't recorded, summarized or read for this rule.
+- **Only hints the head can produce:** step 3 counts only hints the head can produce from its inputs,
+  so the best fixed policy is computed over names from the failed walk, favorite and disfavorite each
+  in {empty, A, A₁} (9 pairs per kind), and also reported with A₂ added ({empty, A, A₁, A₂}, 16 pairs;
+  A₂ may enter through the step at A). Computed exactly from all 49 pairs' rates, not from the top-5
+  lists (`hint_pairs --restricted`).
+- **Per seed:** step 4 uses the long walker if its restricted best policy ({empty, A, A₁}) reaches
+  ≥ 0.98; otherwise main's walker if its restricted best
+  policy does; otherwise the seed is left out.
+- **The criterion stays "at least two seeds pass":** with two qualifying seeds, both must pass; with
+  fewer than two, the learned-walker line stops.
+- **The revised step 3 gives its reason:** the walker carries out the revision with some hint policy,
+  not necessarily the intended one, and the deterministic-replay reading is dropped.
 
 ## Hintable walker, step 1 revisited: why the uniform head never used the favorite (blocked: every arm 0 of 3; o″ carries A only on mismatched failures)
 
@@ -6751,6 +6767,19 @@ every other check 1 quantity, in both head sets, differs between the two jobs in
 digit; on s0 they are identical. On the CPU the test makes them equal exactly, so this looks like GPU
 numerics differing between the jobs (the GPU types weren't checked); the arithmetic mean magnifies it,
 being dominated by a few conditions with large p_A. The report uses check 1's value.
+
+### A mechanism check: attention to h₁ by match status (planned)
+
+From existing weights, no training (`hint_favorite --attention`). Each feedback head's attention to h₁
+(the entry carrying A and its type), split by match status: the mean over the visited score trees'
+matched conditions and over their mismatched ones, all five entries (null, h₁, h₂, h₃, the outcome)
+reported. For the uniform C1 heads (the pilot's at step 10,000 and both arms at step 20,000, s0–s2) and
+the oracle on s2 at step 20,000 (both arms); the other head sets are computed and kept in the file,
+not read.
+
+**Prediction,** set before computing: for the head that attends to h₁ (of the two, the one with the
+larger attention to h₁ over all conditions), attention to h₁ is below 0.1 on matched failures and above 0.8 on mismatched ones. If so, that is the routing behind the probe
+split (A reaches o″ through h₁ only on mismatches). Recorded either way.
 
 ## Open directions
 
