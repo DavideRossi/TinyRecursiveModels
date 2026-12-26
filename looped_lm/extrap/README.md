@@ -6084,6 +6084,10 @@ measured, for the record: the match and A₁ read from o″ in the uniform runs 
 attend to h₁; A reads 0.52–0.54 by the linear probe, which understates what the projections read (the
 deterministic heads name A in 0.96–0.99 of trees with the probe at 0.55–0.59).
 
+**Corrected later** (step 1 revisited, below): the uniform C1 heads' pooled probe for A was a mixture
+(0.14 on matched failures, 0.90–0.94 on mismatched ones), not a probe that understates; and for the
+favorite the failure does lie in the merge: on matched failures o″ doesn't carry A.
+
 **The proposal changed after the pilot** (`docs/Hintable_walker_proposal.md`, step 4): P_W is computed
 from the learned walker's greedy retry, not its soft probabilities. Its training fixes only the mass on
 eligible children, not how that mass is split among them, and a near-even split would make the
@@ -6441,7 +6445,7 @@ No arm passes the gate on any seed; the stability cell passes in 0 of 9.
   any effect of A₁ (not X's child); at A the same token must act. At weight 5, ignoring the hint tokens
   is cheaper than making their effect depend on the current node.
 
-### The long runs and the 49 hint pairs (planned)
+### The long runs and the 49 hint pairs (no long run passes the gate; main's best fixed policy ≥ 0.98 on s0 and s1)
 
 **1. The long runs** (`blrW_long_s{0,1,2}`): main's three walkers resumed from their final checkpoints
 (`blrW_s*`, step 10,000: the weights and the optimizer state) for 20,000 more steps, 30,000 in all.
@@ -6489,7 +6493,53 @@ python -m looped_lm.extrap.hint_walker --report checkpoints/extrap/blrW_s? check
 python -m looped_lm.extrap.hint_pairs --report checkpoints/extrap/blrW_s? checkpoints/extrap/blrW_long_s?
 ```
 
-## Hintable walker, step 1 revisited: why the uniform head never used the favorite (planned)
+#### Result
+
+**1. The long runs,** as produced (`hint_walker --report`, the final checkpoint at step 30,000; each
+cell's line is ≥ 0.98, misses in bold):
+
+| seed | set | valid walks | eligible: all / three-way / favorite at its own node | stability: all / in-tree / off-tree | step 3, deterministic / uniform |
+|---|---|---|---|---|---|
+| s0 | held-out forests | 0.995 | 0.992 / 0.983 / 0.998 | **0.976** / 0.972 / 0.982 | 0.988 / 0.995 |
+| s0 | the pilot's trees | 0.999 | 0.998 / – / 0.998 | **0.976** / 0.975 / 0.978 | |
+| s1 | held-out forests | 0.994 | 0.990 / 0.982 / 0.995 | **0.963** / 0.959 / 0.968 | **0.979** / 0.990 |
+| s1 | the pilot's trees | 0.995 | 0.996 / – / 0.994 | **0.962** / 0.959 / 0.968 | |
+| s2 | held-out forests | 0.995 | 0.983 / **0.973** / 0.996 | **0.943** / 0.941 / 0.946 | **0.966** / 0.976 |
+| s2 | the pilot's trees | 0.992 | 0.992 / – / 0.991 | **0.962** / 0.961 / 0.962 | |
+
+- **The gate passes in 0 of 3.** Stability fails on every seed and both sets; s2 also fails three-way
+  forks. Against step 10,000, stability on the forests rose from 0.946 / 0.948 / 0.876 to 0.976 /
+  0.963 / 0.943, and step 3's deterministic column from 0.976 / 0.966 / 0.909 to 0.988 / 0.979 / 0.966.
+- **The checks every 2,000 steps** (stability / eligible at all forks, on 500 forests): s0 0.956 /
+  0.985 at 12,000 to 0.976 / 0.993 at 30,000; s1 0.945 / 0.986 to 0.947 / 0.989, between 0.944 and
+  0.962 throughout; s2 0.895 / 0.953 to 0.956 / 0.983, still rising.
+
+**2. The 49 hint pairs on main's walkers** (step 10,000), as produced (`hint_pairs --report`):
+
+| seed | (a) some pair acceptable | (b) best fixed policy: keep / revise; rate (≥ 0.98) / overall | held out (even → odd) | intended pairs (step 3's deterministic column) |
+|---|---|---|---|---|
+| s0 | 0.998 | 0.992 / 0.996; **0.994** / 0.746 | 0.993 | 0.975 (0.976) |
+| s1 | 0.992 | 0.983 / 0.990; **0.987** / 0.741 | 0.993 | 0.963 (0.966) |
+| s2 | 0.994 | 0.954 / 0.992; 0.979 / 0.735 | 0.979 | 0.907 (0.909) |
+
+- **The best fixed policy is the same on all three seeds,** and the same when chosen on the even trees:
+  on a match, favor A and avoid A₁ (the keep revision); on a mismatch, favor B and avoid A.
+- **The intended pairs** (favor empty; avoid A₁ on a match, A on a mismatch) reproduce step 3's
+  deterministic column within 0.003. Their loss is mostly on matches: keep 0.941 / 0.930 / 0.808,
+  against 0.992 / 0.983 / 0.954 when the favorite names A.
+
+**The predictions:**
+
+| | Prediction | Result |
+|---|---|---|
+| The long runs | Pass the gate on s0 and s1, not s2 | **Missed:** 0 of 3 (stability 0.976 / 0.963 / 0.943 on the forests) |
+| The best fixed policy, main's walkers | ≥ 0.98 on s0 and s1 | **Met:** 0.994, 0.987 (s2 0.979) |
+
+**By the decision rule,** no long run passes, and main's walkers on s0 and s1 reach ≥ 0.98 with a best
+fixed policy: the second branch. The 49 pairs on the long runs' final checkpoints aren't recorded here;
+how step 4 picks its walkers waits for the step 4 decision.
+
+## Hintable walker, step 1 revisited: why the uniform head never used the favorite (blocked: every arm 0 of 3; o″ carries A only on mismatched failures)
 
 The reference is `docs/Unused_favorite_discussion.md` (draft 4); this section records its design, criterion,
 readings and predictions before any result. Independent of steps 4 and 5. With the uniform walker and C1's
@@ -6611,6 +6661,96 @@ for s in 0 1 2; do
 done
 python -m looped_lm.extrap.hint_favorite --report checkpoints/extrap/blrH_uniform_s? checkpoints/extrap/blrF_s?
 ```
+
+### Result (every arm fails in 0 of 3: the fourth reading, blocked)
+
+All three jobs completed their 10,000 steps; check 1 ran on all three pilots (optimizer step 10,000 in
+both head sets). No condition had R < 10⁻⁶; check 1's overall scores equal result.json's.
+
+**Check 1,** as produced (`hint_favorite --report`; pilot step 10,000, the 2,000 score trees; p_A × 2049
+the arithmetic mean, the geometric mean in parentheses):
+
+| head set | slope, match / mismatch | everywhere | logit gradient, match / mismatch | p_A × 2049, match / mismatch; ratio | disfavorite: on A (mismatch), on A₁ (match) | probe A: pooled / match / mismatch |
+|---|---|---|---|---|---|---|
+| C1 s0 | +1.000 / −0.124 | +0.251 | 7.2e-4 / −6.3e-5 | 2.93 (0.14) / 1.56 (0.30); 1.88 | 0.859, 0.833 | 0.535 / 0.144 / 0.920 |
+| C1 s1 | +0.998 / −0.137 | +0.242 | 1.07e-3 / −8.0e-5 | 5.59 (0.14) / 2.25 (0.32); 2.48 | 0.852, 0.831 | 0.519 / 0.138 / 0.900 |
+| C1 s2 | +1.003 / −0.089 | +0.275 | 3.8e-4 / −2.8e-5 | 0.79 (0.22) / 0.59 (0.33); 1.34 | 0.896, 0.851 | 0.538 / 0.136 / 0.941 |
+| oracle s0 | +1.000 / −0.996 | −0.331 | 1.4e-4 / −1.4e-4 | 0.30 (0.03) / 0.30 (0.03); 1.00 | 0.003, 0.920 | 0.265 / 0.266 / 0.266 |
+| oracle s1 | +1.045 / −0.998 | −0.317 | 2.4e-4 / −2.4e-4 | 0.48 (0.10) / 0.48 (0.10); 1.00 | 0.001, 0.926 | 0.247 / 0.249 / 0.245 |
+| oracle s2 | +1.000 / −0.998 | −0.332 | 4.2e-4 / −4.4e-4 | 0.90 (0.17) / 0.90 (0.16); 1.00 | 0.002, 0.925 | 0.140 / 0.141 / 0.140 |
+
+**Check 2,** as produced (the 2,000 score trees at step 20,000; overall / matched retries (≥ 0.75) /
+mismatched retries (≥ the seed's threshold)):
+
+| head set | s0 | s1 | s2 | p_A × 2049 on matches, restart → end (s0 / s1 / s2) |
+|---|---|---|---|---|
+| C1 continue | 0.601 / 0.447 / 0.478 | 0.607 / 0.461 / 0.483 | 0.606 / 0.466 / 0.480 | 2.93 → 4.78 / 5.59 → 8.13 / 0.79 → 3.54 |
+| C1 reset | 0.603 / 0.455 / 0.479 | 0.606 / 0.460 / 0.483 | 0.605 / 0.465 / 0.478 | 1.00 → 4.39 / 1.00 → 6.61 / 1.00 → 1.34 |
+| oracle continue | 0.497 / 0.485 / 0.251 | 0.498 / 0.490 / 0.251 | 0.613 / 0.473 / 0.490 | 0.30 → 0.34 / 0.48 → 0.43 / 0.90 → 2.50 |
+| oracle reset | 0.496 / 0.485 / 0.251 | 0.497 / 0.487 / 0.251 | 0.614 / 0.474 / 0.491 | 1.00 → 0.36 / 1.00 → 0.43 / 1.00 → 1.19 |
+
+- **Every arm meets the criterion in 0 of 3 seeds.** Disabling the favorite changes nothing in all
+  twelve head sets (drop 0.000); its argmax is empty everywhere. The matched retries stay at
+  0.44–0.47 at every check in all four C1 head sets.
+- **The restart's p_A** (C1, check 1's arithmetic mean on matched failures) is 2.93 / 5.59 / 0.79
+  × 1/2049, not below a tenth of 1/2049 in any seed.
+
+**Check 1 on the final weights** (step 20,000, the 2,000 score trees), the probe for A on o″ split by
+match status, pooled / match / mismatch:
+
+| head set | s0 | s1 | s2 |
+|---|---|---|---|
+| C1 continue | 0.547 / 0.171 / 0.935 | 0.546 / 0.153 / 0.942 | 0.519 / 0.151 / 0.931 |
+| C1 reset | 0.545 / 0.143 / 0.926 | 0.542 / 0.152 / 0.944 | 0.520 / 0.145 / 0.921 |
+| oracle continue | 0.247 / 0.245 / 0.247 | 0.220 / 0.223 / 0.221 | 0.532 / 0.136 / 0.966 |
+| oracle reset | 0.265 / 0.266 / 0.264 | 0.209 / 0.208 / 0.207 | 0.529 / 0.136 / 0.963 |
+
+The split is unchanged by 10,000 more steps, in both arms: in every C1 head set and in the oracle on
+s2, A reads on mismatched failures (0.92–0.97) and at about chance on matched ones (0.14–0.17, chance
+1/7). The mismatched slope at the end is −0.08 to −0.10 (C1) and −0.04 to −0.05 (the oracle on s2).
+
+**The predictions:** four of seven met, three missed; the sanity check held.
+
+| | Prediction | Result |
+|---|---|---|
+| Check 1, C1 | The "everywhere" slope is positive | **Met:** +0.251 / +0.242 / +0.275 |
+| Check 1, C1 | The disfavorite on A on mismatched failures ≥ 0.8 on average | **Met:** 0.859 / 0.852 / 0.896 |
+| Check 1, C1 | p_A on matched failures below a tenth of 1/2049 | **Missed:** 2.93 / 5.59 / 0.79 × 1/2049 (geometric 0.14 / 0.14 / 0.22) |
+| Sanity check | The matched slope ≥ 0.9 | **Held:** 1.000 / 0.998 / 1.003 |
+| Check 1, oracle | The "everywhere" slope is negative | **Met:** −0.331 / −0.317 / −0.332 |
+| Check 2, C1 | Continue fails and reset passes | **Missed:** both fail, 0 of 3 |
+| Check 2, C1 | Reset reaches ≥ 0.70 overall | **Missed:** 0.603 / 0.606 / 0.605 |
+| Check 2, oracle | Neither arm passes | **Met** |
+
+**The reading,** the fourth row: blocked. o″ carries A on mismatched failures (probe 0.90–0.94) and not
+on matched ones (0.14, chance 1/7). So the favorite can name A only where favoring it costs (slope −0.09
+to −0.14), not where it pays (+1). A fresh favorite doesn't learn either (the reset arm), so the saved
+weights aren't what holds it.
+
+**Untested,** a reading of the mechanism: the merge follows the disfavorite's needs (A on a mismatch,
+where the disfavorite avoids it; A₁ on a match), and the push to carry A on matches comes through the
+favorite's logit for A, so it scales with p_A (≈ 10⁻³).
+
+**Two corrections** to the pilot's record (step 1, above):
+- **The pooled probe for A** with C1's merge under the uniform walker (0.52–0.54) was a mixture of 0.14
+  on matched failures and 0.90–0.94 on mismatched ones, not a probe that understates what the
+  projection reads. (The deterministic heads' probes weren't split.)
+- **"The failure lies in naming, not in the merge"** is wrong for the favorite: on matched failures,
+  where favoring A pays, o″ doesn't carry A.
+
+**The oracle on s2 learned the match** in both arms: the reset arm between steps 14,000 and 15,000
+(overall 0.510 → 0.602), the continue arm between 14,500 and 16,000 (0.497 → 0.601). Its match probe on
+o″ went from 0.50 in the pilot to 0.90 / 0.91 at the end, and one feedback head now attends to h₁
+(0.45, against 0.00–0.02 in the pilot; C1's: 0.46). It then made the avoid-only policy (avoid A₁ on a
+match in 0.90, A on a mismatch in 0.95–0.96), overall 0.613 / 0.614, with the favorite unused (drop
+0.000). The oracle on s0 and s1 stayed at the constant policy (match probe 0.50).
+
+**A discrepancy, which changes no reading:** on s1, check 1 (its own job) gives C1's p_A × 2049 on
+matched failures as 5.587, and the training job's restart gives 5.349 for the same weights. On s1 and s2
+every other check 1 quantity, in both head sets, differs between the two jobs in the third or fourth
+digit; on s0 they are identical. On the CPU the test makes them equal exactly, so this looks like GPU
+numerics differing between the jobs (the GPU types weren't checked); the arithmetic mean magnifies it,
+being dominated by a few conditions with large p_A. The report uses check 1's value.
 
 ## Open directions
 
