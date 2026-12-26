@@ -6391,6 +6391,17 @@ def test_hint_pairs():
         assert rr["unrestricted"] == r["best"] and rr["pairs_json_best"] == r["best"] and not rr["long"]
         assert abs(max(rr["keep"]) - r["top_match"][0]["rate"]) < 1e-12
         assert "hw (restricted)" in out.getvalue() and "**The rule**" in out.getvalue()
+        # a long walker is read from the config (hint_walker.resume_from), also for a file written without it
+        assert not hp.is_long(rd)
+        with open(os.path.join(rd, "config.json")) as f:
+            cf = json.load(f)
+        cf["hint_walker"]["resume_from"] = "elsewhere"
+        with open(os.path.join(rd, "config.json"), "w") as f:
+            json.dump(cf, f)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hp.report_restricted([rd])
+        assert hp.is_long(rd) and "step 2, long" in out.getvalue()
         os.remove(os.path.join(rd, "pairs.json"))
         os.remove(os.path.join(rd, "ckpt_latest.pt"))
         try:

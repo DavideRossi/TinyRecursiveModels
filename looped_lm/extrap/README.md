@@ -6588,6 +6588,32 @@ python -m looped_lm.extrap.hint_pairs --report checkpoints/extrap/blrW_s? checkp
 
 The job decodes again; its file keeps the recomputed unrestricted best beside pairs.json's as a check.
 
+**The restricted best policies,** as produced (`hint_pairs --report`; rate = (4 keep + 8 revise) / 12):
+
+| walker | {empty, A, A₁}: keep / revise; rate (≥ 0.98) | held out | {empty, A, A₁, A₂}: rate | held out | all 49, recomputed (pairs.json) |
+|---|---|---|---|---|---|
+| main s0 | 0.992 / 0.992; **0.992** | 0.993 | 0.992 | 0.993 | 0.994 (0.994) |
+| long s0 | 0.996 / 0.994; **0.995** | 0.997 | 0.995 | 0.997 | 0.997 (0.997) |
+| main s1 | 0.983 / 0.980; **0.981** | 0.985 | 0.981 | 0.985 | 0.987 (0.987) |
+| long s1 | 0.991 / 0.989; **0.990** | 0.993 | 0.990 | 0.993 | 0.992 (0.992) |
+| main s2 | 0.954 / 0.957; 0.956 | 0.959 | 0.960 | 0.963 | 0.979 (0.979) |
+| long s2 | 0.975 / 0.976; 0.976 | 0.977 | 0.976 | 0.977 | 0.983 (0.983) |
+
+- **Over {empty, A, A₁} the policy is the same for all six walkers:** on a match, favor A and avoid A₁;
+  on a mismatch, favor empty and avoid A. With A₂ added, only the mismatch choice changes, to favor A₂
+  and avoid A, in long s0 (0.995 against 0.994) and main s2 (0.963 against 0.957).
+- **The recomputed unrestricted best equals pairs.json's** in all six (the same pairs and rates).
+
+**The rule applied:** seed 0 uses the long walker (`blrW_long_s0`, 0.995); seed 1 the long walker
+(`blrW_long_s1`, 0.990); seed 2 is left out (long 0.976, main 0.956). Two qualifying seeds: step 4 goes
+ahead with both, and both must pass.
+
+**A bug in the first report, fixed:** it read the long-walker flag from the top level of config.json,
+where hint_walker keeps it under `hint_walker`, so every walker counted as main's, and the rule's
+choice came out right only because each long walker was read after its main and replaced it. The
+report now reads the flag from the config (tested on a resumed run's config); the choice above is the
+fixed report's.
+
 ## Hintable walker, step 1 revisited: why the uniform head never used the favorite (blocked: every arm 0 of 3; o″ carries A only on mismatched failures)
 
 The reference is `docs/Unused_favorite_discussion.md` (draft 4); this section records its design, criterion,
@@ -6801,7 +6827,7 @@ digit; on s0 they are identical. On the CPU the test makes them equal exactly, s
 numerics differing between the jobs (the GPU types weren't checked); the arithmetic mean magnifies it,
 being dominated by a few conditions with large p_A. The report uses check 1's value.
 
-### A mechanism check: attention to h₁ by match status (planned)
+### A mechanism check: attention to h₁ by match status (the prediction holds in all eleven head sets)
 
 From existing weights, no training (`hint_favorite --attention`). Each feedback head's attention to h₁
 (the entry carrying A and its type), split by match status: the mean over the visited score trees'
@@ -6821,6 +6847,34 @@ sbatch -p "${PART:-l40s}" -J extrap_blrF_attention --time=00:45:00 slurm/extrap.
     --attention checkpoints/extrap/blrF_s0 checkpoints/extrap/blrF_s1 checkpoints/extrap/blrF_s2
 python -m looped_lm.extrap.hint_favorite --report checkpoints/extrap/blrF_s?
 ```
+
+**Result,** as produced (`hint_favorite --report`; the 2,000 score trees; the head on h₁: all / match /
+mismatch; the other head: all four conditions):
+
+| head set | s0 | s1 | s2 | the other head on h₁ |
+|---|---|---|---|---|
+| C1, the pilot (step 10,000) | 0.441 / 0.005 / 0.877 | 0.431 / 0.003 / 0.858 | 0.463 / 0.012 / 0.914 | 0.007–0.015 |
+| C1 continue (step 20,000) | 0.453 / 0.011 / 0.896 | 0.465 / 0.012 / 0.917 | 0.459 / 0.006 / 0.911 | 0.011–0.012 |
+| C1 reset (step 20,000) | 0.454 / 0.011 / 0.897 | 0.463 / 0.011 / 0.914 | 0.455 / 0.007 / 0.902 | 0.012–0.018 |
+| oracle continue (step 20,000) | | | 0.449 / 0.002 / 0.896 | 0.011 |
+| oracle reset (step 20,000) | | | 0.452 / 0.002 / 0.903 | 0.007 |
+
+- **The prediction holds in all eleven:** attention to h₁ is 0.002–0.012 on matched failures and
+  0.858–0.917 on mismatched ones. The head on h₁ is head 1 for C1 on s0 and s1 and head 0 on s2; head 1
+  for the oracle on s2.
+- **On matched failures that head attends to the null entry:** 0.88–0.96 for C1; 0.76 / 0.80 for the
+  oracle on s2, with 0.18 / 0.20 on the outcome. On mismatched failures null takes 0.08–0.12.
+- **The other head doesn't depend on the match:** it attends to h₃ and h₂ (h₃ 0.82–0.89 for C1) with
+  the same weights on both kinds (within 0.003).
+- **Not read** (computed, in the file): the oracle on s0 and s1, where neither head attends to h₁
+  (0.003–0.016) in the pilot or either arm.
+- **Checked:** the pooled attention equals result.json's within 2·10⁻⁷ for the pilot's head sets and s0's
+  arms, and within 4·10⁻⁴ for s1's and s2's arms, the same seeds whose check 1 values differed between
+  jobs (GPU numerics, as above).
+
+So the routing behind the probe split is this: one feedback head reads h₁, the entry carrying A, only
+on mismatched failures, and on matched ones it goes to null. A enters o″ only where the disfavorite
+avoids it. The oracle on s2 learned the same routing when it learned the match.
 
 ## Open directions
 

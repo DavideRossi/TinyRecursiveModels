@@ -166,6 +166,12 @@ def evaluate(run_dir: str, device: str = "cuda", eval_bs: int = 64) -> dict:
     return out
 
 
+def is_long(run_dir: str) -> bool:
+    """A long walker: a hint_walker run resumed from another's final checkpoint (its config's resume_from)."""
+    with open(os.path.join(run_dir, "config.json")) as f:
+        return bool(json.load(f)["hint_walker"].get("resume_from"))
+
+
 def evaluate_restricted(run_dir: str, device: str = "cuda", eval_bs: int = 64) -> dict:
     """pairs_restricted.json: the restricted best policies, with pairs.json's best beside the recomputed one."""
     out_path = os.path.join(run_dir, "pairs_restricted.json")
@@ -179,7 +185,7 @@ def evaluate_restricted(run_dir: str, device: str = "cuda", eval_bs: int = 64) -
     if os.path.exists(pj):
         with open(pj) as f:
             prev = json.load(f)["best"]
-    out = {"run": res["run"], "seed": res["seed"], "step": step, "long": bool(conf.get("resume_from")),
+    out = {"run": res["run"], "seed": res["seed"], "step": step, "long": bool(conf["hint_walker"].get("resume_from")),
            "n": len(tabs[2]), **restricted(*tabs), "pairs_json_best": prev}
     with open(out_path, "w") as f:
         json.dump(out, f, indent=1)
@@ -207,7 +213,7 @@ def report_restricted(run_dirs: list) -> list:
         p = os.path.join(d, "pairs_restricted.json")
         if os.path.exists(p):
             with open(p) as f:
-                runs.append(json.load(f))
+                runs.append({**json.load(f), "long": is_long(d)})                  # from the config, the source of truth
     if not runs:
         return runs
     runs.sort(key=lambda r: (r["seed"], r["long"]))
