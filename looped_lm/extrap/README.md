@@ -201,6 +201,7 @@ extrap/hint_forest.py   the hintable walker, steps 2 and 3, the data: forests in
 extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term (--cons_weight) and the commitment term (--commit_weight, the entropy over the eligible set), or continued from another run (--resume_from); the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
 extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training; run at the end of each hint_walker job, or alone): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
 extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs: python -m looped_lm.extrap.hint_pairs
+extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -6488,6 +6489,129 @@ python -m looped_lm.extrap.hint_walker --report checkpoints/extrap/blrW_s? check
 python -m looped_lm.extrap.hint_pairs --report checkpoints/extrap/blrW_s? checkpoints/extrap/blrW_long_s?
 ```
 
+## Hintable walker, step 1 revisited: why the uniform head never used the favorite (planned)
+
+The reference is `docs/Unused_favorite_discussion.md` (draft 4); this section records its design, criterion,
+readings and predictions before any result. Independent of steps 4 and 5. With the uniform walker and C1's
+merge, the pilot's head used only the disfavorite (avoid A₁ on a match, avoid A on a mismatch; A the
+disfavorite's argmax on 0.890 / 0.872 / 0.919 of mismatched conditions) and disabling the favorite changed
+nothing: the avoid-only policy, ceiling 62.5%, where both slots reach 75%. The question is why.
+
+The doc names nodes as the hybrid walker proposal does; in this README's names (and the code's classes)
+its B, C, D, E, F, G are A, B, A₁, A₂, B₁, B₂, so the doc's "favor B" is favoring A here, and p_B is p_A.
+
+Three explanations: (1) the saved favorite was stuck, its probability on A far below 1/2049, where the
+softmax gradient barely registers the incentive; (2) too little training; (3) the favorite can't use the
+match: its projection reads only o″, which may carry A only where the disfavorite needed it.
+
+**Check 1** (`hint_favorite.py --check1`; no training; a diagnostic, no gate). On the final checkpoints of
+`blrH_uniform_s{0,1,2}` (step 10,000, with the optimizer state; refused otherwise), main head sets (C1 and
+the oracle), on the pilot's 2,000 score trees (score seed 89012, trained types), from the 49-pair table:
+- R_f, the retry's success with the favorite's class fixed at f, averaged over the current disfavorite
+  distribution and the targets (A₂ on a match; B₁ and B₂ on a mismatch); R = Σ_f p_f R_f, J = log R as in
+  training;
+- the slope (R_A − R_∅)/R, for moving probability from empty to favoring A, and the logit gradient
+  ∂J/∂z_A = p_A (R_A/R − 1), z_A the favorite's score for A.
+
+The head's input depends only on the tree and the condition (required type, observed type), so a tree's 12
+failures reduce to its four conditions, weighted 2 per match and 4 per mismatch; trees whose requirement walk
+missed the marked edge are left out, as in the pilot. Where R < 10⁻⁶ the slope is unstable: those conditions
+are left out of the slope and the gradient, and counted. Reported:
+- the means on matched and on mismatched failures, and two summaries: favoring A everywhere (the matched
+  mean × ⅓ + the mismatched mean × ⅔) and on matches only (⅓ × the matched mean);
+- p_A × 2049 on each kind of failure, the arithmetic mean (what enters the mean gradient) with the geometric
+  mean beside it, and the ratio of the arithmetic means between the kinds;
+- the disfavorite's probability on A on mismatched failures, and on A₁ on matched ones;
+- the pilot's ridge probe for A on o″, split by match status (fit on even trees, scored on odd; on all
+  trees, as the pilot's, whose pooled value it reproduces). A low value is weak evidence for explanation 3
+  (the deterministic heads named A in 0.96–0.99 of mismatched trees with the probe at 0.55–0.59); a high
+  value on matched failures rules out the version where the merge doesn't carry A there.
+
+Written to `favorite_check.json` in each pilot directory, with the overall, retry and slot-ablation scores
+recomputed beside result.json's. How to read it: a positive matched slope with a tiny logit gradient on
+matched failures is the signature of a stuck favorite; p_A about equal on both kinds means the favorite
+doesn't condition on the match; a negative "everywhere" slope means its unconditional direction is still
+pushed away from A, which can hold it down even in the continue arm.
+
+**Check 2** (`hint_favorite.py --source`; `blrF_s{0,1,2}`). Per seed, one job trains four head sets on the
+same batches, {C1, oracle} × {continue, reset}, for 10,000 steps from the saved step 10,000 (the stream from
+step 10,000 on):
+- in both arms the shared `empty` parameter [2, W] is first split into the favorite's and the
+  disfavorite's, each row keeping its saved AdamW moments and the step;
+- **continue:** weights and optimizer state as saved. The pilot's learning rate is constant after warmup
+  and its batches are a pure function of the step, so this is the pilot trained to 20,000 steps (the split
+  changes no update);
+- **reset:** the favorite's projection (its RMSNorm, W_q, W_k and empty vector) restarts as at step 0: the
+  pilot's own initial values for that seed (`torch.manual_seed(seed)`, a fresh head set built on the CPU, as
+  the pilot builds them), no optimizer state, and the pilot's 200-step warmup, in their own parameter groups
+  (with and without weight decay, as the pilot's rule); nothing else warms up.
+
+Everything else as in the pilot: the original mix, the uniform walker's exact table, batch 128, AdamW at
+1e-3; the second merge and the disfavorite keep training in both arms. Logged on the pilot's 1,000 check
+trees at the restart, after 100 steps and every 500 steps: check 1's quantities, the retry's success on each
+kind of failure and overall success; check 1 also at the restart on the 2,000 score trees. The final weights
+are scored as in the pilot (the slot ablation, probes, held-out types), and check 1 is computed again on the
+2,000 score trees for a before-and-after comparison.
+
+No arm resets only the optimizer state: with β₁ = 0.9 and β₂ = 0.95 the saved moments weigh 0.9¹⁰⁰ ≈ 3·10⁻⁵
+and 0.95¹⁰⁰ ≈ 0.006 after 100 steps, so the continue arm clears its own history within about a hundred
+steps; for the same reason neither the state dropped in the reset arm nor its 200 steps of warmup can
+explain a difference between the arms at the end, only the weights can.
+
+**The criterion,** set now; hints scored at their argmax with uniform retries. An arm passes if at least 2 of
+3 C1 seeds each meet all three conditions:
+- the retry's success on matched failures ≥ 0.75 (the pilot's C1 head: 0.457 / 0.456 / 0.462; avoiding A₁
+  alone gives ½, the keep revision 1);
+- the retry's success on mismatched failures ≥ that seed's pilot value − 0.03: the pilot's C1 values are
+  0.472 / 0.468 / 0.480, the thresholds **0.442 / 0.438 / 0.450** (the oracle's: **0.221 / 0.220 / 0.221**,
+  a nearly empty condition). This guards against favoring A and avoiding A₁ everywhere, which solves every
+  match and fails every mismatch;
+- disabling the favorite lowers overall success by ≥ 0.05 (under uniform retries this nearly follows from
+  the first; kept as a check).
+
+**The readings** (the C1 head sets):
+
+| Continue | Reset | Reading | Next |
+|---|---|---|---|
+| Fails | Passes | The saved favorite was stuck, in its weights | Fresh training with the favorite's probability logged from step 0 shows when and why |
+| Passes | Passes, with p_A at the restart below a tenth of 1/2049 | Stuck, then freed within the extra steps (by the gradient or by weight decay) | As in the first row |
+| Passes | Passes, with p_A at the restart at least a tenth of 1/2049 | Too little training | Longer training; the mix doesn't matter |
+| Fails | Fails | Blocked, most likely because the favorite can't use the match | Check 1's probe split and its per-kind probabilities say where; reweighting won't help |
+| Passes | Fails | None of the three: the saved state helped | Record it and look before reading anything |
+
+p_A at the restart is check 1's arithmetic mean on matched failures, C1, below a tenth of 1/2049 in at least 2
+of 3 seeds. Weight decay alone can free a stuck favorite in the continue arm (0.1 at 1e-3 shrinks W_q and W_k
+by about e⁻¹ over 10,000 steps when nothing opposes it), which is why the second row splits on it. The oracle
+head sets are a control for conditioning: their o″ carries no match (probe 0.50), so their favorite can only
+favor A everywhere, which costs (−⅓ with their constant avoid A₁); it should stay unlearned in both arms. If
+the oracle improves, check whether it learned to tell the types apart before reading anything.
+
+**Predictions** (the doc's), set before results:
+- **Check 1, C1:** the "everywhere" slope is positive in all three seeds, with the disfavorite's probability
+  on A on mismatched failures ≥ 0.8 on average; p_A on matched failures (arithmetic mean) is below a tenth of
+  1/2049. Read in all three seeds. The probe split and the ratio of p_A between the kinds are readings, with
+  no prediction.
+- **A sanity check, not a prediction:** the matched slope is ≥ 0.9 in all three seeds (nearly an identity:
+  it holds whenever the favorite sits on empty).
+- **Check 1, oracle:** the "everywhere" slope is negative in all three seeds.
+- **Check 2, C1:** continue fails and reset passes; the reset arm also reaches ≥ 0.70 overall (in at least 2
+  of 3 seeds; a prediction, not part of the criterion).
+- **Check 2, oracle:** neither arm passes.
+
+**Commands** (check 1; the bench; the three jobs, independent of check 1):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrF_check1 --time=00:30:00 slurm/extrap.sbatch hint_favorite \
+    --check1 checkpoints/extrap/blrH_uniform_s0 checkpoints/extrap/blrH_uniform_s1 checkpoints/extrap/blrH_uniform_s2
+sbatch -p "${PART:-l40s}" -J extrap_blrF_bench --time=00:20:00 slurm/extrap.sbatch hint_favorite \
+    --source checkpoints/extrap/blrH_uniform_s0 --bench_steps 200
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrF_s$s --time=01:30:00 slurm/extrap.sbatch hint_favorite \
+        --source checkpoints/extrap/blrH_uniform_s$s --run_name blrF_s$s
+done
+python -m looped_lm.extrap.hint_favorite --report checkpoints/extrap/blrH_uniform_s? checkpoints/extrap/blrF_s?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -7120,3 +7244,14 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     held-out choice, the intended pairs on hand tables; with an oracle walker everything 1.0 (overall
     0.75); a walker that ignores the disfavorite fails the intended pairs but keeps by favoring A₂ and
     revises by favoring B; a tiny run evaluated, refusals, the report.
+  - the unused favorite: the split heads compute the pilot's function; the split leaves the continue
+    arm's updates unchanged (equal to the unsplit parameter's, gradient clipping triggered), each row
+    keeping its moments and step, and two arms from one saved state share no optimizer tensor; the
+    reset (the favorite's tensors as a fresh head set after manual_seed(seed), their state dropped, the
+    rest as saved, the warmup reaching only them, near uniform: p × 2049 about 1); check 1's slopes on
+    hand-set distributions (b = 0.2: −0.11 everywhere, +⅓ on matches only; the doc's table), the logit
+    gradient against autograd, R < 10⁻⁶ left out and counted, the means of p_A; the readings; tiny runs
+    (check 1's scores equal result.json's and its pooled probe the pilot's; check 2's checks, its
+    restart equal to check 1, the continue arm equal to the pilot trained straight to the same step,
+    resume equal to an uninterrupted run, the criterion's conditions, refusals, the report) and compare
+    on hand-set results.

@@ -5564,6 +5564,256 @@ def test_hint_pilot_runs():
     assert not c["held_out_near"] and not c["identity_passes"] and not any(x["met"] for x in c["ablation_record_reachable"])
 
 
+# ---------------------------------------------------------------- the unused favorite (hint_favorite.py)
+
+def _fav_problem(W=16, B=24, seed=0):
+    """Synthetic inputs for one head set: o', the record, E, the tree's nodes, the match, the uniform table."""
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    g = torch.Generator().manual_seed(seed)
+    E = torch.randn(2048, W, generator=g)
+    nodes = torch.stack([FIRST_NODE + torch.randperm(2048, generator=g)[:6] for _ in range(B)])
+    return {"o1": torch.randn(B, W, generator=g), "hs": torch.randn(B, 3, W, generator=g), "E": E, "nodes": nodes,
+            "match": torch.arange(B) % 3 == 0, "table": torch.tensor(hd.retry_table("uniform"), dtype=torch.float32)}
+
+
+def _fav_step(h, opt, pr, clip):
+    from looped_lm.extrap import hint_pilot as hp
+    lp = hp.collapse(h.logits(h.merge(pr["o1"], pr["hs"]), pr["E"]), pr["nodes"])
+    loss = -hp.objective(lp, pr["table"], hp.target_mask("main", pr["match"])).mean()
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    norm = float(torch.nn.utils.clip_grad_norm_(h.parameters(), clip))
+    opt.step()
+    return norm
+
+
+def test_hint_favorite_parts():
+    """hint_favorite's pieces: the split heads compute the pilot's function; the split leaves the continue arm's
+    updates unchanged (equal to the unsplit parameter's, gradient clipping triggered), each row keeping its moments
+    and step; the reset: the favorite's tensors as a fresh HintHeads after manual_seed(seed), their state dropped,
+    the rest as saved, the warmup reaching only them (own groups, lr / warmup at the restart, the others at lr), near
+    uniform (p x 2049 about 1); check 1's slopes on hand-set distributions (b = 0.2: -0.11 everywhere, +1/3 on matches
+    only; the doc's table), the logit gradient against autograd, R < 1e-6 left out and counted; the readings."""
+    import copy
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_favorite as hf
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    W = 16
+    pr = _fav_problem(W)
+    pcfg = {"weight_decay": 0.1, "lr": 1e-2, "beta1": 0.9, "beta2": 0.95, "warmup_steps": 5}
+    # the split heads compute the same function
+    torch.manual_seed(3)
+    h0 = hp.HintHeads(W)
+    hs_ = hf.SplitHintHeads(W)
+    hs_.load_state_dict(hf.split_state(h0.state_dict()))
+    o2 = h0.merge(pr["o1"], pr["hs"])
+    assert torch.allclose(h0.logits(o2, pr["E"]), hs_.logits(o2, pr["E"]))
+    # a "saved" pilot head set: 3 steps of AdamW with the pilot's groups
+    opt0 = torch.optim.AdamW(hp.param_groups(h0, 0.1), lr=1e-2, betas=(0.9, 0.95))
+    for _ in range(3):
+        _fav_step(h0, opt0, pr, 1.0)
+    sd, osd = {k: v.clone() for k, v in h0.state_dict().items()}, copy.deepcopy(opt0.state_dict())
+    # the continue arm: the split's updates equal the unsplit parameter's, clipping triggered
+    hc, oc = hf.convert(sd, osd, W, 7, pcfg, False, "cpu")
+    assert not any(g["warmup"] for g in oc.param_groups) and len(oc.param_groups) == 2
+    st = {nm: oc.state[p] for nm, p in hc.named_parameters()}
+    e_state = opt0.state[h0.empty]
+    for j, nm in enumerate(("empty_fav", "empty_dis")):
+        assert torch.equal(st[nm]["exp_avg"], e_state["exp_avg"][j:j + 1])
+        assert torch.equal(st[nm]["exp_avg_sq"], e_state["exp_avg_sq"][j:j + 1]) and float(st[nm]["step"]) == 3
+    assert torch.equal(st["p_q.0.weight"]["exp_avg"], opt0.state[h0.p_q[0].weight]["exp_avg"])
+    for i in range(4):
+        hf.set_lr(oc, 10 + i, 10, pcfg)               # past the pilot's warmup: lr as opt0's
+        n0, n1 = _fav_step(h0, opt0, pr, 1e-4), _fav_step(hc, oc, pr, 1e-4)
+        assert n0 > 1e-4 and abs(n0 - n1) < 1e-5 * n0
+    a, b = hf.split_state(h0.state_dict()), hc.state_dict()
+    assert set(a) == set(b) and all(torch.allclose(a[k], b[k], atol=1e-6) for k in a), \
+        max(float((a[k] - b[k]).abs().max()) for k in a)
+    # the reset arm
+    hr, orr = hf.convert(sd, osd, W, 7, pcfg, True, "cpu")
+    hc2, oc2 = hf.convert(sd, osd, W, 7, pcfg, False, "cpu")             # two arms from one saved state share nothing
+    ptrs = lambda o: {t.data_ptr() for s in o.state.values() for t in s.values() if torch.is_tensor(t)}  # noqa: E731
+    assert not ptrs(orr) & ptrs(oc2) and not ptrs(oc2) & {t.data_ptr() for s in osd["state"].values() for t in s.values()}
+    torch.manual_seed(7)
+    fresh = hf.split_state(hp.HintHeads(W).state_dict())
+    ssd = hf.split_state(sd)
+    for k, v in hr.state_dict().items():
+        assert torch.equal(v, fresh[k] if k in hf.RESET_PARAMS else ssd[k]), k
+    assert not torch.equal(fresh["p_q.0.weight"], ssd["p_q.0.weight"])
+    names = {id(p): nm for nm, p in hr.named_parameters()}
+    warm = {names[id(p)] for g in orr.param_groups if g["warmup"] for p in g["params"]}
+    assert warm == set(hf.RESET_PARAMS)
+    decay = {names[id(p)]: g["weight_decay"] for g in orr.param_groups for p in g["params"]}
+    assert decay["p_q.0.weight"] == decay["p_k.0.weight"] == 0.1 and decay["p_norm.0.weight"] == decay["empty_fav"] == 0
+    assert decay["p_q.1.weight"] == 0.1 and decay["empty_dis"] == 0
+    for nm, p in hr.named_parameters():
+        assert (p in orr.state) == (nm not in hf.RESET_PARAMS), nm
+    hf.set_lr(orr, 10, 10, pcfg)
+    assert all(abs(g["lr"] - (1e-2 / 5 if g["warmup"] else 1e-2)) < 1e-12 for g in orr.param_groups)
+    hf.set_lr(orr, 10 + 4, 10, pcfg)
+    assert all(abs(g["lr"] - 1e-2) < 1e-12 for g in orr.param_groups)
+    hf.set_lr(orr, 10 + 1, 10, pcfg)
+    _fav_step(hr, orr, pr, 1.0)
+    assert all(p in orr.state for p in hr.parameters())
+    # the reset favorite is near uniform (a walker-like scale: W 256, E and o'' of RMS about 1 or more)
+    pr2 = _fav_problem(256, 64, seed=1)
+    h2 = hf.SplitHintHeads(256)
+    h2.load_state_dict({**h2.state_dict(), **hf.fresh_favorite(256, 0)})
+    with torch.no_grad():
+        p = h2.logits(5 * pr2["o1"], pr2["E"])[:, 0].softmax(-1) * 2049
+    assert 0.9 < float(p.mean()) < 1.1 and 0.5 < float(p.min()) and float(p.max()) < 2, (p.mean(), p.min(), p.max())
+    # check 1's slopes on hand-set distributions: the favorite at empty; the disfavorite on A1 on matches, b on A and
+    # the rest on A1 on mismatches
+    t = torch.tensor(hd.retry_table("uniform"))
+
+    def hand(b, eps=1e-12):
+        P = torch.full((1, 4, 2, 7), eps, dtype=torch.float64)
+        P[..., 0, hd.EMPTY] = 1
+        for c, m in enumerate(hf.MATCH):
+            if m:
+                P[0, c, 1, hd.A1] = 1
+            else:
+                P[0, c, 1, hd.A], P[0, c, 1, hd.A1] = b, 1 - b + eps
+        return (P / P.sum(-1, keepdim=True)).log()
+    vis = torch.ones(1, dtype=torch.bool)
+    s = hf.summarize(hf.quantities(hand(0.2), t), vis)
+    assert abs(s["match"]["slope"] - 1) < 1e-6 and abs(s["mismatch"]["slope"] + 2 / 3) < 1e-6
+    assert abs(s["everywhere"] + 1 / 9) < 1e-6 and abs(s["matches_only"] - 1 / 3) < 1e-6
+    assert abs(s["mismatch"]["dis_A"] - 0.2) < 1e-9 and abs(s["match"]["dis_A1"] - 1) < 1e-9
+    for b, want in ((1, 1 / 3), (0.8, 0.26), (0.5, 0.11), (1 / 3, 0)):
+        assert abs(hf.summarize(hf.quantities(hand(b), t), vis)["everywhere"] - want) < 0.005, b
+    # the logit gradient against autograd, per condition
+    lg = (torch.randn(3, 2, 2049, dtype=torch.float64) * 2).requires_grad_(True)
+    nodes = pr["nodes"][:3]
+    lp = hp.collapse(lg, nodes)
+    q = hf.quantities(lp.detach()[:, None].expand(3, 4, 2, 7), t)
+    for c, m in enumerate(hf.MATCH):
+        J = hp.objective(lp, t, hp.target_mask("main", torch.full((3,), m))).sum()
+        gr, = torch.autograd.grad(J, lg, retain_graph=True)
+        ia = (nodes[:, 0] - FIRST_NODE)
+        assert torch.allclose(gr[torch.arange(3), 0, ia], q["grad"][:, c], atol=1e-9)
+        Rf = q["R_f"][:, c]
+        pf = lp.detach()[:, 0].exp()
+        assert torch.allclose(q["R"][:, c], (pf * Rf).sum(-1)) and torch.allclose(q["R"][:, c], J.new_tensor(0) + torch.exp(
+            hp.objective(lp.detach(), t, hp.target_mask("main", torch.full((3,), m)))))
+    # R < 1e-6: a match whose disfavorite avoids A (nothing reaches A2) is left out and counted
+    P = hand(0.5).exp()
+    P[0, 0, 1] = 1e-12
+    P[0, 0, 1, hd.A] = 1
+    s = hf.summarize(hf.quantities(P.log(), t), vis)
+    assert s["match"]["n_R_small"] == 1 and s["mismatch"]["n_R_small"] == 0 and abs(s["match"]["slope"] - 1) < 1e-6
+    # p_A x 2049: arithmetic and geometric means, the ratio
+    P = hand(0.5).exp().repeat(2, 1, 1, 1)
+    P[0, :, 0, hd.A], P[1, :, 0, hd.A] = 4 / 2049, 1 / 2049
+    s = hf.summarize(hf.quantities(P.log(), t), torch.ones(2, dtype=torch.bool))
+    assert abs(s["match"]["pA_x2049"] - 2.5) < 1e-6 and abs(s["match"]["pA_x2049_geo"] - 2) < 1e-6
+    assert abs(s["pA_ratio"] - 1) < 1e-9
+    # the readings
+    assert hf.reading(False, True, 0) == "the saved favorite was stuck, in its weights"
+    assert hf.reading(True, True, 2).startswith("stuck, then freed") and hf.reading(True, True, 1) == "too little training"
+    assert hf.reading(False, False, 3).startswith("blocked") and hf.reading(True, False, 0).startswith("none of the three")
+
+
+def test_hint_favorite_runs():
+    """Tiny runs (every walk counted as visited): check 1 on a pilot run (favorite_check.json; the scores recomputed
+    equal result.json's, the pooled probe the pilot's; the optimizer's step); check 2: the checks at the restart,
+    after first_check and every check_interval, the restart's check 1 equal to check 1, the continue arm equal to the
+    pilot trained straight to the same step, an interrupted run resumed equal to an uninterrupted one, the criterion's
+    conditions, refusals, the report."""
+    import contextlib
+    import io
+    import shutil
+    import unittest.mock as um
+    from looped_lm.extrap import hint_favorite as hf
+    from looped_lm.extrap import hint_pilot as hp
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        kw = dict(walker=wd, c1=c1p, out_dir=d, batch_size=8, check_interval=2, check_trees=8, score_trees=8,
+                  log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2, walker_step=5,
+                  policy="uniform")
+        fk = dict(out_dir=d, steps=4, first_check=1, check_interval=2, log_interval=1, ckpt_interval=2, num_workers=0,
+                  device="cpu", eval_bs=8)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hp.train(hp.HintConfig(run_name="src", steps=4, **kw))
+            hp.train(hp.HintConfig(run_name="long", steps=8, **kw))
+            src = os.path.join(d, "src")
+            c = hf.check1(src, "cpu", 8)
+            r = hf.train(hf.FavConfig(source=src, run_name="fav", **fk))
+            first = hf.train(hf.FavConfig(source=src, run_name="cut", **fk), stop_after=6)
+            again = hf.train(hf.FavConfig(source=src, run_name="cut", **fk))
+        assert os.path.exists(os.path.join(src, "favorite_check.json")) and c["optimizer_step"]["c1"] == [4.0]
+        for v in ("c1", "oracle"):
+            q, rj = c["heads"][v], c["result_json"][v]
+            assert abs(q["overall"] - rj["overall"]) < 1e-9 and abs(q["match_retry"] - rj["match_retry"]) < 1e-9
+            assert q["probe_A"]["pooled"] == rj["probe_A"]
+            assert q["match"]["n"] == 16 and q["mismatch"]["n"] == 16
+        assert first == {"interrupted_at": 6}
+        assert [x["step"] for x in r["checks"]] == [4, 5, 6, 8]
+        for v in ("c1", "oracle"):
+            a, b = r["check1_restart"][f"{v}_continue"], c["heads"][v]
+            assert abs(a["everywhere"] - b["everywhere"]) < 1e-6 and abs(a["match"]["pA_x2049"] - b["match"]["pA_x2049"]) < 1e-6
+        assert set(r["score"]) == {"c1_continue", "c1_reset", "oracle_continue", "oracle_reset"}
+        assert all(set(s["conditions"]) == {"match", "mismatch", "fav_drop"} for s in r["score"].values())
+        pm = r["pilot"]["c1"]["mismatch_retry"]
+        assert abs(r["score"]["c1_continue"]["mismatch_threshold"] - (pm - 0.03)) < 1e-12
+        ck = torch.load(os.path.join(d, "fav", "ckpt_latest.pt"), weights_only=False)
+        lg = torch.load(os.path.join(d, "long", "ckpt_latest.pt"), weights_only=False)
+        assert ck["step"] == lg["step"] == 8
+        for v in ("c1", "oracle"):
+            a, b = ck["heads"][f"{v}_continue"], hf.split_state(lg["heads"][f"{v}_main"])
+            assert all(torch.allclose(a[k], b[k], atol=1e-5) for k in a), v
+            rs = ck["heads"][f"{v}_reset"]
+            assert not torch.allclose(rs["p_q.0.weight"], a["p_q.0.weight"])
+        cu = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)
+        assert all(torch.allclose(cu["heads"][k][p], ck["heads"][k][p]) for k in ck["heads"] for p in ck["heads"][k])
+        assert again["score"]["c1_reset"]["overall"] == r["score"]["c1_reset"]["overall"]
+        # refusals
+        for bad in (dict(first_check=2), dict(steps=5), dict(source=""), dict(run_name="src")):
+            try:
+                hf.FavConfig(**{**fk, "source": src, "run_name": "x", **bad}).validate()
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        shutil.copytree(src, os.path.join(d, "bad"))
+        with open(os.path.join(d, "bad", "result.json")) as f:
+            rr = json.load(f)
+        rr["end_step"] = 5
+        with open(os.path.join(d, "bad", "result.json"), "w") as f:
+            json.dump(rr, f)
+        os.remove(os.path.join(d, "bad", "favorite_check.json"))
+        try:
+            hf.check1(os.path.join(d, "bad"), "cpu", 8)
+            raise AssertionError("step")
+        except ValueError:
+            pass
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cmp = hf.report([src, os.path.join(d, "fav")])
+        for want in ("src (check 1)", "fav (check 2)", "**the reading:**", "| c1_reset |", "**Predictions:**",
+                     "check2_oracle_neither_passes"):
+            assert want in out.getvalue(), want
+        assert set(cmp["predictions"]) >= {"check1_c1_everywhere_positive", "sanity_c1_match_slope_ge_0.9"}
+    # compare on hand-set results
+    def fake(seed, meets, pa, ov=0.72):
+        return {"seed": seed, "score": {hf.hs_name(v, a): {"meets": meets[(v, a)], "overall": {"mean": ov}}
+                                        for v, a in hf.HEADSETS},
+                "check1_restart": {"c1_continue": {"match": {"pA_x2049": pa}}}}
+    both = {k: k[0] == "c1" for k in hf.HEADSETS}
+    c = hf.compare([fake(s, both, 0.05 if s else 0.5) for s in range(3)], [])
+    assert c["reading"].startswith("stuck, then freed") and c["predictions"]["check2_oracle_neither_passes"]
+    assert not c["predictions"]["check2_c1_continue_fails_reset_passes"] and c["predictions"]["check2_c1_reset_overall_ge_0.70"]
+    c = hf.compare([fake(s, both, 0.05 if s == 0 else 0.5) for s in range(3)], [])
+    assert c["reading"] == "too little training"
+    only_reset = {k: k == ("c1", "reset") for k in hf.HEADSETS}
+    c = hf.compare([fake(s, only_reset if s else both, 0.01, 0.6) for s in range(3)], [])
+    assert c["passes"]["c1_continue"]["seeds_meeting"] == 1 and c["reading"] == "the saved favorite was stuck, in its weights"
+    assert c["predictions"]["check2_c1_continue_fails_reset_passes"] and not c["predictions"]["check2_c1_reset_overall_ge_0.70"]
+
+
 # ---------------------------------------------------------------- the hintable walker, steps 2 and 3
 
 def _oracle_walk(st, s, f, d, n, rule=None):
