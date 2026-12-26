@@ -6,6 +6,7 @@ and the predictions). The doc's B, C, D, E, F, G are the code's A, B, A1, A2, B1
     python -m looped_lm.extrap.hint_favorite --source checkpoints/extrap/blrH_uniform_s0 --run_name blrF_s0
     python -m looped_lm.extrap.hint_favorite --source ... --bench_steps 200      (the step time; nothing written)
     python -m looped_lm.extrap.hint_favorite --report RUN_DIR [RUN_DIR ...]      (blrF runs and/or pilot runs)
+    python -m looped_lm.extrap.hint_favorite --attention checkpoints/extrap/blrF_s0 [...]
 
 Check 1 (no training): the pilot's main head sets (C1 and oracle) at their final step, on the pilot's score trees,
 per (tree, condition) (the head's input depends only on these; weights 2 per match and 4 per mismatch; trees whose
@@ -27,6 +28,13 @@ CPU: the pilot's own initial values), with no optimizer state and the pilot's wa
 nothing else warms up. Checks (check 1's quantities, the retries, overall) on the pilot's check trees at the
 restart, after 100 steps and every 500; the final weights scored as the pilot scores them (slot ablation, probes,
 held-out types) and check 1 again on the score trees.
+
+The attention check (no training; README, "A mechanism check"): for a check 2 run, on the pilot's score trees, each
+feedback head's attention (null, h1, h2, h3, the outcome) averaged over the visited trees' matched conditions, over
+their mismatched ones and over all four, for the pilot's main head sets (its final step) and the run's four head sets
+(its final step). The head that attends to h1 is the one with the larger attention to h1 over all four conditions;
+the prediction: there, below 0.1 on matched failures and above 0.8 on mismatched ones. Written to
+attention_split.json in the run's directory.
 """
 import argparse
 import dataclasses
@@ -59,6 +67,8 @@ RESET_LINE = 0.70
 SEEDS_NEEDED = 2
 RESET_PARAMS = ("p_norm.0.weight", "p_q.0.weight", "p_k.0.weight", "empty_fav")
 MATCH = [r == a for r, a in hp.CONDS]
+ATT_ENTRIES = ("null", "h1", "h2", "h3", "outcome")
+ATT_MATCH_BELOW, ATT_MISMATCH_ABOVE = 0.1, 0.8
 
 
 def hs_name(v: str, a: str) -> str:
@@ -344,6 +354,95 @@ def check1(run_dir: str, device: str = "cuda", eval_bs: int = 256) -> dict:
     print(f"{run_dir}: favorite_check.json written", flush=True)
     print_check1(out)
     return out
+
+
+# ---------------------------------------------------------------- the attention check
+
+@torch.no_grad()
+def attention_split(heads: hp.HintHeads, feats: list, v: str) -> dict:
+    """Each feedback head's attention over (null, h1, h2, h3, outcome), on the visited trees: all four conditions,
+    the matched ones, the mismatched ones; the head that attends to h1 and the prediction there."""
+    was = heads.training
+    heads.eval()
+    A, vis = [], []
+    for bt, fe in feats:
+        at = []
+        for r, a in hp.CONDS:
+            o1, hs = hp.headset_input(fe, v, "main", r, a)
+            at.append(heads.merge(o1, hs, return_attn=True)[1])
+        A.append(torch.stack(at, 1))
+        vis.append(fe["visited"])
+    heads.train(was)
+    att = torch.cat(A)[torch.cat(vis)].float().cpu()                                     # [N, 4, 2, 5]
+    m = torch.tensor(MATCH)
+    out = {"n": len(att), "heads": [{"all": att[:, :, i].mean((0, 1)).tolist(),
+                                     "match": att[:, m, i].mean((0, 1)).tolist(),
+                                     "mismatch": att[:, ~m, i].mean((0, 1)).tolist()} for i in range(2)]}
+    h = int(np.argmax([x["all"][1] for x in out["heads"]]))
+    x = out["heads"][h]
+    out["h1_head"] = h
+    out["prediction"] = bool(x["match"][1] < ATT_MATCH_BELOW and x["mismatch"][1] > ATT_MISMATCH_ABOVE)
+    return out
+
+
+def attention(run_dir: str, device: str = "cuda", eval_bs: int = 256) -> dict:
+    """The attention check on a completed check 2 run and its source pilot: attention_split.json."""
+    out_path = os.path.join(run_dir, "attention_split.json")
+    if os.path.exists(out_path):
+        print(f"{run_dir}: done ({out_path})", flush=True)
+        with open(out_path) as f:
+            return json.load(f)
+    ckpt_path, rp = os.path.join(run_dir, "ckpt_latest.pt"), os.path.join(run_dir, "result.json")
+    for p in (os.path.join(run_dir, "config.json"), rp, ckpt_path):
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"{p}: missing (a completed hint_favorite run is needed)")
+    with open(os.path.join(run_dir, "config.json")) as f:
+        conf = json.load(f)
+    with open(rp) as f:
+        res = json.load(f)
+    dev = torch.device(device if device != "cuda" or torch.cuda.is_available() else "cpu")
+    amp = dev.type == "cuda"
+    ck = torch.load(ckpt_path, map_location=dev, weights_only=False)
+    if ck["step"] != res["end_step"]:
+        raise ValueError(f"{ckpt_path}: at step {ck['step']}, the run's last step is {res['end_step']}")
+    P = load_pilot(conf["hint_favorite"]["source"], dev)
+    pcfg = P["pcfg"]
+    b = hd.episode_set(pcfg["score_seed"], pcfg["score_trees"], P["edges"], P["nt"], pcfg["policy"])
+    feats = hp.features_of_set(P["model"], P["c1"], b, P["n"], P["iso"], P["nt"], amp, P["E"], eval_bs, dev)
+    out = {"run": res["run"], "seed": res["seed"], "source": res["source"], "pilot_step": P["ck"]["step"],
+           "step": ck["step"], "entries": list(ATT_ENTRIES), "headsets": {}, "result_json": {}}
+    for v in ("c1", "oracle"):
+        k = hp.hs_name(v, "main")
+        h = hp.HintHeads(P["W"]).to(dev)
+        h.load_state_dict(P["ck"]["heads"][k])
+        out["headsets"][f"pilot_{v}"] = attention_split(h, feats, v)
+        out["result_json"][f"pilot_{v}"] = P["res"]["score"][k]["attention"]
+    for v, a in HEADSETS:
+        h = SplitHintHeads(P["W"]).to(dev)
+        h.load_state_dict(ck["heads"][hs_name(v, a)])
+        out["headsets"][hs_name(v, a)] = attention_split(h, feats, v)
+        out["result_json"][hs_name(v, a)] = res["score"][hs_name(v, a)]["attention"]
+    with open(out_path, "w") as f:
+        json.dump(out, f, indent=1)
+    print(f"{run_dir}: attention_split.json written", flush=True)
+    return out
+
+
+def print_attention(r: dict) -> None:
+    print(f"\n{r['run']} (attention to h1): seed {r['seed']}, pilot step {r['pilot_step']}, run step {r['step']}")
+    print("| head set | head 0, h1: all / match / mismatch | head 1, h1: all / match / mismatch | the head on h1 | "
+          f"prediction (< {ATT_MATCH_BELOW} / > {ATT_MISMATCH_ABOVE}) | all, max diff from result.json |")
+    print("|---|---|---|---|---|---|")
+    for k, x in r["headsets"].items():
+        rj = r["result_json"][k]
+        diff = max(abs(x["heads"][i]["all"][j] - rj[i][j]) for i in range(2) for j in range(5)) if rj else None
+        cells = " | ".join(f"{_f(hh['all'][1])} / {_f(hh['match'][1])} / {_f(hh['mismatch'][1])}" for hh in x["heads"])
+        print(f"| {k} | {cells} | {x['h1_head']} | {'holds' if x['prediction'] else 'fails'} | {_g(diff)} |")
+    for k, x in r["headsets"].items():
+        for i, hh in enumerate(x["heads"]):
+            print(f"- {k}, head {i}: " + "; ".join(
+                f"{kind} " + ", ".join(f"{e} {_f(val)}" for e, val in zip(r["entries"], hh[kind]))
+                for kind in ("match", "mismatch")))
 
 
 # ---------------------------------------------------------------- check 2
@@ -637,6 +736,11 @@ def report(dirs: list) -> dict:
         print_check1(c)
     for r in sorted(runs, key=lambda r: r["seed"]):
         print_run(r)
+    for d in dirs:
+        ap = os.path.join(d, "attention_split.json")
+        if os.path.exists(ap):
+            with open(ap) as f:
+                print_attention(json.load(f))
     c = compare(runs, checks)
     if runs:
         print(f"\n**Check 2** (seeds {c['seeds']}; an arm passes if ≥ {SEEDS_NEEDED} seeds meet all three conditions):")
@@ -656,6 +760,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
     p.add_argument("--check1", nargs="+", default=None)
+    p.add_argument("--attention", nargs="+", default=None)
     for f in dataclasses.fields(FavConfig):
         p.add_argument(f"--{f.name}", type=int if f.type in ("int", int) else str, default=f.default)
     return p.parse_args(argv)
@@ -669,6 +774,10 @@ def main(argv=None):
     if a.check1:
         for d in a.check1:
             check1(d, a.device, a.eval_bs)
+        return
+    if a.attention:
+        for d in a.attention:
+            print_attention(attention(d, a.device, a.eval_bs))
         return
     train(FavConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(FavConfig)}))
 

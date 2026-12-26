@@ -18,6 +18,15 @@ failures, the 4 on a match accept keep and the 8 on a mismatch accept revise; an
   intended pairs (empty, A1) and (empty, A), step 3's deterministic column, as a check.
 The queries go 16 to a prompt (each sees the prompt and itself; the last query ends at slot 570, as in training).
 Writes pairs.json in each run directory.
+
+    python -m looped_lm.extrap.hint_pairs --restricted RUN_DIR [RUN_DIR ...]   (pairs_restricted.json)
+
+The restricted best policies (README, "Choosing step 4's walkers"): the same decodes, the best fixed policy over
+pairs whose favorite and disfavorite are both in {empty, A, A1} (the names of the failed walk; 9 pairs per kind) and
+in {empty, A, A1, A2} (16), chosen exactly over all trees and on the even trees (scored on the odd); the 49 pairs'
+mean keep and revise rates are written too. The report applies the rule per seed: the long walker (a run resumed
+with --resume_from) if its {empty, A, A1} best rate is >= 0.98, else main's, else the seed is left out; step 4 needs
+at least two qualifying seeds.
 """
 import argparse
 import json
@@ -35,6 +44,9 @@ from .hint_walker import LINE, build_model, classify, first_attempt, greedy_walk
 CLASSES = ("empty", "A", "B", "A1", "A2", "B1", "B2")
 PAIRS = [(f, d) for f in CLASSES for d in CLASSES]
 INTENDED = {"match": ("empty", "A1"), "mismatch": ("empty", "A")}
+RESTRICTED = {"empty, A, A1": ("empty", "A", "A1"), "empty, A, A1, A2": ("empty", "A", "A1", "A2")}
+RULE_SET = "empty, A, A1"
+SEEDS_NEEDED = 2
 CHUNK = hf.STARTS * hf.VARIANTS
 
 
@@ -74,28 +86,45 @@ def policy(keep: np.ndarray, rev: np.ndarray, valid: np.ndarray, pm: int, px: in
             "overall": float(((4 * valid + 4 * k + 4 * r) / 16).mean())}
 
 
+def best_policies(keep: np.ndarray, rev: np.ndarray, valid: np.ndarray, idx: list = None) -> tuple:
+    """(the best fixed policy over all trees, the one chosen on the even trees scored on the odd), over the pairs
+    idx (default all 49; ties to the first in PAIRS order)."""
+    idx = list(range(len(PAIRS))) if idx is None else idx
+    pick = lambda t: idx[int(t[:, idx].mean(0).argmax())]  # noqa: E731
+    ev, od = slice(0, None, 2), slice(1, None, 2)
+    return (policy(keep, rev, valid, pick(keep), pick(rev)),
+            policy(keep[od], rev[od], valid[od], pick(keep[ev]), pick(rev[ev])))
+
+
+def restricted_index(classes: tuple) -> list:
+    return [j for j, (f, d) in enumerate(PAIRS) if f in classes and d in classes]
+
+
 def summarize(keep: np.ndarray, rev: np.ndarray, valid: np.ndarray) -> dict:
     any_k, any_r = keep.max(1), rev.max(1)
-    pm, px = int(keep.mean(0).argmax()), int(rev.mean(0).argmax())
-    ev, od = slice(0, None, 2), slice(1, None, 2)
-    pm_e, px_e = int(keep[ev].mean(0).argmax()), int(rev[ev].mean(0).argmax())
+    best, held = best_policies(keep, rev, valid)
     top = lambda t: [{"pair": pair_name(PAIRS[j]), "rate": float(t.mean(0)[j])}  # noqa: E731
                      for j in np.argsort(-t.mean(0), kind="stable")[:5]]
     return {"n": len(valid), "first_valid": float(valid.mean()),
             "some_pair": {"match": float(any_k.mean()), "mismatch": float(any_r.mean()),
                           "rate": float(((4 * any_k + 8 * any_r) / 12).mean())},
-            "best": policy(keep, rev, valid, pm, px),
-            "best_held_out": policy(keep[od], rev[od], valid[od], pm_e, px_e),
+            "best": best, "best_held_out": held,
             "intended": policy(keep, rev, valid, PAIRS.index(INTENDED["match"]), PAIRS.index(INTENDED["mismatch"])),
             "top_match": top(keep), "top_mismatch": top(rev)}
 
 
-def evaluate(run_dir: str, device: str = "cuda", eval_bs: int = 64) -> dict:
-    out_path = os.path.join(run_dir, "pairs.json")
-    if os.path.exists(out_path):
-        print(f"{run_dir}: done ({out_path})", flush=True)
-        with open(out_path) as f:
-            return json.load(f)
+def restricted(keep: np.ndarray, rev: np.ndarray, valid: np.ndarray) -> dict:
+    """The restricted best policies and the 49 pairs' mean rates."""
+    out = {"pairs": [pair_name(p) for p in PAIRS], "keep": keep.mean(0).tolist(), "revise": rev.mean(0).tolist(),
+           "unrestricted": best_policies(keep, rev, valid)[0], "restricted": {}}
+    for name, classes in RESTRICTED.items():
+        best, held = best_policies(keep, rev, valid, restricted_index(classes))
+        out["restricted"][name] = {"best": best, "best_held_out": held}
+    return out
+
+
+def decode(run_dir: str, device: str, eval_bs: int) -> tuple:
+    """(the tables (keep, revise, valid), the run's config, result and checkpoint step) from its final checkpoint."""
     ckpt_path = os.path.join(run_dir, "ckpt_latest.pt")
     for p in (os.path.join(run_dir, "config.json"), os.path.join(run_dir, "result.json"), ckpt_path):
         if not os.path.exists(p):
@@ -118,13 +147,92 @@ def evaluate(run_dir: str, device: str = "cuda", eval_bs: int = 64) -> dict:
     prompt, sts, labels, _ = first_attempt(model, trees, n, iso, amp, eval_bs, dev)
     q = torch.tensor([pair_queries(lab, int(trees["x"][i])) for i, lab in enumerate(labels)])
     dec = pair_walks(model, prompt, q, n, iso, amp, eval_bs, dev)
-    out = {"run": res["run"], "seed": res["seed"], "step": ck["step"], "gate_passes": res["gate_passes"],
-           **summarize(*tables(labels, sts, dec)),
+    return tables(labels, sts, dec), conf, res, ck["step"]
+
+
+def evaluate(run_dir: str, device: str = "cuda", eval_bs: int = 64) -> dict:
+    out_path = os.path.join(run_dir, "pairs.json")
+    if os.path.exists(out_path):
+        print(f"{run_dir}: done ({out_path})", flush=True)
+        with open(out_path) as f:
+            return json.load(f)
+    tabs, conf, res, step = decode(run_dir, device, eval_bs)
+    out = {"run": res["run"], "seed": res["seed"], "step": step, "gate_passes": res["gate_passes"],
+           **summarize(*tabs),
            "result_json": {"deterministic": res["retry"]["deterministic"], "first_valid": res["retry"]["first_valid"]}}
     with open(out_path, "w") as f:
         json.dump(out, f, indent=1)
     print(f"{run_dir}: pairs.json written", flush=True)
     return out
+
+
+def evaluate_restricted(run_dir: str, device: str = "cuda", eval_bs: int = 64) -> dict:
+    """pairs_restricted.json: the restricted best policies, with pairs.json's best beside the recomputed one."""
+    out_path = os.path.join(run_dir, "pairs_restricted.json")
+    if os.path.exists(out_path):
+        print(f"{run_dir}: done ({out_path})", flush=True)
+        with open(out_path) as f:
+            return json.load(f)
+    tabs, conf, res, step = decode(run_dir, device, eval_bs)
+    pj = os.path.join(run_dir, "pairs.json")
+    prev = None
+    if os.path.exists(pj):
+        with open(pj) as f:
+            prev = json.load(f)["best"]
+    out = {"run": res["run"], "seed": res["seed"], "step": step, "long": bool(conf.get("resume_from")),
+           "n": len(tabs[2]), **restricted(*tabs), "pairs_json_best": prev}
+    with open(out_path, "w") as f:
+        json.dump(out, f, indent=1)
+    print(f"{run_dir}: pairs_restricted.json written", flush=True)
+    return out
+
+
+def choose(runs: list) -> dict:
+    """The rule per seed: the long walker if its restricted best rate is >= LINE, else main's, else none."""
+    by_seed = {}
+    for r in runs:
+        by_seed.setdefault(r["seed"], {})["long" if r["long"] else "main"] = r
+    ok = lambda r: r is not None and r["restricted"][RULE_SET]["best"]["rate"] >= LINE - 1e-9  # noqa: E731
+    pick = {}
+    for s, rs in sorted(by_seed.items()):
+        pick[s] = next((rs[k]["run"] for k in ("long", "main") if ok(rs.get(k))), None)
+    n = sum(v is not None for v in pick.values())
+    return {"walkers": pick, "qualifying": n, "step4": n >= SEEDS_NEEDED,
+            "complete": all(set(rs) == {"long", "main"} for rs in by_seed.values())}
+
+
+def report_restricted(run_dirs: list) -> list:
+    runs = []
+    for d in run_dirs:
+        p = os.path.join(d, "pairs_restricted.json")
+        if os.path.exists(p):
+            with open(p) as f:
+                runs.append(json.load(f))
+    if not runs:
+        return runs
+    runs.sort(key=lambda r: (r["seed"], r["long"]))
+    for r in runs:
+        print(f"\n{r['run']} (restricted): seed {r['seed']}, step {r['step']}{', long' if r['long'] else ''}, {r['n']} trees")
+        for name, x in r["restricted"].items():
+            print(f"- {{{name}}}: {_pol(x['best'])}; held out {_f(x['best_held_out']['rate'])}")
+        u, pj = r["unrestricted"], r["pairs_json_best"]
+        print(f"- all 49, recomputed: {_pol(u)}" + (f" (pairs.json: rate {_f(pj['rate'])})" if pj else ""))
+    print(f"\n| run | step | {{{RULE_SET}}}: keep / revise; rate (≥ {LINE}) | held out | {{empty, A, A1, A2}}: rate | held out | all 49 recomputed (pairs.json) |")
+    print("|---|---|---|---|---|---|---|")
+    for r in runs:
+        a, b = r["restricted"][RULE_SET], r["restricted"]["empty, A, A1, A2"]
+        pj = r["pairs_json_best"]
+        print(f"| {r['run']} | {r['step']:,} | {_f(a['best']['keep'])} / {_f(a['best']['revise'])}; {_f(a['best']['rate'])} "
+              f"| {_f(a['best_held_out']['rate'])} | {_f(b['best']['rate'])} | {_f(b['best_held_out']['rate'])} "
+              f"| {_f(r['unrestricted']['rate'])} ({_f(pj['rate']) if pj else '–'}) |")
+    c = choose(runs)
+    print(f"\n**The rule** ({{{RULE_SET}}}, ≥ {LINE}; long walker first):"
+          + ("" if c["complete"] else " (some seed lacks its main or long run)"))
+    for s, w in c["walkers"].items():
+        print(f"- seed {s}: {w or 'left out'}")
+    print(f"- {c['qualifying']} qualifying seed(s): " + ("step 4 goes ahead (at least two must pass)" if c["step4"]
+                                                         else "fewer than two, the learned-walker line stops"))
+    return runs
 
 
 def _f(v) -> str:
@@ -170,6 +278,7 @@ def report(run_dirs: list) -> list:
             b = r["best"]
             print(f"| {r['run']} | {r['step']:,} | {'passes' if r['gate_passes'] else 'fails'} | {_f(r['some_pair']['rate'])} "
                   f"| {_f(b['rate'])} / {_f(b['overall'])} | {_f(r['best_held_out']['rate'])} | {_f(r['intended']['rate'])} |")
+    report_restricted(run_dirs)
     return runs
 
 
@@ -177,11 +286,17 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("runs", nargs="*")
     p.add_argument("--report", nargs="+", default=None)
+    p.add_argument("--restricted", nargs="+", default=None)
     p.add_argument("--device", default="cuda")
     p.add_argument("--eval_bs", type=int, default=64)
     a = p.parse_args(argv)
     if a.report:
         report(a.report)
+        return
+    if a.restricted:
+        for d in a.restricted:
+            evaluate_restricted(d, a.device, a.eval_bs)
+        report_restricted(a.restricted)
         return
     if not a.runs:
         p.error("give one or more run directories, or --report")

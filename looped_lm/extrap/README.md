@@ -200,8 +200,8 @@ extrap/hint_pilot.py    the hintable walker's pilot: the frozen walker teacher-f
 extrap/hint_forest.py   the hintable walker, steps 2 and 3, the data: forests in stage C's prompt shape (160 edges, 8 listed leaves, branching 2–3, depth up to 3), 4 starts × 4 hint variants per prompt, the hint table, the eligible-set rule, the reference variants, the query mask (each query sees the prompt and itself), the pilot's trees in the walker's format
 extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term (--cons_weight) and the commitment term (--commit_weight, the entropy over the eligible set), or continued from another run (--resume_from); the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
 extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training; run at the end of each hint_walker job, or alone): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
-extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs: python -m looped_lm.extrap.hint_pairs
-extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report: python -m looped_lm.extrap.hint_favorite
+extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs; --restricted: the best fixed policies over {empty, A, A1} and {empty, A, A1, A2}, exactly, and the rule choosing step 4's walkers: python -m looped_lm.extrap.hint_pairs
+extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
 ```
@@ -6555,6 +6555,39 @@ recorded the main results. They weren't recorded, summarized or read for this ru
 - **The revised step 3 gives its reason:** the walker carries out the revision with some hint policy,
   not necessarily the intended one, and the deterministic-replay reading is dropped.
 
+**3. The 49 hint pairs on the long walkers** (step 30,000; computed at the end of each long run's job),
+as produced (`hint_pairs --report`), recorded after the rule above:
+
+| seed | (a) some pair acceptable | (b) best fixed policy: keep / revise; rate / overall | held out (even → odd) | intended pairs (step 3's deterministic column) |
+|---|---|---|---|---|
+| s0 | 0.999 | 0.996 / 0.997; 0.997 / 0.748 | 0.998 | 0.987 (0.988) |
+| s1 | 0.995 | 0.991 / 0.993; 0.992 / 0.745 | 0.995 | 0.976 (0.979) |
+| s2 | 0.990 | 0.975 / 0.987; 0.983 / 0.738 | 0.982 | 0.965 (0.966) |
+
+- **The best fixed policy:** on a match, favor A and avoid A₁ on all three seeds; on a mismatch, favor
+  B₁ and avoid A on s0 and s1, favor B and avoid A on s2. The same pairs when chosen on the even trees.
+- **The intended pairs:** keep 0.973 / 0.949 / 0.944, revise 0.994 / 0.989 / 0.976.
+- **Top 5 on a mismatch** (all avoid A; the favorite varies): s0 B₁ 0.997, B 0.996, B₂ 0.996, A₂
+  0.995, empty 0.994; s1 B₁ 0.993, B₂ 0.991, empty 0.989, B 0.988, A₁ 0.987; s2 B 0.987, empty 0.976,
+  B₂ 0.975, A₂ 0.975, B₁ 0.975. **On a match:** s0 (A, A₁) 0.996, (A₂, B) 0.989, (empty, A₁) 0.973, (A₂,
+  B₁) 0.965, (A₂, B₂) 0.961; s1 (A, A₁) 0.991, (A₂, B) 0.972, (empty, A₁) 0.949, (B₁, A₁) 0.930, (A₂, B₁)
+  0.929; s2 (A, A₁) 0.975, (empty, A₁) 0.944, (A₁, A₁) 0.918, (A₂, B) 0.911, (B₁, A₁) 0.910 (pairs as
+  (favorite, disfavorite)).
+
+These best policies use B, B₁ or B₂ on a mismatch, outside {empty, A, A₁}; the rule reads the restricted
+ones, computed by the job below.
+
+**Commands** (the restricted best policies on the six walkers; one job, nothing trained):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrW_restricted --time=01:00:00 slurm/extrap.sbatch hint_pairs \
+    --restricted checkpoints/extrap/blrW_s0 checkpoints/extrap/blrW_s1 checkpoints/extrap/blrW_s2 \
+    checkpoints/extrap/blrW_long_s0 checkpoints/extrap/blrW_long_s1 checkpoints/extrap/blrW_long_s2
+python -m looped_lm.extrap.hint_pairs --report checkpoints/extrap/blrW_s? checkpoints/extrap/blrW_long_s?
+```
+
+The job decodes again; its file keeps the recomputed unrestricted best beside pairs.json's as a check.
+
 ## Hintable walker, step 1 revisited: why the uniform head never used the favorite (blocked: every arm 0 of 3; o″ carries A only on mismatched failures)
 
 The reference is `docs/Unused_favorite_discussion.md` (draft 4); this section records its design, criterion,
@@ -6780,6 +6813,14 @@ not read.
 **Prediction,** set before computing: for the head that attends to h₁ (of the two, the one with the
 larger attention to h₁ over all conditions), attention to h₁ is below 0.1 on matched failures and above 0.8 on mismatched ones. If so, that is the routing behind the probe
 split (A reaches o″ through h₁ only on mismatches). Recorded either way.
+
+**Commands** (one job; the pooled attention is checked against result.json's):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrF_attention --time=00:45:00 slurm/extrap.sbatch hint_favorite \
+    --attention checkpoints/extrap/blrF_s0 checkpoints/extrap/blrF_s1 checkpoints/extrap/blrF_s2
+python -m looped_lm.extrap.hint_favorite --report checkpoints/extrap/blrF_s?
+```
 
 ## Open directions
 
@@ -7412,7 +7453,10 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     not completed, its own directory). The 49 hint pairs: the queries; (a), the best fixed policy, the
     held-out choice, the intended pairs on hand tables; with an oracle walker everything 1.0 (overall
     0.75); a walker that ignores the disfavorite fails the intended pairs but keeps by favoring A₂ and
-    revises by favoring B; a tiny run evaluated, refusals, the report.
+    revises by favoring B; the restricted best policies on hand tables whose global best lies outside
+    the sets (exact over 9 and 16 pairs); the rule choosing step 4's walkers (the long walker first,
+    then main's, at least two seeds); a tiny run evaluated (the restricted file's unrestricted best
+    equal to pairs.json's), refusals, the report.
   - the unused favorite: the split heads compute the pilot's function; the split leaves the continue
     arm's updates unchanged (equal to the unsplit parameter's, gradient clipping triggered), each row
     keeping its moments and step, and two arms from one saved state share no optimizer tensor; the
@@ -7422,5 +7466,7 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     gradient against autograd, R < 10⁻⁶ left out and counted, the means of p_A; the readings; tiny runs
     (check 1's scores equal result.json's and its pooled probe the pilot's; check 2's checks, its
     restart equal to check 1, the continue arm equal to the pilot trained straight to the same step,
-    resume equal to an uninterrupted run, the criterion's conditions, refusals, the report) and compare
-    on hand-set results.
+    resume equal to an uninterrupted run, the criterion's conditions, refusals, the report; the
+    attention check: the pooled attention equal to result.json's, the two kinds averaging back to it,
+    the head on h₁ and the prediction as defined, a missing checkpoint refused) and compare on hand-set
+    results.

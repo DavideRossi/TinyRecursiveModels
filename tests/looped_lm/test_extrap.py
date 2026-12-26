@@ -5797,6 +5797,34 @@ def test_hint_favorite_runs():
                      "check2_oracle_neither_passes"):
             assert want in out.getvalue(), want
         assert set(cmp["predictions"]) >= {"check1_c1_everywhere_positive", "sanity_c1_match_slope_ge_0.9"}
+        # the attention check: the pooled attention equals result.json's (the pilot's and the run's); the two kinds
+        # average back to it; the head on h1 and the prediction as defined
+        fav = os.path.join(d, "fav")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            at = hf.attention(fav, "cpu", 8)
+            assert hf.attention(fav, "cpu", 8) == at
+            hf.report([fav])
+        assert set(at["headsets"]) == {"pilot_c1", "pilot_oracle", "c1_continue", "c1_reset", "oracle_continue",
+                                       "oracle_reset"} and at["pilot_step"] == 4 and at["step"] == 8
+        for k, x in at["headsets"].items():
+            rj = at["result_json"][k]
+            for i in range(2):
+                hh = x["heads"][i]
+                assert max(abs(hh["all"][j] - rj[i][j]) for j in range(5)) < 1e-5, k
+                assert max(abs((hh["match"][j] + hh["mismatch"][j]) / 2 - hh["all"][j]) for j in range(5)) < 1e-6
+                assert abs(sum(hh["match"]) - 1) < 1e-5
+            h = x["h1_head"]
+            assert x["heads"][h]["all"][1] >= x["heads"][1 - h]["all"][1]
+            assert x["prediction"] == (x["heads"][h]["match"][1] < 0.1 and x["heads"][h]["mismatch"][1] > 0.8)
+        assert "fav (attention to h1)" in out.getvalue() and "| pilot_c1 |" in out.getvalue()
+        os.remove(os.path.join(fav, "attention_split.json"))
+        os.rename(os.path.join(fav, "ckpt_latest.pt"), os.path.join(fav, "x.pt"))
+        try:
+            hf.attention(fav, "cpu", 8)
+            raise AssertionError("no checkpoint")
+        except FileNotFoundError:
+            pass
     # compare on hand-set results
     def fake(seed, meets, pa, ov=0.72):
         return {"seed": seed, "score": {hf.hs_name(v, a): {"meets": meets[(v, a)], "overall": {"mean": ov}}
@@ -6287,6 +6315,33 @@ def test_hint_pairs():
     assert abs(b["rate"] - (4 * 0.5 + 8 * 0.75) / 12) < 1e-12 and abs(b["overall"] - (4 * .75 + 4 * .5 + 4 * .75) / 16) < 1e-12
     assert sm["intended"] == b and sm["best_held_out"]["mismatch"] == "favor empty, avoid A"
     assert sm["top_match"][0] == {"pair": "favor empty, avoid A1", "rate": 0.5}
+    # the restricted best policies: the global best outside the sets; exact over the sets' pairs
+    keep, rev = np.zeros((4, 49)), np.zeros((4, 49))
+    ix = hp.PAIRS.index
+    keep[:, ix(("A2", "B"))] = 1
+    keep[:2, ix(("A", "A1"))] = 1
+    keep[:3, ix(("A2", "A1"))] = 1
+    rev[:, ix(("B", "A"))] = 1
+    rev[:3, ix(("A1", "A"))] = 1
+    rev[:2, ix(("empty", "A"))] = 1
+    valid = np.ones(4)
+    assert len(hp.restricted_index(hp.RESTRICTED["empty, A, A1"])) == 9
+    assert len(hp.restricted_index(hp.RESTRICTED["empty, A, A1, A2"])) == 16
+    rs = hp.restricted(keep, rev, valid)
+    assert rs["unrestricted"]["match"] == "favor A2, avoid B" and rs["unrestricted"] == hp.summarize(keep, rev, valid)["best"]
+    r3, r4 = rs["restricted"]["empty, A, A1"]["best"], rs["restricted"]["empty, A, A1, A2"]["best"]
+    assert r3["match"] == "favor A, avoid A1" and r3["mismatch"] == "favor A1, avoid A" and r3["keep"] == 0.5
+    assert abs(r3["rate"] - (4 * 0.5 + 8 * 0.75) / 12) < 1e-12
+    assert r4["match"] == "favor A2, avoid A1" and r4["keep"] == 0.75 and r4["mismatch"] == "favor A1, avoid A"
+    assert rs["keep"][ix(("A2", "B"))] == 1.0 and len(rs["revise"]) == 49
+    # the rule: the long walker first, then main's; at least two seeds
+    fk = lambda run, seed, long, rate: {"run": run, "seed": seed, "long": long,  # noqa: E731
+                                        "restricted": {"empty, A, A1": {"best": {"rate": rate}}}}
+    c = hp.choose([fk("m0", 0, False, .99), fk("l0", 0, True, .985), fk("m1", 1, False, .99), fk("l1", 1, True, .97),
+                   fk("m2", 2, False, .97), fk("l2", 2, True, .975)])
+    assert c["walkers"] == {0: "l0", 1: "m1", 2: None} and c["qualifying"] == 2 and c["step4"] and c["complete"]
+    c = hp.choose([fk("m0", 0, False, .99), fk("l1", 1, True, .97)])
+    assert c["walkers"] == {0: "m0", 1: None} and not c["step4"] and not c["complete"]
     # oracle walkers on the pilot's trees
 
     def fake(rule):
@@ -6328,6 +6383,14 @@ def test_hint_pairs():
             hp.main(["--report", rd])
         assert r["n"] == 4 and r["step"] == 2 and "| hw | 2 |" in out.getvalue() and "(b) the best fixed policy" in out.getvalue()
         assert r["result_json"]["first_valid"] == r["first_valid"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rr = hp.evaluate_restricted(rd, "cpu", 2)
+            assert hp.evaluate_restricted(rd, "cpu", 2) == rr
+            hp.main(["--report", rd])
+        assert rr["unrestricted"] == r["best"] and rr["pairs_json_best"] == r["best"] and not rr["long"]
+        assert abs(max(rr["keep"]) - r["top_match"][0]["rate"]) < 1e-12
+        assert "hw (restricted)" in out.getvalue() and "**The rule**" in out.getvalue()
         os.remove(os.path.join(rd, "pairs.json"))
         os.remove(os.path.join(rd, "ckpt_latest.pt"))
         try:
