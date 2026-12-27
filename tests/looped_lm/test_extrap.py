@@ -6977,6 +6977,50 @@ def test_hint_learned_parts():
     assert r == {"mass_on_empty": True, "A1_by_entries_only": True, "holds": True}
     dg["favorite_matched"]["p"].update(A1=0.6, empty=0.4)
     assert hl.diag_reading(dg) == {"mass_on_empty": False, "A1_by_entries_only": True, "holds": False}
+    # the pre-check: expected scores against a brute-force sum over the four conditions' joint hint draws (49^4 per
+    # tree), on random 0/1 tables and random distributions
+    g = torch.Generator().manual_seed(5)
+    N = 3
+    code = torch.randint(0, 3, (N, 4, 7, 7), generator=g)
+    T = hl._onehot(code)                                                                   # [N, 4, 7, 7, 4]
+    F = torch.rand(N, 4, 7, generator=g, dtype=torch.float64).softmax(-1)
+    Q = (3 * torch.rand(N, 4, 7, generator=g, dtype=torch.float64)).softmax(-1)
+    leaf = torch.einsum("ncf,ncd,ncfdt->nct", F, Q, T.double())
+    vis = torch.tensor([True, True, False])
+    ex = hl.expected_scores(leaf, vis, 2)
+    mt = torch.tensor(hfv.MATCH)
+    tot_g, tot_o = 0.0, 0.0
+    for i in range(2):
+        pr, ac, ov = [], [], []
+        for c in range(4):
+            pc = (F[i, c][:, None] * Q[i, c][None]).flatten().numpy()
+            if mt[c]:
+                a_c = (code[i, c] == hl.KEEP).flatten().double().numpy()
+                ov.append(2 + 2 * (pc * a_c).sum())                             # first attempt 2, retry 2 x keep
+            else:
+                a_c = (code[i, c] == hl.REVISE).flatten().double().numpy()
+                ov.append((4 * pc * a_c / 2).sum())                                  # 4 retries, revise succeeds half
+            pr.append(pc)
+            ac.append(a_c)
+        joint_p = np.einsum("a,b,c,d->abcd", *pr)
+        joint_a = np.einsum("a,b,c,d->abcd", *ac)
+        tot_g += float((joint_p * joint_a).sum())
+        tot_o += sum(ov) / 16
+    assert abs(ex["matched_groups"] - tot_g / 4) < 1e-9 and abs(ex["overall"] - tot_o / 4) < 1e-9
+    # the rows: the learned and fixed favorites; A by the true match and by the disfavorite's judgment; the best per
+    # failure at least as good as every other row on each failure
+    t7 = T[:, 0].double()
+    pf, qd = F[:, 0], Q[:, 0]
+    qd[0, hd.A1], qd[0, hd.A] = 0.5, 0.0
+    qd[1, hd.A1], qd[1, hd.A] = 0.0, 0.5
+    match = torch.tensor([True, False, True])
+    R = hl.favorite_rows(pf, qd, t7, match)
+    assert torch.equal(R["learned"], pf) and bool((R["empty"].argmax(-1) == hd.EMPTY).all())
+    assert R["A_by_true_match"].argmax(-1).tolist() == [hd.A, hd.EMPTY, hd.A]
+    assert R["A_by_disfavorite"].argmax(-1).tolist()[:2] == [hd.A, hd.EMPTY]
+    w = torch.where(match[:, None], torch.tensor([0.0, 1, 0, 0]), torch.tensor([0.0, 0, 0.5, 0.5])).double()
+    succ = {k: torch.einsum("bf,bd,bfdt,bt->b", x, qd, t7, w) for k, x in R.items()}
+    assert all(bool((succ["best_per_failure"] >= x - 1e-12).all()) for x in succ.values())
 
 
 def test_hint_learned_runs():
@@ -7037,6 +7081,9 @@ def test_hint_learned_runs():
             dg = hl.diagnose(os.path.join(d, "r0"), "cpu")
             assert hl.diagnose(os.path.join(d, "r0"), "cpu") == json.loads(json.dumps(dg))   # read from diag.json
             hl.main(["--diagnose", os.path.join(d, "r0"), "--device", "cpu"])
+            pc = hl.precheck(os.path.join(d, "r0"), "cpu")
+            assert hl.precheck(os.path.join(d, "r0"), "cpu") == json.loads(json.dumps(pc))   # read from precheck.json
+            hl.main(["--precheck", os.path.join(d, "r0"), "--device", "cpu"])
         assert set(r0["score"]) == set(r0["score_unmapped"]) == set(r0["held_out"]) == set(hl.NAMES)
         assert [c["step"] for c in r0["checks"]] == [0, 1, 2, 4] and [c["step"] for c in r0["probe_checks"]] == [0, 2, 4]
         assert r0["head_seed"] == 0 and r1["head_seed"] == 100 and r0["reuse"] == 1.0 and r0["pool_size"] == 32
@@ -7068,6 +7115,14 @@ def test_hint_learned_runs():
             assert all(abs(sum(f[q].values()) - 1) < 1e-6 for q in ("p", "entry_argmax", "class_argmax"))
             assert abs(f["entry_argmax"]["A1"] - s["names"]["favorite"]["A1"]["match"]) < 1e-9
             assert set(x["reading"]) == {"mass_on_empty", "A1_by_entries_only", "holds"}
+        # the pre-check: the learned row reproduces the run's expected success; the best row bounds the others
+        assert set(pc["headsets"]) == set(hl.READ) and "Ranges per seed" in out.getvalue()
+        for k, x in pc["headsets"].items():
+            assert abs(x["vs_result"]["expected_valid"]) < 1e-6
+            assert abs(x["learned"]["overall"] - dg["headsets"][k]["expected"]["overall"]) < 1e-6   # no invalid walks
+            for row in hl.PRECHECK_ROWS:
+                assert x["best_per_failure"]["overall"] >= x[row]["overall"] - 1e-9
+                assert x["best_per_failure"]["matched_groups"] >= x[row]["matched_groups"] - 1e-9
         # refusals
         for bad in (dict(mode="greedy"), dict(hint_walker=""), dict(pool=""), dict(replicate=3), dict(steps=5),
                     dict(probe_interval=3), dict(first_check=2), dict(score_seed=hl.EVAL_SEED)):

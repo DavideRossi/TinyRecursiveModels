@@ -13,6 +13,8 @@ criterion and the predictions).
     python -m looped_lm.extrap.hint_learned --report RUN_DIR [RUN_DIR ...]
     python -m looped_lm.extrap.hint_learned --diagnose RUN_DIR [RUN_DIR ...]
                        (the diagnostic on the final weights, diag.json per run; printed from diag.json when present)
+    python -m looped_lm.extrap.hint_learned --precheck RUN_DIR [RUN_DIR ...]
+                       (the favorite replaced, the learned disfavorite kept: expected scores, precheck.json per run)
 
 The pilot's head (hint_pilot: the stage A walker and C1's merge frozen, the second merge and the two projections
 trained; the pilot's 8 head sets, {oracle, c1} x {main, req_off, obs_off, both_off}; its schedule, AdamW, clipping), with
@@ -1134,12 +1136,9 @@ def diag_reading(d: dict) -> dict:
     return {"mass_on_empty": bool(mass), "A1_by_entries_only": bool(entry), "holds": bool(mass and entry)}
 
 
-def diagnose(run_dir: str, device: str = "cuda") -> dict:
-    """The diagnostic on a completed run's final weights (diag.json in the run directory; loaded if present)."""
-    path = os.path.join(run_dir, "diag.json")
-    if os.path.exists(path):
-        with open(path) as f:
-            return json.load(f)
+def _saved_run(run_dir: str, device: str) -> tuple:
+    """(result.json, the device's name, the final checkpoint, the stage A walker, E, the score trees' features, the
+    number of invalid first walks) of a completed run, on its config's device type."""
     with open(os.path.join(run_dir, "config.json")) as f:
         conf = json.load(f)
     with open(os.path.join(run_dir, "result.json")) as f:
@@ -1157,13 +1156,29 @@ def diagnose(run_dir: str, device: str = "cuda") -> dict:
     tr = hd.episode_set(cfg.score_seed, cfg.score_trees, t["edges"], data.num_targets, "deterministic")
     b, ninv, _ = labeled_set(wm, tr, wn, wiso, amp, cfg.walker_bs, dev)
     feats = hp.features_of_set(model, c1, b, n, isolation(t), data.num_targets, amp, E, cfg.eval_bs, dev)
+    return res, gpu, ck, model, E, feats, ninv
+
+
+def _read_heads(model, ck: dict, dev) -> dict:
+    out = {}
+    for (v, a, un), nm in zip(HEADSETS, NAMES):
+        if nm in READ:
+            h = hp.HintHeads(model.config.width).to(dev)
+            h.load_state_dict(ck["heads"][nm])
+            out[nm] = (v, h)
+    return out
+
+
+def diagnose(run_dir: str, device: str = "cuda") -> dict:
+    """The diagnostic on a completed run's final weights (diag.json in the run directory; loaded if present)."""
+    path = os.path.join(run_dir, "diag.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    res, gpu, ck, model, E, feats, ninv = _saved_run(run_dir, device)
     out = {"run": res["run"], "seed": res["seed"], "replicate": res["replicate"], "device": gpu, "step": ck["step"],
            "headsets": {}}
-    for (v, a, un), nm in zip(HEADSETS, NAMES):
-        if nm not in READ:
-            continue
-        h = hp.HintHeads(model.config.width).to(dev)
-        h.load_state_dict(ck["heads"][nm])
+    for nm, (v, h) in _read_heads(model, ck, feats[0][0]["x"].device).items():
         d = diag_headset(h, feats, v, E, ninv)
         s = res["score"][nm]
         d["vs_result"] = {k: d["entries"][k] - s[k] for k in ("overall_all", "matched_groups_all")}
@@ -1171,6 +1186,118 @@ def diagnose(run_dir: str, device: str = "cuda") -> dict:
         out["headsets"][nm] = d
     with open(path, "w") as f:
         json.dump(out, f, indent=1)
+    return out
+
+
+# ---------------------------------------------------------------- the pre-check for independent merges
+
+PRECHECK_ROWS = ("learned", "empty", "A", "A_by_true_match", "A_by_disfavorite", "best_per_failure")
+
+
+def expected_scores(leaf: torch.Tensor, vis: torch.Tensor, n_invalid: int) -> dict:
+    """Expected scores from the retry's leaf probabilities [N, 4, 4] under hints drawn independently per failure:
+    overall (hint_pilot.per_tree's, over the 16 combinations), and matched groups, the probability that all four
+    conditions' retries are acceptable (keep X > A > A2 on a match, revise X > B > B1 or B2 on a mismatch), the product
+    of the conditions' acceptance probabilities; both over the valid trees whose requirement is visited plus the
+    invalid first walks (counted as 0), as step 4's criterion values. Also the per-kind retry success and acceptance."""
+    leaf = leaf.double()
+    pt = hp.per_tree(leaf)
+    match = torch.tensor(hfv.MATCH)
+    acc = torch.where(match, leaf[..., hd.A2 - hd.A1], leaf[..., hd.B1 - hd.A1] + leaf[..., hd.B2 - hd.A1])  # [N, 4]
+    v = vis.bool()
+    denom = int(v.sum()) + n_invalid
+    return {"overall": float(pt["overall"][v].sum() / denom), "matched_groups": float(acc[v].prod(1).sum() / denom),
+            "overall_valid": float(pt["overall"][v].mean()), "match": float(pt["match"][v].mean()),
+            "mismatch": float(pt["mismatch"][v].mean()),
+            "acceptable": {"match": float(acc[v][:, match].mean()), "mismatch": float(acc[v][:, ~match].mean())}}
+
+
+def favorite_rows(pf: torch.Tensor, qd: torch.Tensor, t7: torch.Tensor, match: torch.Tensor) -> dict:
+    """The favorite's class distributions [B, 7] of the pre-check's rows on failures with the learned favorite pf and
+    disfavorite qd [B, 7], tables t7 [B, 7, 7, 4], match [B]: the learned one; always empty; always A; A on a true match
+    and empty otherwise; A where the disfavorite puts more mass on A1 than on A and empty otherwise; per failure the
+    class maximizing the expected retry success given qd (A2 on a match, the mean of B1 and B2 on a mismatch; with
+    0/1 tables the same class maximizes the acceptance probability)."""
+    B = len(pf)
+    one = lambda c: torch.nn.functional.one_hot(c, 7).to(pf)  # noqa: E731
+    full = lambda c: one(torch.full((B,), c, dtype=torch.long, device=pf.device))  # noqa: E731
+    pick = lambda m: torch.where(m[:, None], full(hd.A), full(hd.EMPTY))  # noqa: E731
+    w = torch.where(match[:, None], torch.tensor([0.0, 1, 0, 0], device=pf.device),
+                    torch.tensor([0.0, 0, 0.5, 0.5], device=pf.device)).to(pf)
+    S = torch.einsum("bd,bfdt,bt->bf", qd, t7.to(pf), w)                                     # [B, 7] per favorite
+    return {"learned": pf, "empty": full(hd.EMPTY), "A": full(hd.A), "A_by_true_match": pick(match),
+            "A_by_disfavorite": pick(qd[:, hd.A1] > qd[:, hd.A]), "best_per_failure": one(S.argmax(-1))}
+
+
+@torch.no_grad()
+def precheck_headset(h, feats: list, v: str, E: torch.Tensor, n_invalid: int) -> dict:
+    """The pre-check's rows on one mapped main head set: the learned disfavorite kept with its full class distribution,
+    the favorite replaced; expected scores exactly from the per-failure tables."""
+    was = h.training
+    h.eval()
+    L = {k: [] for k in PRECHECK_ROWS}
+    vis = []
+    for bt, fe in feats:
+        rows = {k: [] for k in PRECHECK_ROWS}
+        for r, a in hp.CONDS:
+            o1, hs = hp.headset_input(fe, v, "main", r, a)
+            _, lp = class_lp(h, o1, hs, E, bt, False)
+            p = lp.double().exp()
+            match = torch.full((len(o1),), r == a, device=o1.device)
+            t7 = bt["table7"].to(p)
+            for k, F in favorite_rows(p[:, 0], p[:, 1], t7, match).items():
+                rows[k].append(torch.einsum("bf,bd,bfdt->bt", F, p[:, 1], t7))
+        for k, x in rows.items():
+            L[k].append(torch.stack(x, 1))
+        vis.append(fe["visited"])
+    h.train(was)
+    vis = torch.cat(vis).cpu().bool()
+    return {k: expected_scores(torch.cat(x).cpu(), vis, n_invalid) for k, x in L.items()}
+
+
+def precheck(run_dir: str, device: str = "cuda") -> dict:
+    """The pre-check on a completed run's final weights (precheck.json in the run directory; loaded if present)."""
+    path = os.path.join(run_dir, "precheck.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    res, gpu, ck, model, E, feats, ninv = _saved_run(run_dir, device)
+    out = {"run": res["run"], "seed": res["seed"], "replicate": res["replicate"], "device": gpu, "step": ck["step"],
+           "headsets": {}}
+    for nm, (v, h) in _read_heads(model, ck, feats[0][0]["x"].device).items():
+        d = precheck_headset(h, feats, v, E, ninv)
+        d["vs_result"] = {"expected_valid": d["learned"]["overall_valid"] - res["score"][nm]["expected"]["mean"]}
+        out["headsets"][nm] = d
+    with open(path, "w") as f:
+        json.dump(out, f, indent=1)
+    return out
+
+
+def print_precheck(D: list) -> dict:
+    """Per run, and the range per seed: expected overall / matched groups per row."""
+    D = sorted(D, key=lambda x: (x["seed"], x["replicate"]))
+    names = [nm for nm in READ if all(nm in x["headsets"] for x in D)]
+    print("| row | " + " | ".join(f"{nm} s{x['seed']} r{x['replicate']}" for nm in names for x in D) + " |")
+    print("|" + "---|" * (1 + len(names) * len(D)))
+    for k in PRECHECK_ROWS:
+        print(f"| {k} | " + " | ".join(f"{_f(x['headsets'][nm][k]['overall'])} / "
+                                       f"{_f(x['headsets'][nm][k]['matched_groups'])}" for nm in names for x in D) + " |")
+    seeds = sorted({x["seed"] for x in D})
+    out = {}
+    print("\nRanges per seed (expected overall / matched groups):")
+    print("| row | " + " | ".join(f"{nm} s{s}" for nm in names for s in seeds) + " |")
+    print("|" + "---|" * (1 + len(names) * len(seeds)))
+    for k in PRECHECK_ROWS:
+        cells = []
+        for nm in names:
+            for s in seeds:
+                xs = [x["headsets"][nm][k] for x in D if x["seed"] == s]
+                o, g = [y["overall"] for y in xs], [y["matched_groups"] for y in xs]
+                out[(k, nm, s)] = {"overall": (min(o), max(o)), "matched_groups": (min(g), max(g))}
+                cells.append(f"{_f(min(o))}–{_f(max(o))} / {_f(min(g))}–{_f(max(g))}")
+        print(f"| {k} | " + " | ".join(cells) + " |")
+    dev = max(abs(x["headsets"][nm]["vs_result"]["expected_valid"]) for x in D for nm in names)
+    print(f"\nThe learned row against result.json's expected success: largest difference {dev:.1e}")
     return out
 
 
@@ -1204,6 +1331,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
     p.add_argument("--diagnose", nargs="+", default=None)
+    p.add_argument("--precheck", nargs="+", default=None)
     p.add_argument("--ceilings", nargs="+", default=None)
     for f in dataclasses.fields(LearnedConfig):
         if f.type in ("int", int):
@@ -1225,6 +1353,9 @@ def main(argv=None):
         return
     if a.diagnose:
         print_diag([diagnose(d, a.device) for d in a.diagnose])
+        return
+    if a.precheck:
+        print_precheck([precheck(d, a.device) for d in a.precheck])
         return
     cfg = LearnedConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(LearnedConfig)})
     if cfg.mode == "pool":
