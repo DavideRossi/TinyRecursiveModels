@@ -6877,7 +6877,7 @@ So the routing behind the probe split is this: one feedback head reads h₁, the
 on mismatched failures, and on matched ones it goes to null. A enters o″ only where the disfavorite
 avoids it. The oracle on s2 learned the same routing when it learned the match.
 
-## Hintable walker, step 1 revisited, 2: does the shared merge keep A from the favorite? (planned)
+## Hintable walker, step 1 revisited, 2: does the shared merge keep A from the favorite? (section 1 met in 11 of 11; the clone fails, 1 of 3, by another mechanism; the 2 × 2 missed, two design faults; step 4's signal met)
 
 The reference is `docs/Shared_merge_discussion.md` (draft 3); this section records its design, criteria,
 readings and predictions before any result. The pre-check found o″ carrying A on mismatched failures only
@@ -7019,6 +7019,147 @@ python -m looped_lm.extrap.hint_merge --report checkpoints/extrap/blrF_s? checkp
 
 **Cost:** sections 1 and 4 about a minute each; the clone jobs about 15–20 minutes each (the pre-check's
 four head sets ran at 87–118 ms per step); the 2 × 2 jobs about 20–30 minutes each; about 2 GPU-hours in all.
+
+### Result (section 1 met in 11 of 11; the clone fails, 1 of 3, by another mechanism; the 2 × 2 missed, two design faults; step 4's signal met)
+
+All ten jobs completed (the benches: the clone 82 ms per step, the 2 × 2 98 ms); the signal ran on the CPU.
+Output of `hint_merge --report` and `hint_pairs --signal`, as produced.
+
+**Section 1, the staged probes: the prediction holds in all eleven head sets.** Ranges over the eleven
+(matched / mismatched; the score trees):
+
+| stage | A | A₁ | RMS |
+|---|---|---|---|
+| h₁ | 0.999–1.000 / 0.999–1.000 | 0.128–0.131 | 2.61–2.87 |
+| h₃ | 0.131–0.135 | 1.000 / 1.000 | 1.84–2.03 |
+| the head on h₁ | 0.151–0.186 / 0.927–0.996 | 0.212–0.493 / 0.117–0.147 | 0.082–0.237 / 1.92–2.45 |
+| the head reading h₂ | 0.124–0.184 / 0.127–0.185 | 0.891–0.944 / 0.891–0.943 | 1.04–1.44 on both |
+| [f₁; f₂] | 0.138–0.194 / 0.908–0.985 | 0.891–0.944 / 0.894–0.943 | |
+| S4 normalized | 0.136–0.172 / 0.905–0.973 | 0.896–0.951 / 0.766–0.923 | 1 |
+
+A is lost at the attention. The head on h₁ has an output RMS of 0.082–0.237 on matched failures (0.237 on
+s1's pilot head set, the others 0.082–0.126), against 1.92–2.45 on mismatched ones, so its output on matches
+is near zero. The head reading h₂ carries no A on either kind; it carries A₁. Nothing downstream adds A back.
+
+**Section 2, the clone fails the criterion, 1 of 3; the prediction met.** The 2,000 score trees at step
+20,000; overall / matched retries (≥ 0.75) / mismatched retries (≥ the seed's threshold); the drop with the
+favorite off; the favorite naming A on mismatched failures; the fraction of steps clipped; A in o″ (S4):
+
+| seed | head set | overall / match / mismatch | drop | meets | names A (mismatch) | clipped | A in o″: match / mismatch |
+|---|---|---|---|---|---|---|---|
+| s0 | clone | 0.610 / 0.480 / 0.480 | 0.006 | no | 0.057 | 0.241 | favorite 0.400 / 0.394; disfavorite 0.155 / 0.942 |
+| s0 | continue | 0.603 / 0.456 / 0.478 | 0.000 | no | 0.002 | 0.235 | 0.158 / 0.933 |
+| s1 | clone | 0.608 / 0.469 / 0.482 | 0.002 | no | 0.022 | 0.230 | favorite 0.398 / 0.403; disfavorite 0.147 / 0.945 |
+| s1 | continue | 0.607 / 0.461 / 0.483 | 0.000 | no | 0.004 | 0.223 | 0.153 / 0.942 |
+| s2 | clone | 0.691 / 0.811 / 0.475 | 0.082 | **yes** | 0.532 | 0.273 | favorite 0.987 / 0.987; disfavorite 0.148 / 0.943 |
+| s2 | continue | 0.606 / 0.466 / 0.480 | 0.000 | no | 0.002 | 0.208 | 0.151 / 0.931 |
+
+The mechanism given for the failure was wrong. Under the sign account the favorite's copy keeps A out of
+o″ on matched failures; it carried A there above chance in all three seeds (0.40 / 0.40 / 0.99 at the end).
+On s2 it learned to favor A everywhere: A in both kinds' o″, and A named on 53% of mismatched failures. Both signatures as defined hold on s0 and s1 (the sign
+signature on s0 and s1, the sharing signature on all three), so they don't separate the accounts.
+
+Trajectories (the 1,000 check trees; A in each copy's o″, matched / mismatched):
+
+| seed | the favorite's copy: step 10,000 / 11,000 / 12,000 / 14,000 / 16,000 / 20,000 | the disfavorite's copy on mismatched failures |
+|---|---|---|
+| s0 | 0.13/0.89, 0.22/0.64, 0.26/0.25, 0.22/0.22, 0.27/0.27, 0.31/0.32 | 0.89–0.94 throughout |
+| s1 | 0.16/0.89, 0.25/0.67, 0.25/0.37, 0.20/0.22, 0.26/0.25, 0.27/0.26 | 0.93–0.95 |
+| s2 | 0.13/0.89, 0.15/0.23, 0.19/0.17, 0.50/0.50, 0.86/0.86, 0.96/0.94 | 0.86–0.91 |
+
+In every seed the favorite's copy lost A on mismatched failures within 2,000 steps (to 0.23 on s2 within
+1,000) and from then on carried it equally on both kinds, so its A was never routed by match. On s0 and s1
+it stayed at 0.2–0.33. On s2 it rose from step 13,000–14,000 to 0.96. The matched retries followed
+with a lag: 0.46 through step 13,000, then 0.51 at 16,000, 0.65 at 18,000 and 0.79 at 20,000 (check
+trees), with the favorite-off drop 0.077.
+
+The continue replica minus its control (`blrF_s*`'s continue arm): s0 +0.0023 overall (matched +0.0086), s1
+and s2 0.0000. The check holds.
+
+**Section 3, the 2 × 2: the sign row and its signatures missed.** By the criterion only independent + original
+on s2 meets all three conditions; no cell passes (≥ 2 of 3). The report's reading is "something else"
+(F, F, F), and the sign signatures hold in 0 of 3 seeds. Neither result can be read as designed, because of
+two faults in the design:
+
+- **The balanced mix zeroed the start slope for avoiding A, which removed the push that starts the match.**
+  The plan stated the slope (favoring A and avoiding A 0 at the start) but didn't follow it to the
+  disfavorite. All six balanced head sets stayed on the no-match plateau (mismatched retries 0.250–0.251;
+  A in the disfavorite's or the shared o″ 0.14–0.24 on both kinds at the end), so that column doesn't test
+  the favorite.
+- **The fresh replica failed its check on s0 and on s1.** s0 never learned the match: mismatched retries
+  0.250–0.252 at every check from step 0 to 10,000, where the pilot on s0 left the plateau between steps
+  1,000 and 4,000. It is −0.104 overall from the pilot (matched +0.027, mismatched −0.222). s1 is +0.0081
+  overall, beyond the 0.005 tolerance; s2 is −0.0010 and holds. None of s0's four cells learned the match,
+  so seed 0 compares nothing.
+
+Per cell and seed: "learned the match" means mismatched retries off the 0.25 plateau (0.47–0.48 against
+0.250–0.251, no case between) with A in the disfavorite's or the shared o″ on mismatched failures ≥ 0.9
+at the end (0.919–0.951, against 0.14–0.28). The scores are on the score trees at step 10,000. A in the
+favorite's o″ (the shared o″ in the shared cells; S4; the check trees), matched / mismatched, is given at
+steps 0 / 2,000 / 5,000 / 10,000:
+
+| seed | cell | learned the match | overall / match / mismatch | meets | clipped | A in the favorite's o″ |
+|---|---|---|---|---|---|---|
+| s0 | shared, original | no | 0.496 / 0.484 / 0.251 | no | 0.024 | 0.64/0.63, 0.20/0.21, 0.22/0.22, 0.21/0.20 |
+| s0 | shared, balanced | no | 0.496 / 0.484 / 0.250 | no | 0.048 | 0.64/0.63, 0.18/0.17, 0.18/0.18, 0.16/0.16 |
+| s0 | independent, original | no | 0.495 / 0.481 / 0.251 | no | 0.024 | 0.64/0.63, 0.23/0.23, 0.61/0.62, 0.71/0.68 |
+| s0 | independent, balanced | no | 0.497 / 0.488 / 0.250 | no | 0.048 | 0.64/0.63, 0.26/0.27, 0.39/0.38, 0.36/0.35 |
+| s1 | shared, original | yes | 0.606 / 0.459 / 0.483 | no | 0.202 | 0.28/0.28, 0.18/0.70, 0.18/0.94, 0.17/0.95 |
+| s1 | shared, balanced | no | 0.496 / 0.482 / 0.251 | no | 0.054 | 0.28/0.28, 0.17/0.17, 0.19/0.17, 0.19/0.20 |
+| s1 | independent, original | yes | 0.607 / 0.466 / 0.481 | no | 0.203 | 0.28/0.28, 0.32/0.32, 0.26/0.26, 0.29/0.30 |
+| s1 | independent, balanced | no | 0.497 / 0.487 / 0.251 | no | 0.058 | 0.28/0.28, 0.18/0.20, 0.26/0.25, 0.68/0.70 |
+| s2 | shared, original | yes | 0.604 / 0.469 / 0.474 | no | 0.189 | 0.54/0.56, 0.18/0.45, 0.12/0.87, 0.17/0.87 |
+| s2 | shared, balanced | no | 0.496 / 0.483 / 0.251 | no | 0.043 | 0.54/0.56, 0.14/0.14, 0.16/0.16, 0.13/0.13 |
+| s2 | independent, original | yes | 0.681 / 0.788 / 0.468 | **yes** (drop 0.077) | 0.236 | 0.54/0.56, 0.65/0.66, 0.84/0.83, 0.95/0.93 |
+| s2 | independent, balanced | no | 0.496 / 0.485 / 0.250 | no | 0.041 | 0.54/0.56, 0.42/0.41, 0.46/0.45, 0.38/0.35 |
+
+The two cells that learned the match and have an independent favorite behave like the clone:
+- On s2 the favorite carries A on both kinds and names it on 56% of mismatched failures.
+- On s1 it carries A on neither kind (0.26–0.32).
+
+The cells on the plateau favor A where they can't use it (the independent favorite at 0.68–0.71 on both
+kinds on s0 and s1, with no match to exploit). Clipping follows the match: 0.19–0.24 in the cells that
+learned it, 0.02–0.06 in the others.
+
+**GPU types** (from the node each job ran on, as the slurm logs record it; the logs have no device line):
+
+| jobs | GPU |
+|---|---|
+| the uniform pilot (`blrH_uniform_s0/s1/s2`) | L40S, all three |
+| the 2 × 2 (`blrMf_s*`) and the clone (`blrMc_s*`) | H100 PCIe, all six |
+| the pre-check (`blrF_s*`) | L40S on s0; H100 PCIe on s1 and s2 |
+
+The replicas track this:
+- The continue replica is exact where it ran on its control's GPU type (s1, s2) and +0.0023 where it
+  didn't (s0).
+- Every fresh replica ran on a type other than the pilot's, and all three differ from it (one by falling
+  into the other basin).
+
+This is consistent with GPU numerics deciding the match-learning fork, not a demonstration of it.
+
+**Section 4, step 4's signal: the prediction met; the check holds.** The harness mapping; the logit gradient
+on matched failures × the uniform walker's (4.9·10⁻⁴); the rescue fraction against its lower bound from the
+pairs:
+
+| walker | step 0 | avoid-only state | step 0, outside variant | avoid-only, outside | rescue (bound) | R = 0 at step 0 |
+|---|---|---|---|---|---|---|
+| long s0 (read) | **19.1×** | **52.5×** | 12.3× | 54.5× | 2.5% (≥ 2.3%) | 3 |
+| long s1 (read) | **32.1×** | **89.9×** | 22.5× | 80.1× | 4.3% (≥ 4.2%) | 10 |
+| main s0 | 40.0× | 114.4× | 27.5× | 108.5× | 5.6% | 5 |
+| main s1 | 52.5× | 118.8× | 37.5× | 118.9× | 5.7% | 16 |
+| main s2 | 93.1× | 328.2× | 78.9× | 276.0× | 15.4% | 21 |
+| long s2 | 24.4× | 78.4× | 23.3× | 89.4× | 3.7% | 19 |
+
+The outside variant is reported, not read. On mismatched failures the mean logit gradient is −2.6·10⁻⁴ and
+−2.7·10⁻⁴ at step 0 on the read walkers. The empty-hint retry revises 0.1% or less of mismatched failures.
+The re-decoded outcomes reproduce pairs.json's best fixed policy exactly on four walkers (s2 0.979 against
+0.9792, long s2 0.9832 against 0.9827) and the 49 pairs' rates within 0.005 of pairs_restricted.json.
+
+**The tally:**
+- Sections 1, 2 and 4: met (section 2 with its mechanism wrong).
+- Section 3: the sign row and its signatures missed.
+- The checks: the continue replica held; the fresh replica failed on two seeds; the avoid-only signal held
+  (≥ 47×).
 
 ## Open directions
 
