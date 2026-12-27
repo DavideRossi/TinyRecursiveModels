@@ -6782,6 +6782,315 @@ def test_hint_walker_resume_from():
             pass
 
 
+def _oracle_greedy(rule=None):
+    """hint_walker.greedy_walks replaced by the oracle walk (the hint semantics, the first eligible child)."""
+    from looped_lm.extrap import hint_forest as hf
+
+    def go(model, prompt, queries, n, iso, amp, bs, dev, p_at=None):
+        out = np.array([[_oracle_walk(hf.structure(prompt[i].tolist()), *[int(v) for v in qq], n, rule)
+                         for qq in queries[i]] for i in range(len(prompt))])
+        return out if p_at is None else (out, np.zeros((*out.shape[:2], 2049)))
+    return go
+
+
+def test_hint_learned_parts():
+    """Step 4's parts (hint_learned.py): the vectorized path codes equal hint_walker.classify (oracle and corrupted
+    decodes); the oracle walker's per-tree tables reproduce the deterministic walker's objective and scores; the 8-class
+    collapse sums to one and merges back into the 7 classes; the class objective equals the brute-force sum over all
+    2,049 x 2,049 entries (with the mapping and with the outside class); a failure no pair rescues is out of the loss
+    with finite gradients; the quantities with per-tree tables equal check 1's with one table; the pool's permutation;
+    the relabeling; the scores with invalid first walks; the ceilings and the no-match bound on hand codes."""
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_favorite as hfv
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    from looped_lm.dataset_generation.vocab import NODE_POOL
+    trees = hd.episode_set(6, 12, 160, 8, "deterministic")
+    with um.patch.object(hw, "greedy_walks", _oracle_greedy()):
+        wt = hl.walker_tables(None, trees, 10, True, False, 4, "cpu")
+        prompt, sts, labels, _ = hw.first_attempt(None, trees, 10, True, False, 4, "cpu")
+        q = torch.tensor([hpr.pair_queries(lab, int(trees["x"][i])) for i, lab in enumerate(labels)])
+        dec = hl.walks(None, prompt, q, 10, True, False, 4, "cpu")
+    assert bool(wt["valid"].all()) and wt["codes"].shape == (12, 49) and wt["extra"].shape == (12, 15)
+    # the oracle's first attempt is the deterministic walker's: the episode's labels
+    assert torch.equal(wt["nodes"], trees["nodes"].long())
+    ch = {"keep": hl.KEEP, "revise": hl.REVISE, "other": 0}
+    ref = torch.tensor([[ch[hw.classify(dec[i, j].tolist(), labels[i], sts[i])] for j in range(49)] for i in range(12)])
+    assert torch.equal(wt["codes"].long(), ref)
+    rng = np.random.default_rng(0)
+    bad = dec.copy()
+    for i in range(12):
+        nodes = [int(trees["x"][i])] + trees["nodes"][i].tolist()
+        for j in range(49):
+            if rng.random() < 0.6:
+                k = int(rng.integers(0, 4))
+                bad[i, j, k] = nodes[int(rng.integers(len(nodes)))]
+    ref = torch.tensor([[ch[hw.classify(bad[i, j].tolist(), labels[i], sts[i])] for j in range(49)] for i in range(12)])
+    got = hl.classify_codes(bad, trees["x"], trees["nodes"])
+    assert torch.equal(got.long(), ref) and int((ref == 0).sum()) > int((wt["codes"] == 0).sum())
+    # the oracle walker's tables reproduce the deterministic walker's objective and scores
+    det = torch.tensor(hd.retry_table("deterministic"), dtype=torch.float32)
+    t7 = hl.tables7(wt["codes"])
+    assert torch.equal(hl.tables8(wt["codes"], wt["extra"])[:, :7, :7], t7)
+    torch.manual_seed(0)
+    lp = torch.randn(12, 2, 7).log_softmax(-1)
+    for arm in ("main", "req_off"):
+        for m in (True, False):
+            tm = hp.target_mask(arm, torch.full((12,), m))
+            J, ok = hl.objective(lp, t7, tm)
+            assert bool(ok.all()) and torch.allclose(J, hp.objective(lp, det, tm), atol=1e-5)
+    cls = torch.randint(0, 7, (12, 4, 2))
+    ar = torch.arange(12)[:, None]
+    a = hp.per_tree(t7[ar, cls[..., 0], cls[..., 1]])
+    b = hp.per_tree(det[cls[..., 0], cls[..., 1]])
+    assert all(torch.allclose(a[k], b[k]) for k in a)
+    assert torch.equal(hl.acceptable(t7[ar, cls[..., 0], cls[..., 1]]), torch.tensor(
+        [[hd.acceptable(det.double().numpy(), tuple(cls[i, c].tolist()), hfv.MATCH[c]) for c in range(4)] for i in range(12)]))
+    # the 8-class collapse
+    logits = torch.randn(12, 2, NODE_POOL + 1, dtype=torch.float64)
+    l8 = hl.collapse8(logits, trees["nodes"], trees["x"])
+    l7 = hp.collapse(logits, trees["nodes"])
+    assert torch.allclose(l8.logsumexp(-1), torch.zeros(12, 2, dtype=torch.float64))
+    assert torch.allclose(torch.logaddexp(l8[..., 0], l8[..., 7]), l7[..., 0]) and torch.allclose(l8[..., 1:7], l7[..., 1:])
+    # the class objective against the brute-force sum over the entries
+    t8 = hl.tables8(wt["codes"], wt["extra"]).double()
+    for i in range(3):
+        tm = hp.target_mask("main", torch.tensor([i % 2 == 0]))[0].double()
+        pr = logits[i].softmax(-1)
+        nodes = (trees["nodes"][i] - FIRST_NODE).tolist()
+        c7 = torch.zeros(NODE_POOL + 1, dtype=torch.long)
+        for j, e in enumerate(nodes):
+            c7[e] = j + 1
+        c8 = torch.full((NODE_POOL + 1,), 7, dtype=torch.long)
+        c8[NODE_POOL] = c8[int(trees["x"][i]) - FIRST_NODE] = 0
+        for j, e in enumerate(nodes):
+            c8[e] = j + 1
+        for cl, tab, lpc in ((c7, t7[i].double(), l7[i]), (c8, t8[i], l8[i])):
+            M = (tab * tm).sum(-1) / tm.sum()
+            full = M[cl][:, cl]                                                   # [2049, 2049]
+            brute = torch.log(pr[0] @ full @ pr[1])
+            J, _ = hl.objective(lpc[None], tab[None], tm[None])
+            assert torch.allclose(J[0], brute, atol=1e-9), (float(J[0]), float(brute))
+    # a failure no pair rescues: out of the loss, counted, the gradients finite
+    t0 = t7.clone()
+    t0[0] = 0
+    lpg = torch.randn(12, 2, 7, requires_grad=True)
+    J, ok = hl.objective(lpg.log_softmax(-1), t0, hp.target_mask("main", torch.ones(12, dtype=torch.bool)))
+    assert not bool(ok[0]) and bool(ok[1:].all()) and float(J[0].detach()) == 0.0
+    lab = ok.float()
+    (-(J * lab).sum() / lab.sum()).backward()
+    assert bool(torch.isfinite(lpg.grad).all()) and float(lpg.grad[0].abs().sum()) == 0.0
+    # the quantities with per-tree tables equal check 1's with one table
+    lp4 = torch.randn(12, 4, 2, 7).log_softmax(-1)
+    qa = hl.quantities(lp4, det.expand(12, 7, 7, 4))
+    qb = hfv.quantities(lp4, det)
+    assert all(torch.allclose(qa[k], qb[k]) for k in qa)
+    # the pool's permutation: every index once per epoch, by the head seed
+    ep = np.concatenate([hl.pool_indices(3, 32, 8, s) for s in range(4)])
+    assert sorted(ep.tolist()) == list(range(32))
+    assert np.array_equal(hl.pool_indices(3, 32, 8, 5), hl.pool_indices(3, 32, 8, 5))
+    assert not np.array_equal(hl.pool_indices(3, 32, 8, 0), hl.pool_indices(103, 32, 8, 0))
+    assert not np.array_equal(np.concatenate([hl.pool_indices(3, 32, 8, s) for s in range(4)]),
+                              np.concatenate([hl.pool_indices(3, 32, 8, s) for s in range(4, 8)]))
+    # the relabeling
+    sw = trees["nodes"].clone()
+    sw[:, [0, 1]] = sw[:, [1, 0]]
+    valid = torch.tensor([True] * 6 + [False] * 6)
+    rb = hl.relabel(trees, sw, valid)
+    assert torch.equal(rb["nodes"][:6], sw[:6]) and torch.equal(rb["nodes"][6:], trees["nodes"][6:])
+    assert torch.equal(rb["tok"][:, -2], rb["nodes"][:, 0]) and torch.equal(rb["path"], rb["nodes"][:, [0, 2]])
+    assert torch.equal(rb["tok"][:, :-2], trees["tok"][:, :-2]) and torch.equal(trees["tok"][:, -2], trees["nodes"][:, 0])
+    # the scores: an invalid first walk fails every combination; the plateau's flag
+    leaf = torch.zeros(4, 4, 4)
+    match = torch.tensor(hfv.MATCH)
+    leaf[:, match, hd.A2 - hd.A1] = 1
+    leaf[:, ~match, hd.B1 - hd.A1] = 1
+    leaf[3, 0] = 0
+    sc = hl._score(leaf, torch.ones(4, dtype=torch.bool), 1)
+    assert abs(sc["overall_all"] - (3 * 0.75 + (0.75 - 2 / 16)) / 5) < 1e-6 and abs(sc["matched_groups_all"] - 3 / 5) < 1e-6
+    assert sc["matched_groups"] == 0.75 and sc["learned"] and hl.case(sc)["case"] == "fail"
+    assert sc["acceptable"] == {"match": 7 / 8, "mismatch": 1.0}
+    flat = torch.zeros(4, 4, 4)
+    flat[:, :, hd.A2 - hd.A1] = 1                                                    # avoid A1 everywhere
+    assert not hl._score(flat, torch.ones(4, dtype=torch.bool), 0)["learned"]
+    # the ceilings on hand codes
+    ix = hpr.PAIRS.index
+    codes = [["o"] * 49 for _ in range(4)]
+    for i in range(4):
+        codes[i][ix(("empty", "A"))] = "r"
+        codes[i][ix(("A", "A1"))] = "k"
+    codes[0][ix(("empty", "A1"))] = codes[1][ix(("empty", "A1"))] = "k"
+    codes[2][ix(("A2", "A1"))] = "k"
+    codes[3][ix(("A", "A1"))] = "o"
+    c = hl.ceilings_of({"codes": ["".join(x) for x in codes[:3]] + ["".join(codes[3])] + [None]})
+    b3 = c["best over {empty, A, A1}"]
+    assert b3["match"] == "favor A, avoid A1" and b3["mismatch"] == "favor empty, avoid A"
+    assert abs(b3["matched_groups"] - 3 / 5) < 1e-12 and abs(b3["overall"] - (4 * 4 + 4 * 3 + 4 * 4) / 16 / 5) < 1e-12
+    assert c["avoid-only"]["keep"] == 2 / 5 and c["favor A2, avoid A1; avoid A"]["keep"] == 1 / 5
+    assert c["best over {empty, A, A1}, the favorite not A"]["match"] == "favor empty, avoid A1"
+    assert abs(c["no_match_bound"]["keep_plus_revise"] - 4 / 5) < 1e-12 and c["no_match_bound"]["pair"] == "favor empty, avoid A" and c["first_valid"] == 4 / 5
+
+
+def test_hint_learned_runs():
+    """Tiny step-4 runs with the oracle walker (every walk counted as visited): the pool (its trees the stream's, its
+    codes the live tables'); the score trees' tables equal hint_pairs' outcomes; two replicates trained (checks, probes
+    with A2, the scores, the run without the mapping equal to the mapping's under the oracle, which ignores non-children,
+    held-out types); an interrupted run resumed equals an uninterrupted one; the bench; refusals (a GPU other than the
+    required one, a pool for another seed); the report and the predictions on hand-set results."""
+    import contextlib
+    import copy
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_walker as hw
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        with um.patch.object(hw, "greedy_walks", _oracle_greedy()), um.patch.object(hpr, "greedy_walks", _oracle_greedy()), \
+                contextlib.redirect_stdout(out):
+            pk = dict(mode="pool", hint_walker=hwd, seed=0, out_dir=d, pool_size=32, pool_bs=8, num_workers=0,
+                      device="cpu", require_gpu="", walker_bs=4)
+            meta = hl.build_pool(hl.LearnedConfig(run_name="pool", **pk))
+            assert hl.build_pool(hl.LearnedConfig(run_name="pool", **pk)) == json.load(open(os.path.join(d, "pool", "pool.json")))
+            P = torch.load(os.path.join(d, "pool", "pool.pt"), weights_only=False)
+            wm, n, iso, t, data, _ = hl.load_hint_walker(hwd, "cpu")
+            eb = hd.episode_batch("train", 0, 8, 8, t["edges"], data.num_targets, policy="deterministic", failure_only=True)
+            live = hl.walker_tables(wm, eb, n, iso, False, 4, "cpu", offset=8)
+            assert torch.equal(P["x"][8:16], eb["x"].long()) and meta["first_valid"] == 1.0 and meta["size"] == 32
+            assert all(torch.equal(P[k][8:16], live[k]) for k in ("valid", "nodes", "codes", "extra", "outside"))
+            # the score trees' tables equal hint_pairs' outcomes (the same trees, the same outside names)
+            oc = hpr.evaluate_outcomes(hwd, "cpu", 2)
+            st = hd.episode_set(hw.PILOT_SEED, 4, t["edges"], data.num_targets, "deterministic")
+            wt = hl.walker_tables(wm, st, n, iso, False, 4, "cpu")
+            ch = {"k": hl.KEEP, "r": hl.REVISE, "o": 0}
+            assert torch.equal(wt["codes"].long(), torch.tensor([[ch[x] for x in c] for c in oc["codes"]]))
+            assert wt["outside"].tolist() == oc["outside"]["tokens"]
+            c64 = torch.tensor([[ch[x] for x in c] for c in oc["outside"]["codes"]])
+            t8 = hl.tables8(wt["codes"], wt["extra"])
+            assert torch.equal(t8.reshape(4, 64, 4), hl._onehot(c64))
+            kw = dict(walker=wd, c1=c1p, hint_walker=hwd, pool=os.path.join(d, "pool"), out_dir=d, seed=0, steps=4,
+                      batch_size=8, first_check=1, check_interval=2, probe_interval=2, check_trees=8, score_trees=8,
+                      log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2, walker_step=5,
+                      require_gpu="", eval_bs=4, walker_bs=4)
+            r0 = hl.train(hl.LearnedConfig(run_name="r0", **kw))
+            r1 = hl.train(hl.LearnedConfig(run_name="r1", replicate=1, **kw))
+            assert hl.train(hl.LearnedConfig(run_name="cut", **kw), stop_after=2) == {"interrupted_at": 2}
+            again = hl.train(hl.LearnedConfig(run_name="cut", **kw))
+            bench = hl.train(hl.LearnedConfig(bench_steps=2, **{**kw, "pool": ""}))
+        assert set(r0["score"]) == set(r0["score_unmapped"]) == set(r0["held_out"]) == set(hl.NAMES)
+        assert [c["step"] for c in r0["checks"]] == [0, 1, 2, 4] and [c["step"] for c in r0["probe_checks"]] == [0, 2, 4]
+        assert r0["head_seed"] == 0 and r1["head_seed"] == 100 and r0["reuse"] == 1.0 and r0["pool_size"] == 32
+        pf = r0["probes_final"]["c1_main"]
+        assert set(pf["stages"]["h2"]) >= {"A", "A1", "A2", "rms"} and pf["h1_head_rms_ratio"] is not None
+        for k in hl.NAMES:
+            s, u = r0["score"][k], r0["score_unmapped"][k]
+            assert s["n_invalid"] == 0 and s["case"] in ("pass", "fail") and len(s["class_counts"]) == 4
+            assert abs(s["overall_all"] - u["overall_all"]) < 1e-9 and s["matched_groups_all"] == u["matched_groups_all"]
+        a = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)
+        b = torch.load(os.path.join(d, "r0", "ckpt_latest.pt"), weights_only=False)
+        b1 = torch.load(os.path.join(d, "r1", "ckpt_latest.pt"), weights_only=False)
+        assert not torch.allclose(b["heads"]["c1_main"]["p_q.0.weight"], b1["heads"]["c1_main"]["p_q.0.weight"])
+        assert all(torch.allclose(a["heads"][k][p], b["heads"][k][p]) for k in a["heads"] for p in a["heads"][k])
+        assert a["clipped"] == b["clipped"] and again["score"]["c1_main"] == r0["score"]["c1_main"]
+        with open(os.path.join(d, "r0", "config.json")) as f:
+            conf = json.load(f)
+        assert conf["device"] == "cpu" and conf["head_seed"] == 0 and len(conf["wf_scale"]) == 10
+        assert conf["pool"]["reuse"] == 1.0
+        assert {"step_ms", "tables_ms", "device"} <= set(bench)
+        # refusals
+        for bad in (dict(mode="greedy"), dict(hint_walker=""), dict(pool=""), dict(replicate=3), dict(steps=5),
+                    dict(probe_interval=3), dict(first_check=2), dict(score_seed=hl.EVAL_SEED)):
+            try:
+                hl.LearnedConfig(**{**kw, "run_name": "x", **bad}).validate()
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        try:
+            hl.device_of(hl.LearnedConfig(**{**kw, "run_name": "x", "require_gpu": "L40S"}))
+            raise AssertionError("cpu is no L40S")
+        except RuntimeError:
+            pass
+        try:
+            hl.load_pool(hl.LearnedConfig(**{**kw, "run_name": "x", "seed": 1}), t["edges"], data.num_targets)
+            raise AssertionError("another seed's pool")
+        except ValueError:
+            pass
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hl.main(["--report", os.path.join(d, "r0"), os.path.join(d, "r1")])
+        for want in ("| c1_main |", "**The criterion**", "**Predictions:**", "p_A x 2049 on matched failures"):
+            assert want in out.getvalue(), want
+    # the criterion and the predictions on hand-set results: 2 seeds x 3 replicates
+
+    def fake(seed, rep, passes, learned_at, names_A, late_A, ratio, pA, c1_ok=(True, False), drop=0.0):
+        r = copy.deepcopy(r0)
+        r["seed"], r["replicate"] = seed, rep
+        for k in hl.READ:
+            s = r["score"][k]
+            s["case"] = "pass" if passes[k] else "fail"
+            s["overall_all"], s["matched_groups_all"] = (0.74, 0.95) if passes[k] else (0.73, 0.85)
+            s["names"]["favorite"]["A"]["match"] = names_A
+            s["overall"] = {"mean": 0.74}
+            s["fav_off"] = {"mean": 0.74 - drop}
+            r["learned_at"][k] = learned_at
+            r["probes_final"][k]["h1_head_rms_ratio"] = ratio
+        r["score"]["c1_main"]["overall_all"], r["score"]["c1_main"]["matched_groups_all"] = (
+            0.73 if c1_ok[0] else 0.6, 0.85 if not c1_ok[1] else 0.95)
+        r["score"]["c1_main"]["case"] = "pass" if c1_ok[0] and c1_ok[1] else "fail"
+        for k in hl.CONTROLS:
+            r["score"][k]["overall_all"] = 0.5
+        for k in hl.READ:
+            r["held_out"][k]["overall_all"] = r["score"][k]["overall_all"] - 0.01
+        r["probe_checks"] = [{"step": s, **{k: {"A_S4": {"match": late_A, "mismatch": 0.9}} for k in hl.READ}}
+                             for s in (0, 1000, 2000, 10000)]
+        r["favorite_checks"] = [{"step": s, **{k: {"match": x, "mismatch": 1.0} for k in hl.READ}}
+                                for s, x in zip((0, 500, 1000, 10000), pA)]
+        return r
+    good = dict(passes={"oracle_main": True, "c1_main": False}, learned_at=1000, names_A=0.02, late_A=0.15, ratio=0.1,
+                pA=(1.0, 3.0, 2.0, 0.5))
+    runs = [fake(s, k, **good) for s in (0, 1) for k in range(3)]
+    c = hl.compare(runs)
+    assert c["criterion"]["oracle_main"]["holds"] and not c["criterion"]["c1_main"]["holds"]
+    P = c["predictions"]
+    assert P["1_learn_by_2000"] and P["2_block"]["met"] and P["3_rise_then_fall"]["met"] and P["4_fav_off_drop"]["met"]
+    assert P["5_c1_overall_not_groups"]["met"] and P["6_oracle_passes"]["met"]
+    assert P["7_controls_near_half"]["met"] and P["7_held_out_near"]["met"]
+    # one replicate per seed fails the criterion: the seeds still pass (2 of 3); two do: the seed fails
+    runs[0]["score"]["oracle_main"]["case"] = "fail"
+    assert hl.compare(runs)["criterion"]["oracle_main"]["holds"]
+    runs[1]["score"]["oracle_main"]["case"] = "fail"
+    assert not hl.compare(runs)["criterion"]["oracle_main"]["holds"]
+    # the fork: a replicate that never left the plateau is out of predictions 2-4, and misses prediction 1
+    runs = [fake(s, k, **good) for s in (0, 1) for k in range(3)]
+    runs[2]["learned_at"] = {k: None for k in hl.NAMES}
+    runs[2]["score"]["oracle_main"]["names"]["favorite"]["A"]["match"] = 0.9
+    P = hl.compare(runs)["predictions"]
+    assert not P["1_learn_by_2000"] and P["2_block"]["met"]
+    # the favorite naming A on matched failures misses prediction 2; A in o'' above chance too
+    runs = [fake(s, k, **{**good, "names_A": 0.5}) for s in (0, 1) for k in range(3)]
+    assert not hl.compare(runs)["predictions"]["2_block"]["met"]
+    runs = [fake(s, k, **{**good, "late_A": 0.4}) for s in (0, 1) for k in range(3)]
+    assert not hl.compare(runs)["predictions"]["2_block"]["met"]
+    runs = [fake(s, k, **{**good, "pA": (1.0, 0.8, 0.5, 0.2)}) for s in (0, 1) for k in range(3)]
+    assert not hl.compare(runs)["predictions"]["3_rise_then_fall"]["met"]
+    runs = [fake(s, k, **{**good, "drop": 0.05}) for s in (0, 1) for k in range(3)]
+    assert not hl.compare(runs)["predictions"]["4_fav_off_drop"]["met"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

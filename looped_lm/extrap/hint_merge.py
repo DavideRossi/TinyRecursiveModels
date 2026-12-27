@@ -241,11 +241,13 @@ def rms_kinds(X: torch.Tensor) -> dict:
     return {"match": float(r[:, MATCH.to(X.device)].mean()), "mismatch": float(r[:, ~MATCH.to(X.device)].mean())}
 
 
-def merge_report(m: nn.Module, feats: list, v: str, E: torch.Tensor) -> dict:
-    """One merge's staged probes (A and A1 per kind, the RMS per kind; the match probe at S4) and its attention."""
+def merge_report(m: nn.Module, feats: list, v: str, E: torch.Tensor, targets: dict = None) -> dict:
+    """One merge's staged probes (A and A1 per kind, or the given targets: {name: column of the tree's nodes}; the RMS
+    per kind; the match probe at S4) and its attention."""
     T = stage_tensors(m, feats, v)
     N = len(T["nodes"])
-    st = {k: {**{t: probe_kinds(T[k], T["nodes"], T["x"], E, c) for t, c in TARGETS.items()}, "rms": rms_kinds(T[k])}
+    st = {k: {**{t: probe_kinds(T[k], T["nodes"], T["x"], E, c) for t, c in (targets or TARGETS).items()},
+              "rms": rms_kinds(T[k])}
           for k in STAGES}
     g = torch.arange(N, device=T["S4"].device)[:, None].expand(N, 4).reshape(-1)
     y = MATCH.to(T["S4"].device).long().repeat(N)

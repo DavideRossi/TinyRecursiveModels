@@ -202,6 +202,7 @@ extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker w
 extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training; run at the end of each hint_walker job, or alone): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
 extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs; --restricted: the best fixed policies over {empty, A, A1} and {empty, A, A1, A2}, exactly, and the rule choosing step 4's walkers; --outcomes: each tree's path class under the 49 pairs (and 64 with an outside class); --signal: step 4's slopes and logit gradients for favoring A at step 0 and at the avoid-only state: python -m looped_lm.extrap.hint_pairs
 extrap/hint_merge.py    does the shared merge keep A from the favorite: the staged probes along the second merge (--stages; A and A1 per kind, the RMS per kind); TwinHintHeads (a merge per slot); the clone from the pilot's step 10,000 with the continue replica (--mode clone); the 2 x 2 of {shared, independent} merge x {original, balanced} mix from the pilot's step 0 (--mode fresh); the criterion, the readings, the report: python -m looped_lm.extrap.hint_merge
+extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head: python -m looped_lm.extrap.hint_learned
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -7161,6 +7162,151 @@ The re-decoded outcomes reproduce pairs.json's best fixed policy exactly on four
 - The checks: the continue replica held; the fresh replica failed on two seeds; the avoid-only signal held
   (≥ 47×).
 
+## Hintable walker, step 4: learned named hints with the learned walker (planned)
+
+`docs/Hintable_walker_proposal.md`, step 4, is the reference. This section records the design, the revision of the rule
+for step 4's walkers, the criterion and the predictions, before any result. Code: `hint_learned.py`.
+
+**The rule, revised before any result: three replicates per walker.** Step 4 uses `blrW_long_s0` and `blrW_long_s1`
+under the recorded rule (seed 2 left out). Each walker trains three replicates of the head, head seeds s, s + 100 and
+s + 200; replicate 0 starts from the pilot's initialization (`torch.manual_seed(s)`, then W_f scaled on the run's
+step-0 batch with each head set's input, as the pilot did on its own). A walker seed passes if at least 2 of its 3
+replicates meet the criterion; both walker seeds must pass. **The reason:** the 2 × 2's replicas showed the
+match-learning fork. The fresh replica on s0 never left the no-match plateau where the pilot on s0 did, from the same
+initialization, and the two runs differed in the GPU they ran on. With one run per seed, the fork could decide the
+criterion. All step-4 jobs run on L40S, the pilot's type; each records its device's name in config.json and refuses
+to run on another GPU.
+
+**The head and the walker.** The pilot's head (the stage A walker and C1's merge frozen; the second merge and the two
+projections trained; the pilot's 8 head sets, {oracle, C1} × {main, req_off, obs_off, both_off}; its schedule, AdamW,
+clipping, 10,000 steps, batch 128). The learned walker, frozen, does the retry:
+- **The labels.** The learned walker's first attempt (its greedy walk from X with empty hints) defines A and A₁, as in
+  step 3; B is X's other child, A₂ A's other child, B₁ and B₂ B's children in edge order. The record is the stage A
+  walker teacher-forced along X → A → A₁, with the query naming that A. A tree whose first walk is invalid has no
+  record. It is out of the loss, and in the scores it is a failure of all 16 combinations.
+- **P_W from the greedy retry under the harness mapping.** Each name that is no child of the tree's six (X among them)
+  maps to empty. For each of the 49 class pairs, P_W is 1 for the leaf the retry reaches when its whole path is keep
+  (X → A → A₂) or revise (X → B → B₁ or B₂), and 0 otherwise. The objective is the pilot's, J = log Σ P_f P_d
+  mean_{t∈T} P_W(t | pair), with T by the arm, now with a table per failure. A failure where no pair reaches T has no
+  finite J for any head: it is out of the loss and counted.
+- **Without the mapping (reported, not read).** Two more head sets, oracle main and C1 main, train on 8 classes: the
+  outside class O (every name but the tree's six, X and the empty entry) stands on one outside name per tree, through
+  the 64 pairs' greedy retries; the empty class is the empty entry and X. The outside name is fixed per pool tree
+  (`hint_pairs.outside_name`), not redrawn each step as planned: the pool fixes it. At the end, every head set's
+  argmax hints also go through the walker as they are (a name as its token, the empty entry as the empty hint),
+  scored as under the mapping.
+
+**The pool.** The outcomes job ran 6 walkers × 2,000 trees × 65 queries in 59 s on an H100 PCIe, loading included:
+at least 13,000 queries per second. A training step needs 128 × 50 queries (the first attempt and the 49 pairs; 65 with
+the outside class), about 0.5 s on that GPU, against the pilot's whole step of 0.13 s on L40S. Computed live, the
+retries would dominate, so they are computed once per walker on a fixed pool:
+- the first 262,144 episodes of the pilot's training stream for the seed (failures, `hint_data`): the walker's first
+  attempt and its greedy retries under the 49 + 15 pairs. This is exact, since the greedy retry depends only on the
+  tree and the pair;
+- one pool per walker (`blrLpool_s0`, `blrLpool_s1`), shared by its three replicates;
+- training draws batches from it, a permutation per epoch seeded by the replicate's head seed. Each failure is used
+  10,000 × 128 / 262,144 ≈ 4.9 times (with the same latents, types and requirement each time).
+
+The bench (live tables) measures the L40S throughput and projects the pool's time.
+
+**Logged** (the 1,000 check trees, relabeled by the walker):
+- at the start, after 100 steps and every 500: per head set, the scores under the mapping, the class each slot names
+  per condition (A₂ among them), whether it has left the no-match plateau, the fraction of steps clipped, and check 1's
+  quantities on the per-tree tables (the favorite's p_A × 2049 per kind, the slope and the logit gradient);
+- at the start and every 1,000 steps: the staged probes of the main head sets (section 1's stages, A, A₁ and A₂ per
+  kind with the RMS) and the attention split by match status.
+
+At the end (the 2,000 score trees, and as many with held-out types): the same, the criterion, the slot ablations,
+the modal policy, and the run without the mapping. A₂ (at S0, h₂ among the stages, and in the class counts) is
+reported, with no prediction.
+
+**Leaving the no-match plateau,** set before training from the outcome tables (`pairs_outcomes.json`, the score
+trees). On these walkers the empty-hint replay fails on mismatches: (empty, empty) revises 0.0005 / 0.0000 of trees.
+Avoiding A₁ keeps 0.971 / 0.949 and revises 0.025 / 0.043; avoiding A revises 0.994 / 0.989 and keeps 0.000. A head
+whose hints don't depend on the match uses the same mixture of pairs on both kinds. So its fraction of matched failures
+whose retry keeps, plus its fraction of mismatched failures whose retry revises, is at most the best single pair's
+keep + revise: **0.997** (long s0) and **0.993** (long s1). A head that uses the match reaches about 1.98.
+- A head set **has left the plateau** at the first check (argmax hints, check trees) where that sum is ≥ 1.5.
+- A main head set that hasn't left it by step 3,000 is classified "no match". It is reported, it counts against the
+  criterion, and it is out of predictions 2–4, where the question isn't posed.
+
+**Pre-check: the walker's ceilings with a perfect head** (`hint_learned --ceilings`; `pairs_outcomes.json`, the
+re-decoded score trees, whose pair rates differ from `pairs_restricted.json` by up to 0.005). Retries are (4 keep +
+8 revise) / 12; overall is (4 valid + 4 keep + 4 revise) / 16; a matched group keeps under the match pair and revises
+under the mismatch pair, and an invalid first walk fails. Long s0 / long s1:
+
+| policy | match; mismatch | retries | overall | matched groups |
+|---|---|---|---|---|
+| best over {empty, A, A₁} | favor A, avoid A₁; favor empty, avoid A | 0.9947 / 0.9897 | 0.7471 / 0.7438 | 0.9915 / 0.9850 |
+| best over {empty, A, A₁}, the favorite not A | favor empty, avoid A₁; favor empty, avoid A | 0.9863 / 0.9755 | 0.7409 / 0.7331 | 0.9665 / 0.9430 |
+| best over {empty, A, A₁, A₂} | favor A, avoid A₁; favor A₂ (s0) or empty (s1), avoid A | 0.9953 / 0.9897 | 0.7474 / 0.7438 | 0.9925 / 0.9850 |
+| best over {empty, A, A₁, A₂}, the favorite not A | favor empty, avoid A₁; favor A₂ (s0) or empty (s1), avoid A | 0.9870 / 0.9755 | 0.7411 / 0.7331 | 0.9675 / 0.9430 |
+| avoid-only | favor empty, avoid A₁; favor empty, avoid A | 0.9863 / 0.9755 | 0.7409 / 0.7331 | 0.9665 / 0.9430 |
+| favor A₂, avoid A₁ on matches; avoid A | favor A₂, avoid A₁; favor empty, avoid A | 0.9785 / 0.9633 | 0.7350 / 0.7240 | 0.9430 / 0.9060 |
+
+First walks valid: 0.9985 / 0.9950. The walker allows the criterion without the favorite: avoid-only reaches matched
+groups 0.97 / 0.94 and overall 0.74 / 0.73. Favoring A₂ on matches is worse than favoring nothing on both walkers.
+The restricted best's matched-group ceiling is ≥ 0.92 on both, so prediction 6 stands as planned.
+
+**The criterion,** read separately on oracle main and C1 main: overall ≥ 0.70 and matched groups ≥ 0.90, an invalid
+first walk counted as a failure; by the revised rule above. The controls: if one reliably exceeds 0.50, check for
+leakage before interpreting.
+
+**Predictions,** set before results. A prediction about main head sets is evaluated per (walker, head set) by the
+majority of its replicates; for 2–4, among the replicates that left the plateau. It is met if it holds for every
+(walker, head set).
+1. Every main head set (oracle main, C1 main) in every replicate leaves the no-match plateau by step 2,000. Under
+   the 0/1 tables the empty-hint retry revises ≤ 0.1% of mismatched failures, so avoiding A carries close to the whole
+   gradient on mismatched failures from step 0.
+2. **The block survives the larger signal** (low confidence). In oracle main and C1 main:
+   - the favorite names A on fewer than 10% of matched failures at the end;
+   - A in o″ on matched failures is at chance (≤ 0.2) at every probe from step 2,000 on;
+   - the head on h₁ has an output RMS on matched failures below a quarter of its RMS on mismatched ones (section 1:
+     0.04–0.12 of it).
+
+   **An earlier reading predicted the opposite** (the favorite names A on matched failures). The fresh-cell table
+   undercuts that reading. A entered the favorite's own merge with zero
+   or negative gain (independent + original on s0, independent + balanced on s1, both kinds at 0.68–0.71 with no match
+   to use), and it stayed low on s1 with the match learned (0.26–0.32).
+3. Low confidence: the favorite's p_A × 2049 on matched failures rises above its step-0 value at some check by step
+   1,000, before the disfavorite's routing forms, and ends (step 10,000) below that maximum.
+4. C1 main: disabling the favorite lowers overall by ≤ 0.01.
+5. C1 main: overall ≥ 0.70 and matched groups < 0.90 on both seeds. This repeats the pilot's deterministic C1 result
+   (0.79–0.87), now times the walker's own shortfall.
+6. Oracle main (low confidence): overall ≥ 0.70 and matched groups ≥ 0.90 on both seeds.
+7. Every control within 0.02 of 0.50 overall; held-out types within 0.02 of trained types (oracle main, C1 main), in
+   every run.
+8. The run without the mapping: reported, with no prediction.
+
+**Commands** (the bench first; the two pools; the six training jobs once both pools are complete). Every job refuses a
+GPU other than L40S, so submit with `PART` unset or set to `l40s`:
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrL_bench --time=00:20:00 slurm/extrap.sbatch hint_learned \
+    --walker checkpoints/extrap/blrA_s0 --c1 checkpoints/extrap/blrC_c1_main_s0 \
+    --hint_walker checkpoints/extrap/blrW_long_s0 --seed 0 --bench_steps 50
+for s in 0 1; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrLpool_s$s --time=01:30:00 slurm/extrap.sbatch hint_learned \
+        --mode pool --hint_walker checkpoints/extrap/blrW_long_s$s --seed $s --run_name blrLpool_s$s
+done
+# once both pools have written pool.pt
+for s in 0 1; do for r in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrL_s${s}_r$r --time=01:30:00 slurm/extrap.sbatch hint_learned \
+        --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+        --hint_walker checkpoints/extrap/blrW_long_s$s --pool checkpoints/extrap/blrLpool_s$s \
+        --seed $s --replicate $r --run_name blrL_s${s}_r$r
+done; done
+# after the fetch (CPU)
+python -m looped_lm.extrap.hint_learned --report checkpoints/extrap/blrL_s?_r?
+```
+
+**Cost** (to be corrected by the bench):
+- The pool: 262,144 trees × 65 queries ≈ 17 million queries, 22–44 minutes per walker at 6,500–13,000 queries per
+  second.
+- Training: the pilot's 8 head sets took 22–23 minutes on L40S; 10 head sets, the probes and the final scoring make
+  it about 35–45 minutes per job.
+- In all, about 5 GPU-hours.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -7822,3 +7968,18 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     failure 0, the uniform walker's matched p_A (R_A/R − 1), a mismatched flip, a step-0 table by hand, the
     logit gradient against autograd over 2,049 entries, R = 0 counted, the classes; on a tiny run, the
     outcomes reproducing the 49 pairs' rates, the 64-pair variant holding them, the signal and its report.
+  - step 4 (`hint_learned.py`):
+    - the parts: the vectorized path codes equal `hint_walker.classify` on oracle and corrupted decodes; the oracle
+      walker's per-tree tables reproduce the deterministic walker's objective, scores and whole-path rule; the 8-class
+      collapse sums to one and merges back into the 7 classes; the class objective equals the brute-force sum over all
+      2,049 × 2,049 entries, with the mapping and with the outside class; a failure no pair rescues is out of the
+      loss with finite gradients; check 1's quantities with per-tree tables equal those with one table; the pool's
+      permutation covers every index once per epoch, by the head seed; the relabeling; the scores with invalid first
+      walks and the plateau's flag; the ceilings and the no-match bound on hand codes.
+    - tiny runs with the oracle walker: the pool's trees are the stream's and its codes the live tables'; the score
+      trees' tables equal `hint_pairs --outcomes`; two replicates (different heads); checks, probes with A₂, the
+      scores, the run without the mapping equal to the mapping's (the oracle ignores non-children), held-out types; an
+      interrupted run resumed equals an uninterrupted one; the bench; refusals (a GPU other than the required one, a
+      pool for another seed); the report.
+    - the criterion by the revised rule and the predictions on hand-set results (2 of 3 replicates; a replicate that
+      never left the plateau out of predictions 2–4).
