@@ -7355,7 +7355,7 @@ walker's outcome tables (score trees, avoiding A₁) rank the favorites: A₁ ke
 0.973 / 0.953, A 0.9975 / 0.996. The main heads' modal favorite is worse than naming nothing, as prediction 4's
 signs show.
 
-### The diagnostic on the saved weights (planned; reported, not read: the criterion's verdict stands)
+### The diagnostic on the saved weights (the reading confirmed, 12 of 12; reported, not read: the criterion's verdict stands)
 
 `hint_learned --diagnose`, on each run's final weights and the score trees, for oracle main and C1 main (diag.json
 in the run directory):
@@ -7383,6 +7383,45 @@ sbatch -p "${PART:-l40s}" -J extrap_blrL_diag --time=00:30:00 slurm/extrap.sbatc
 # after the fetch (CPU; printed from diag.json)
 python -m looped_lm.extrap.hint_learned --diagnose checkpoints/extrap/blrL_s?_r?
 ```
+
+**Result (the reading confirmed in 12 of 12).** One job on L40S, 70 seconds. The entries' decode reproduces
+result.json's scores exactly in all 12. Output of `hint_learned --diagnose`, as produced; ranges over the six runs
+(oracle main / C1 main):
+
+| | oracle main | C1 main |
+|---|---|---|
+| the favorite on matched failures: p(empty) / p(A₁) / p(A) | 0.886–0.942 / 0.054–0.110 / 0.001 | 0.968–0.983 / 0.013–0.028 / 0.001 |
+| p(A₁) > 0.5 | 0.05–2.9% | 0% |
+| argmax entry A₁: share | 72.6–79.5% | 72.5–81.3% |
+| of those, class argmax empty | 96.3–99.9% | 100% |
+| of those, p(A₁) / p(empty) / the largest single never-child entry | 0.068–0.133 / 0.864–0.928 / 0.017–0.024 | 0.017–0.033 / 0.964–0.981 / 0.006–0.009 |
+
+The favorite's mass on matched failures is on the empty class, spread over the never-child names. A₁ wins the argmax
+over entries because it beats each single one of them (its mean probability 3.9–5.5 times the largest single one's in oracle main, 2.6–3.5 times in C1 main), not because it holds the mass.
+
+The scores (overall / matched groups):
+
+| seed | replicate | oracle main: entries / classes / favorite off | C1 main: entries / classes / favorite off |
+|---|---|---|---|
+| s0 | r0 | 0.729 / 0.896, 0.731 / 0.898, 0.732 / 0.909 | 0.714 / 0.797, 0.715 / 0.796, 0.718 / 0.809 |
+| s0 | r1 | 0.729 / 0.896, 0.732 / 0.907, 0.733 / 0.912 | 0.714 / 0.791, 0.713 / 0.781, 0.716 / 0.801 |
+| s0 | r2 | 0.729 / 0.899, 0.732 / 0.906, 0.733 / 0.913 | 0.713 / 0.781, 0.713 / 0.774, 0.716 / 0.794 |
+| s1 | r0 | 0.715 / 0.844, 0.726 / 0.893, 0.727 / 0.897 | 0.702 / 0.770, 0.713 / 0.808, 0.715 / 0.820 |
+| s1 | r1 | 0.714 / 0.840, 0.725 / 0.891, 0.726 / 0.895 | 0.703 / 0.778, 0.713 / 0.816, 0.716 / 0.830 |
+| s1 | r2 | 0.714 / 0.843, 0.725 / 0.893, 0.725 / 0.897 | 0.698 / 0.737, 0.708 / 0.772, 0.710 / 0.785 |
+
+(The favorite off under the entries' decode; under the classes' decode it changes overall by at most 0.0001: the
+class argmax already names empty.) The expected success under the full softmax: oracle main 0.725–0.729 overall
+(match 0.917–0.939, mismatch 0.488–0.491), C1 main 0.704–0.709 (0.868–0.896, 0.467–0.474), close to the classes'
+decode. The objective J: match −0.28 to −0.40 (oracle main), −0.53 to −0.73 (C1 main); mismatch −0.76 to −0.97
+(log 0.5 = −0.69 is its ceiling, the B leaf averaged).
+
+The classes' decode gains most on s1, where the entries' decode lost most: matched groups +0.049 to +0.051 (oracle
+main), +0.036 to +0.038 (C1 main); on s0 −0.010 to +0.011. Under it, oracle main reaches the criterion's lines on
+s0 r1 and r2 (0.907 / 0.906; r0 0.898) and misses on s1 (0.891–0.893). With the favorite off, oracle main reaches
+them on all three s0 replicates (0.909–0.913) and misses on s1 (0.895–0.897); it is the highest of the three
+columns in 12 of 12. Its gain over the classes' decode comes from the disfavorite's decode, since the classes'
+decode already turns the favorite off.
 
 ## Open directions
 
