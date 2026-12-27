@@ -5842,6 +5842,307 @@ def test_hint_favorite_runs():
     assert c["predictions"]["check2_c1_continue_fails_reset_passes"] and not c["predictions"]["check2_c1_reset_overall_ge_0.70"]
 
 
+# ---------------------------------------------------------------- the shared merge (hint_merge.py; hint_pairs' signal)
+
+def _merge_feats(pr, N=None):
+    """Fake (bt, fe) features for hint_merge's stages: o' per requirement, the record per observed type."""
+    from looped_lm.extrap import hint_merge as hm  # noqa: F401
+    g = torch.Generator().manual_seed(11)
+    B, W = pr["o1"].shape
+    fe = {"o1": {("c1", r): torch.randn(B, W, generator=g) for r in (0, 1)},
+          "rec": {a: torch.randn(B, 3, W, generator=g) for a in (0, 1)}, "visited": torch.ones(B, dtype=torch.bool)}
+    bt = {"nodes": pr["nodes"], "x": pr["nodes"][:, 0] * 0 + 20}
+    return [(bt, fe)]
+
+
+def test_hint_merge_parts():
+    """hint_merge's pieces: the clone computes the saved head's function (o'' per slot, both copies equal), the copies'
+    gradients sum to the shared merge's, each copy holds its own clone of the saved AdamW state (step included; nothing
+    shared), weight decay by the stripped name; independent merges from a step-0 head equal the shared head; the balanced
+    loss (half per kind on a batch with a third matches, mean weight 1; the original as the pilot's); the stages (S4 =
+    o' + S3 = the merge's o'', [f1; f2]; the probe per kind equal to hint_favorite's split; an A planted in one kind
+    read there only); section 1's predictions on hand reports; step 4's signal on hand tables: a rescue at the
+    avoid-only state 1 - p_A, a stable failure 0, the uniform walker's matched p_A (R_A / R - 1), a mismatched flip,
+    a step-0 table by hand, the logit gradient against autograd over 2,049 entries, R = 0 counted, the classes."""
+    import copy
+    import numpy as np
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_favorite as hf
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_pairs as hpa
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    W, B = 16, 24
+    pr = _fav_problem(W, B)
+    pcfg = {"weight_decay": 0.1, "lr": 1e-2, "beta1": 0.9, "beta2": 0.95, "warmup_steps": 5}
+    torch.manual_seed(3)
+    h0 = hp.HintHeads(W)
+    opt0 = torch.optim.AdamW(hp.param_groups(h0, 0.1), lr=1e-2, betas=(0.9, 0.95))
+    for _ in range(3):
+        _fav_step(h0, opt0, pr, 1.0)
+    sd, osd = {k: v.clone() for k, v in h0.state_dict().items()}, copy.deepcopy(opt0.state_dict())
+    # the clone computes the saved head's function
+    ht, ot = hm.clone_from(sd, osd, W, pcfg, "cpu")
+    o2, o2t = h0.merge(pr["o1"], pr["hs"]), ht.merge(pr["o1"], pr["hs"])
+    assert o2t.shape == (B, 2, W) and torch.allclose(o2t[:, 0], o2) and torch.allclose(o2t[:, 1], o2)
+    assert torch.allclose(ht.logits(o2t, pr["E"]), h0.logits(o2, pr["E"]))
+    assert set(hm.copies(ht)) == {"favorite", "disfavorite"} and set(hm.copies(h0)) == {"shared"}
+    # the copies' gradients sum to the shared merge's; the projections' equal
+    h1 = hp.HintHeads(W)
+    h1.load_state_dict(sd)
+
+    def loss_of(h):
+        return hm.headset_loss(h, pr["o1"], pr["hs"], pr["E"], pr["nodes"], pr["table"], pr["match"],
+                               torch.ones(B), False)
+    loss_of(h1).backward()
+    loss_of(ht).backward()
+    g1 = {nm: p.grad for nm, p in h1.named_parameters()}
+    gt = {nm: p.grad for nm, p in ht.named_parameters()}
+    for nm, g in gt.items():
+        if nm.startswith("merges.0."):
+            b = hm.base_name(nm)
+            assert torch.allclose(g + gt["merges.1." + b], g1[b], atol=1e-6), nm
+        elif not nm.startswith("merges."):
+            want = g1["empty"][0:1] if nm == "empty_fav" else g1["empty"][1:2] if nm == "empty_dis" else g1[nm]
+            assert torch.allclose(g, want, atol=1e-7), nm
+    assert any(not torch.allclose(gt[nm], gt["merges.1." + hm.base_name(nm)]) for nm in gt if nm.startswith("merges.0."))
+    # each copy's optimizer state: the saved one, cloned (step included); nothing shared
+    saved = hf.state_by_name(osd, W, pcfg)
+    names = {id(p): nm for nm, p in ht.named_parameters()}
+    assert len(ot.state) == len(names)
+    for p, st in ot.state.items():
+        sv = saved[hm.base_name(names[id(p)])]
+        assert all(torch.equal(st[k], sv[k]) for k in ("exp_avg", "exp_avg_sq", "step")), names[id(p)]
+    ptr = lambda st: {t.data_ptr() for t in st.values() if torch.is_tensor(t)}  # noqa: E731
+    by = {names[id(p)]: ptr(st) for p, st in ot.state.items()}
+    assert all(not by[f"merges.0.{hm.base_name(n)}"] & by[n] for n in by if n.startswith("merges.1."))
+    assert not set().union(*by.values()) & {t.data_ptr() for s in osd["state"].values() for t in s.values()}
+    decay = {names[id(p)]: g["weight_decay"] for g in ot.param_groups for p in g["params"]}
+    for n in ("merges.0.u_fail", "merges.1.null_k", "merges.0.fb_norm.weight", "merges.1.gate.bias", "empty_fav",
+              "p_norm.0.weight"):
+        assert decay[n] == 0.0, n
+    for n in ("merges.0.fb_q.0.weight", "merges.1.w_f.weight", "merges.0.gate.weight", "p_q.0.weight", "p_k.1.weight"):
+        assert decay[n] == 0.1, n
+    pilot = {id(p): g["weight_decay"] for g in hp.param_groups(h0, 0.1) for p in g["params"]}
+    assert {nm: d for nm, d in decay.items() if not nm.startswith(("merges.1.", "empty_"))} == {
+        ("merges.0." + nm if nm.split(".")[0] in hm.MERGE_PARAMS else nm): pilot[id(p)]
+        for nm, p in h0.named_parameters() if nm != "empty"}
+    # independent merges from a step-0 head equal the shared head
+    torch.manual_seed(5)
+    hz = hp.HintHeads(W)
+    tw = hm.TwinHintHeads(W)
+    tw.load_state_dict(hm.twin_state(hz.state_dict()))
+    assert torch.allclose(tw.logits(tw.merge(pr["o1"], pr["hs"]), pr["E"]),
+                          hz.logits(hz.merge(pr["o1"], pr["hs"]), pr["E"]))
+    # the balanced loss: half per kind on a batch with a third matches (B 24: 8 matches), mean weight 1
+    lab = torch.ones(B)
+    J = hp.objective(hp.collapse(h1.logits(h1.merge(pr["o1"], pr["hs"]), pr["E"]), pr["nodes"]), pr["table"],
+                     hp.target_mask("main", pr["match"]))
+    m = pr["match"]
+    with torch.no_grad():
+        Lb = hm.headset_loss(h1, pr["o1"], pr["hs"], pr["E"], pr["nodes"], pr["table"], m, lab, True)
+        Lo = hm.headset_loss(h1, pr["o1"], pr["hs"], pr["E"], pr["nodes"], pr["table"], m, lab, False)
+    assert int(m.sum()) * 3 == B and abs(float(hm.loss_weights(m, True).mean()) - 1) < 1e-7
+    assert abs(float(Lb) - float((0.5 * (-J[m]).mean() + 0.5 * (-J[~m]).mean()).detach())) < 1e-5
+    assert abs(float(Lo) - float((-(J * lab).sum() / lab.sum()).detach())) < 1e-6 and hm.loss_weights(m, False) is None
+    # the stages
+    feats = _merge_feats(pr)
+    T = hm.stage_tensors(h0, feats, "c1")
+    fe = feats[0][1]
+    for c, (r, a) in enumerate(hp.CONDS):
+        o1, hs = fe["o1"][("c1", r)], fe["rec"][a]
+        assert torch.allclose(T["S4"][:, c], h0.merge(o1, hs), atol=1e-6) and torch.allclose(T["o1"][:, c], o1)
+        assert torch.allclose(T["h2"][:, c], hs[:, 1])
+    assert torch.allclose(T["S4"], T["o1"] + T["S3"], atol=1e-6) and torch.allclose(T["f"], torch.cat([T["f1"], T["f2"]], -1))
+    assert torch.allclose(T["S4n"].pow(2).mean(-1), torch.ones(B, 4), atol=1e-5)
+    E = pr["E"]
+    pk = hm.probe_kinds(T["S4"], T["nodes"], T["x"], E, 0)
+    ps = hf.probe_split(T["S4"], T["nodes"], T["x"], E)
+    assert pk["match"] == ps["match"] and pk["mismatch"] == ps["mismatch"]
+    # an A planted in matched conditions only (big set, plain features)
+    pr2 = _fav_problem(W, 400, seed=4)
+    g = torch.Generator().manual_seed(2)
+    X = torch.randn(400, 4, W, generator=g)
+    mm = hm.MATCH
+    X[:, mm] = E[pr2["nodes"][:, 0] - FIRST_NODE][:, None] + 0.05 * X[:, mm]
+    pk = hm.probe_kinds(X, pr2["nodes"], pr2["nodes"][:, 0] * 0 + FIRST_NODE, E, 0)
+    assert pk["match"] >= 0.95 and pk["mismatch"] <= 0.3, pk
+    r = hm.rms_kinds(torch.cat([torch.ones(2, 2, 3), 2 * torch.ones(2, 2, 3)], 1))
+    assert abs(r["match"] - 1.5) < 1e-9 and abs(r["mismatch"] - 1.5) < 1e-9          # conditions 0, 3 match
+    # section 1's predictions on hand reports
+    def rep(h1_head, a_match_other, a_mismatch=0.9, a1=0.9):
+        st = {s: {"A": {"match": 0.1, "mismatch": a_mismatch}, "A1": {"match": a1, "mismatch": 0.5}} for s in hm.STAGES}
+        st["h1"]["A"] = {"match": 0.95, "mismatch": 0.95}
+        st["h3"]["A1"]["match"] = 0.95
+        st["f" + str(1 + (1 - h1_head))]["A"]["match"] = a_match_other
+        st["f" + str(1 + h1_head)]["A"]["match"] = 0.9                                   # the head on h1: not read
+        return {"stages": st, "attention": {"h1_head": h1_head}}
+    p = hm.stage_predictions(rep(1, 0.15))
+    assert p["the_head_reading_h2"] == "f1" and all(p[k] for k in ("S0_A_both", "A_match_chance_from_S1",
+                                                                   "A_mismatch_reads", "A1_match_reads"))
+    assert not hm.stage_predictions(rep(0, 0.3))["A_match_chance_from_S1"]
+    assert not hm.stage_predictions(rep(0, 0.1, a_mismatch=0.7))["A_mismatch_reads"]
+    assert not hm.stage_predictions(rep(0, 0.1, a1=0.79))["A1_match_reads"]
+    # step 4's signal on hand tables
+    ix, p = hpa.CLASSES.index, 1 / 2049
+    pf, pd = hpa.head_state("avoid_only", "match", 0), hpa.head_state("avoid_only", "match", 1)
+    Tm = np.zeros((7, 7))
+    Tm[ix("A"), ix("A1")] = 1
+    assert abs(hpa.favor_A(Tm, pf, pd)["grad"] - (1 - p)) < 1e-12 and hpa.failure_classes(Tm, "match") == "rescue"
+    Tm[0, ix("A1")] = 1
+    assert abs(hpa.favor_A(Tm, pf, pd)["grad"]) < 1e-15 and hpa.failure_classes(Tm, "match") == "stable"
+    u = hpa.uniform_tables()
+    R = p * 0.92 + (1 - p) * 0.46
+    assert abs(hpa.favor_A(u["match"], pf, pd)["grad"] - p * (0.92 / R - 1)) < 1e-12
+    pf, pd = hpa.head_state("avoid_only", "mismatch", 0), hpa.head_state("avoid_only", "mismatch", 1)
+    Tx = np.zeros((7, 7))
+    Tx[0, ix("A")] = Tx[ix("A"), ix("A")] = Tx[0, 0] = 1                                  # flips at X, collision honored
+    R = p * 0.87 + (1 - p)
+    assert abs(hpa.favor_A(Tx, pf, pd)["grad"] - p * (0.87 / R - 1)) < 1e-15 and hpa.failure_classes(Tx, "mismatch") == "unblocked"
+    Tx[ix("A"), ix("A")] = 0
+    assert hpa.failure_classes(Tx, "mismatch") == "blocked" and hpa.failure_classes(np.zeros((7, 7)), "mismatch") == "neither"
+    # step 0: a table by hand, and the logit gradient against autograd over 2,049 entries
+    rng = np.random.default_rng(0)
+    Ts = (rng.random((7, 7)) < 0.3).astype(float)
+    pf0, pd0 = hpa.head_state("step0", "match", 0), hpa.head_state("step0", "match", 1)
+    assert abs(pf0.sum() - 1) < 1e-12 and abs(pf0[0] - 2043 / 2049) < 1e-15
+    Rh = sum(pf0[f] * pd0[d] * Ts[f, d] for f in range(7) for d in range(7))
+    RA = sum(pd0[d] * Ts[ix("A"), d] for d in range(7))
+    got = hpa.favor_A(Ts, pf0, pd0)
+    assert abs(got["R"] - Rh) < 1e-15 and abs(got["grad"] - pf0[ix("A")] * (RA / Rh - 1)) < 1e-15
+    z = torch.zeros(2049, dtype=torch.float64, requires_grad=True)                     # entries 0-5: A, B, A1, A2, B1, B2
+    pe = z.softmax(-1)
+    pc = torch.cat([pe[6:].sum(-1, keepdim=True), pe[:6]])
+    Rz = pc @ (torch.tensor(Ts) @ torch.tensor(pd0))
+    gz, = torch.autograd.grad(Rz.log(), z)
+    assert abs(float(gz[0]) - got["grad"]) < 1e-15
+    v8 = hpa.head_state("step0", "match", 0, 8)
+    assert len(v8) == 8 and abs(v8.sum() - 1) < 1e-12 and abs(v8[0] - 2 / 2049) < 1e-15 and abs(v8[7] - 2041 / 2049) < 1e-15
+    # signal() on hand outcomes: a rescue, a stable tree, an invalid first walk (R = 0 counted)
+    def code(T, acc):
+        return "".join(acc if T.reshape(-1)[j] else "o" for j in range(T.size))
+    Tr, Tst = np.zeros((7, 7)), np.zeros((7, 7))
+    Tr[ix("A"), ix("A1")] = 1
+    Tst[0, ix("A1")] = Tst[ix("A"), ix("A1")] = 1
+    c8 = lambda c: "".join(c[f * 7 + d] if f < 7 and d < 7 else "o" for f in range(8) for d in range(8))  # noqa: E731
+    cs = [code(Tr, "k"), code(Tst, "k"), None]
+    o = {"run": "x", "seed": 0, "step": 1, "long": True, "n": 3, "codes": cs,
+         "outside": {"codes": [None if c is None else c8(c) for c in cs]}}
+    sg = hpa.signal(o)
+    mtc = sg["states"]["avoid_only/harness"]["match"]
+    assert mtc["n_R_zero"] == 1 and abs(mtc["grad"] - (1 - p) / 2) < 1e-12
+    assert mtc["classes"]["rescue"]["fraction"] == mtc["classes"]["stable"]["fraction"] == mtc["classes"]["invalid"]["fraction"] == 1 / 3
+    assert abs(mtc["ratio"] - mtc["grad"] / hpa.favor_A(u["match"], hpa.head_state("avoid_only", "match", 0),
+                                                         hpa.head_state("avoid_only", "match", 1))["grad"]) < 1e-9
+    assert set(sg["states"]) == {f"{s}/{m}" for s in hpa.STATES for m in hpa.MAPPINGS}
+    assert sg["states"]["step0/outside"]["match"]["n"] == 3
+
+
+def test_hint_merge_runs():
+    """Tiny runs (every walk counted as visited): the clone's continue replica equals the pre-check's continue arm; the
+    clone at the restart scores as the saved head, its copies then differ; the fresh 2 x 2's replica equals the pilot
+    trained from step 0, all four cells equal at step 0, the balanced cells move differently; the checks and probes
+    where set; an interrupted run resumed equals an uninterrupted one; section 1 on a pre-check run (its S4 split
+    equal to check 1's); refusals; the report; the readings and signatures on hand-set results."""
+    import contextlib
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_favorite as hf
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_pilot as hp
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        kw = dict(walker=wd, c1=c1p, out_dir=d, batch_size=8, check_interval=2, check_trees=8, score_trees=8,
+                  log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2, walker_step=5,
+                  policy="uniform")
+        mk = dict(out_dir=d, steps=4, first_check=1, check_interval=2, probe_interval=2, log_interval=1, ckpt_interval=2,
+                  num_workers=0, device="cpu", eval_bs=8)
+        fk = {k: v for k, v in mk.items() if k != "probe_interval"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hp.train(hp.HintConfig(run_name="src", steps=4, **kw))
+            src = os.path.join(d, "src")
+            rc = hm.train(hm.MergeConfig(mode="clone", source=src, run_name="mc", **mk))
+            rv = hf.train(hf.FavConfig(source=src, run_name="fav", **fk))
+            rf = hm.train(hm.MergeConfig(mode="fresh", source=src, run_name="mf", **{**mk, "steps": 4}))
+            cut = hm.train(hm.MergeConfig(mode="clone", source=src, run_name="cut", **mk), stop_after=6)
+            again = hm.train(hm.MergeConfig(mode="clone", source=src, run_name="cut", **mk))
+            c = hf.check1(src, "cpu", 8)
+            st = hm.stages(os.path.join(d, "fav"), "cpu", 8)
+            cmp = hm.report([os.path.join(d, x) for x in ("mc", "mf", "fav")])
+        load = lambda n: torch.load(os.path.join(d, n, "ckpt_latest.pt"), weights_only=False)  # noqa: E731
+        mc, fav, mf, s0 = load("mc"), load("fav"), load("mf"), load("src")
+        # the clone's replica equals the pre-check's continue arm
+        a, b = mc["heads"]["continue"], fav["heads"]["c1_continue"]
+        assert set(a) == set(b) and all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+        assert abs(rc["score"]["continue"]["overall"]["mean"] - rv["score"]["c1_continue"]["overall"]["mean"]) < 1e-6
+        assert [x["step"] for x in rc["checks"]] == [4, 5, 6, 8] and [x["step"] for x in rc["probes"]] == [4, 6, 8]
+        c0 = rc["checks"][0]
+        assert abs(c0["clone"]["overall"] - c0["continue"]["overall"]) < 1e-6
+        assert abs(c0["clone"]["match"]["pA_x2049"] - c0["continue"]["match"]["pA_x2049"]) < 1e-6
+        cl = mc["heads"]["clone"]
+        assert not torch.allclose(cl["merges.0.w_f.weight"], cl["merges.1.w_f.weight"])
+        assert set(rc["probes_final"]["clone"]) == {"favorite", "disfavorite"} and 0 <= rc["clipped"]["clone"] <= 1
+        # the fresh 2 x 2: the replica equals the pilot trained from step 0
+        a, b = mf["heads"]["shared_original"], s0["heads"]["c1_main"]
+        assert set(a) == set(b) and all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+        assert [x["step"] for x in rf["checks"]] == [0, 1, 2, 4] and [x["step"] for x in rf["probes"]] == [0, 2, 4]
+        z = rf["checks"][0]
+        assert all(abs(z[k]["overall"] - z["shared_original"]["overall"]) < 1e-6 for k in z if k != "step")
+        assert not torch.allclose(mf["heads"]["shared_balanced"]["w_f.weight"], a["w_f.weight"])
+        assert abs(rf["score"]["shared_original"]["overall"]["mean"] - rf["pilot"]["overall"]) < 1e-6
+        # an interrupted run resumed equals an uninterrupted one
+        assert cut == {"interrupted_at": 6}
+        cu = load("cut")
+        assert all(torch.allclose(cu["heads"][h][k], mc["heads"][h][k]) for h in mc["heads"] for k in mc["heads"][h])
+        assert again["score"]["clone"]["overall"] == rc["score"]["clone"]["overall"]
+        # section 1 on the pre-check run: the pilot's S4 split equals check 1's
+        pc = st["headsets"]["pilot_c1"]["shared"]["stages"]["S4"]["A"]
+        assert pc["match"] == c["heads"]["c1"]["probe_A"]["match"] and pc["mismatch"] == c["heads"]["c1"]["probe_A"]["mismatch"]
+        assert set(st["headsets"]) == {"pilot_c1", "pilot_oracle", "c1_continue", "c1_reset", "oracle_continue",
+                                       "oracle_reset"} and hm.stages_read(st) == ["pilot_c1", "c1_continue", "c1_reset"]
+        for want in ("(staged probes)", "**Section 1's predictions**", "mc (clone)", "mf (fresh)", "**the reading:**",
+                     "replica s0 minus its control"):
+            assert want in out.getvalue(), want
+        assert "clone_fails" in cmp["predictions"] and "fresh_sign_row" in cmp["predictions"]
+        # refusals
+        for bad in (dict(mode="x"), dict(probe_interval=3), dict(source=""), dict(first_check=2), dict(run_name="src")):
+            try:
+                hm.MergeConfig(**{**mk, "mode": "clone", "source": src, "run_name": "x", **bad}).validate()
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+    # the readings and signatures on hand-set results
+    def probe(fm, fmm, dm=0.9):
+        mk_ = lambda a, b: {"stages": {"S4": {"A": {"match": a, "mismatch": b}}}}  # noqa: E731
+        return {"favorite": mk_(fm, fmm), "disfavorite": mk_(0.1, dm)}
+
+    def fresh(seed, meets, io, ib, na):
+        cells = [c for c, _, _ in hm.CELLS["fresh"]]
+        sc = {c: {"meets": meets[c], "overall": {"mean": 0.6}, "match": {"mean": 0.5}, "mismatch": {"mean": 0.5},
+                  "names_A_mismatch": na} for c in cells}
+        return {"mode": "fresh", "seed": seed, "start_step": 0, "score": sc,
+                "pilot": {"overall": 0.6, "match_retry": 0.5, "mismatch_retry": 0.5},
+                "probes": [{"step": 5000, "independent_original": probe(*io), "independent_balanced": probe(*ib)}]}
+    sign = {"shared_original": False, "shared_balanced": False, "independent_original": False, "independent_balanced": True}
+    c = hm.compare([fresh(s, sign, (0.1, 0.15), (0.6, 0.9), 0.7) for s in range(3)])
+    assert c["fresh"]["reading"].startswith("sign") and c["predictions"]["fresh_sign_row"]
+    assert c["predictions"]["fresh_sign_signatures"] and c["fresh"]["replica"][0]["overall"] == 0
+    c = hm.compare([fresh(s, sign, (0.1, 0.25), (0.6, 0.9), 0.7) for s in range(3)])
+    assert not c["predictions"]["fresh_sign_signatures"]
+    other = {**sign, "shared_balanced": True, "independent_balanced": False}
+    assert hm.compare([fresh(s, other, (0.1, 0.1), (0.6, 0.6), 0.7) for s in range(3)])["fresh"]["reading"].startswith("another")
+
+    def clone(seed, meets, fm, fmm, dm):
+        return {"mode": "clone", "seed": seed, "score": {"clone": {"meets": meets}, "continue": {"meets": False}},
+                "probes_final": {"clone": probe(fm, fmm, dm)}}
+    c = hm.compare([clone(s, False, 0.15, 0.4, 0.9) for s in range(3)])
+    assert c["predictions"]["clone_fails"] and c["clone"]["sign_seeds"] == 3 and c["clone"]["sharing_seeds"] == 0
+    c = hm.compare([clone(s, s > 0, 0.3, 0.9, 0.9) for s in range(3)])
+    assert not c["predictions"]["clone_fails"] and c["clone"]["sharing_seeds"] == 3 and c["clone"]["sign_seeds"] == 0
+
+
 # ---------------------------------------------------------------- the hintable walker, steps 2 and 3
 
 def _oracle_walk(st, s, f, d, n, rule=None):
@@ -6402,6 +6703,31 @@ def test_hint_pairs():
         with contextlib.redirect_stdout(out):
             hp.report_restricted([rd])
         assert hp.is_long(rd) and "step 2, long" in out.getvalue()
+        # step 4's signal: the per-failure outcomes reproduce the 49 pairs' rates; the 64-pair variant holds them; the
+        # outside names are absent from the prompts; the signal and its report
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            oc = hp.evaluate_outcomes(rd, "cpu", 2)
+            assert hp.evaluate_outcomes(rd, "cpu", 2) == oc
+            sg = hp.evaluate_signal(rd)
+            hp.main(["--report", rd])
+        assert oc["n"] == 4 and oc["long"] and len(oc["pairs"]) == 49 and len(oc["outside"]["pairs"]) == 64
+        kp, rv, vd = hp.tables_of(oc["codes"], 49)
+        assert np.allclose(kp.mean(0), rr["keep"]) and np.allclose(rv.mean(0), rr["revise"])
+        assert oc["check"]["max_diff_vs_restricted"] == 0 and oc["check"]["best_rate"] == oc["check"]["pairs_json_best_rate"]
+        p64 = [(f, d_) for f in hp.CLASSES8 for d_ in hp.CLASSES8]
+        for c49, c64 in zip(oc["codes"], oc["outside"]["codes"]):
+            assert (c49 is None) == (c64 is None)
+            if c49 is not None:
+                assert all(c64[p64.index(p)] == c49[j] for j, p in enumerate(hp.PAIRS))
+        from looped_lm.extrap.retention_data import FIRST_NODE
+        from looped_lm.dataset_generation.vocab import NODE_POOL
+        assert all(FIRST_NODE <= t < FIRST_NODE + NODE_POOL for t in oc["outside"]["tokens"])
+        st_ = {"nodes": set(range(FIRST_NODE, FIRST_NODE + NODE_POOL - 3))}
+        assert hp.outside_name(st_, 5) in range(FIRST_NODE + NODE_POOL - 3, FIRST_NODE + NODE_POOL)
+        assert hp.outside_name(st_, 5) == hp.outside_name(st_, 5)
+        assert set(sg["states"]) == {f"{s}/{m}" for s in hp.STATES for m in hp.MAPPINGS}
+        assert "**Step 4's signal**" in out.getvalue() and "the prediction (step 0" in out.getvalue()
         os.remove(os.path.join(rd, "pairs.json"))
         os.remove(os.path.join(rd, "ckpt_latest.pt"))
         try:

@@ -165,9 +165,9 @@ def fresh_favorite(width: int, seed: int) -> dict:
     return {k: sd[k] for k in RESET_PARAMS}
 
 
-def convert(saved_heads: dict, saved_opt: dict, width: int, seed: int, cfg: dict, reset: bool, device) -> tuple:
-    """(SplitHintHeads, AdamW) from a pilot head set's saved heads and optimizer state: `empty` split by row with its
-    moments and step; reset: the favorite's tensors fresh (fresh_favorite), their state dropped, their own groups."""
+def state_by_name(saved_opt: dict, width: int, cfg: dict) -> dict:
+    """A pilot head set's saved AdamW state by parameter name, every tensor cloned, `empty` split by row into
+    empty_fav and empty_dis (each with the step)."""
     old = hp.HintHeads(width)
     old_names = group_names(old, hp.param_groups(old, cfg["weight_decay"]))
     st = saved_opt["state"]
@@ -183,6 +183,13 @@ def convert(saved_heads: dict, saved_opt: dict, width: int, seed: int, cfg: dict
         e = by_name.pop("empty")
         for j, nm in enumerate(("empty_fav", "empty_dis")):
             by_name[nm] = {k: (v[j:j + 1].clone() if k in ("exp_avg", "exp_avg_sq") else v.clone()) for k, v in e.items()}
+    return by_name
+
+
+def convert(saved_heads: dict, saved_opt: dict, width: int, seed: int, cfg: dict, reset: bool, device) -> tuple:
+    """(SplitHintHeads, AdamW) from a pilot head set's saved heads and optimizer state: `empty` split by row with its
+    moments and step; reset: the favorite's tensors fresh (fresh_favorite), their state dropped, their own groups."""
+    by_name = state_by_name(saved_opt, width, cfg)
     h = SplitHintHeads(width)
     sd = split_state(saved_heads)
     if reset:
@@ -281,7 +288,7 @@ def favorite_check(heads: hp.HintHeads, feats: list, v: str, table: torch.Tensor
             o1, hs = hp.headset_input(fe, v, "main", r, a)
             o2 = heads.merge(o1, hs)
             L.append(hp.collapse(heads.logits(o2, E), bt["nodes"]))
-            O.append(o2)
+            O.append(o2 if o2.dim() == 2 else o2[:, 0])                   # a head with a merge per slot: the favorite's
         lps.append(torch.stack(L, 1))
         o2s.append(torch.stack(O, 1))
         vis.append(fe["visited"])

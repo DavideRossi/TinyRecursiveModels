@@ -200,7 +200,8 @@ extrap/hint_pilot.py    the hintable walker's pilot: the frozen walker teacher-f
 extrap/hint_forest.py   the hintable walker, steps 2 and 3, the data: forests in stage C's prompt shape (160 edges, 8 listed leaves, branching 2–3, depth up to 3), 4 starts × 4 hint variants per prompt, the hint table, the eligible-set rule, the reference variants, the query mask (each query sees the prompt and itself), the pilot's trees in the walker's format
 extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker with an empty hint token, trained on the eligible-set loss plus the consistency term (--cons_weight) and the commitment term (--commit_weight, the entropy over the eligible set), or continued from another run (--resume_from); the gate (valid walks, eligible choices per fork, stability) on held-out forests and the pilot's trees, how probability splits among eligible children, step 3's retry with hand-supplied hints, the report: python -m looped_lm.extrap.hint_walker
 extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training; run at the end of each hint_walker job, or alone): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
-extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs; --restricted: the best fixed policies over {empty, A, A1} and {empty, A, A1, A2}, exactly, and the rule choosing step 4's walkers: python -m looped_lm.extrap.hint_pairs
+extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs; --restricted: the best fixed policies over {empty, A, A1} and {empty, A, A1, A2}, exactly, and the rule choosing step 4's walkers; --outcomes: each tree's path class under the 49 pairs (and 64 with an outside class); --signal: step 4's slopes and logit gradients for favoring A at step 0 and at the avoid-only state: python -m looped_lm.extrap.hint_pairs
+extrap/hint_merge.py    does the shared merge keep A from the favorite: the staged probes along the second merge (--stages; A and A1 per kind, the RMS per kind); TwinHintHeads (a merge per slot); the clone from the pilot's step 10,000 with the continue replica (--mode clone); the 2 x 2 of {shared, independent} merge x {original, balanced} mix from the pilot's step 0 (--mode fresh); the criterion, the readings, the report: python -m looped_lm.extrap.hint_merge
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -6876,6 +6877,149 @@ So the routing behind the probe split is this: one feedback head reads h₁, the
 on mismatched failures, and on matched ones it goes to null. A enters o″ only where the disfavorite
 avoids it. The oracle on s2 learned the same routing when it learned the match.
 
+## Hintable walker, step 1 revisited, 2: does the shared merge keep A from the favorite? (planned)
+
+The reference is `docs/Shared_merge_discussion.md` (draft 3); this section records its design, criteria,
+readings and predictions before any result. The pre-check found o″ carrying A on mismatched failures only
+(probe 0.90–0.94, against 0.14 on matched ones, chance 1/7), routed by the feedback head on h₁, which on
+matched failures attends to null. Favoring A pays where o″ lacks A (+1 on matches) and costs where it
+has it (−0.09 to −0.14). Two accounts of that absence:
+- **Sharing:** one merge serves both slots and its routing follows the disfavorite; a slot's score for a
+  name is bilinear in o″, so the routing by match has to happen in the merge. A merge of its own would let
+  the favorite route A where it pays.
+- **Sign:** a slot learns to score A-content only where A is in its input, and under the original mix the
+  gradient there is negative throughout (−⅓ at the start; later A is present only where it costs). An
+  independent merge doesn't remove this; the balanced mix removes the early cost (slope 0).
+
+Four pieces (`hint_merge.py`, sections 1–3; `hint_pairs.py`, section 4).
+
+**1. Staged probes** (`hint_merge --stages`; no training; the pilot's 2,000 score trees). Along the second
+merge: the record's entries h₁, h₂, h₃ (S0, probed separately), o′ (the residual into o″, the floor), each
+head's output f₁, f₂ and both together (S1), W_f [f₁; f₂] (S2), g ⊙ W_f [f₁; f₂] (S3), o″ raw (S4) and
+RMS-normalized (what the projections read). At each, the pilot's ridge probe for A and for A₁ on matched and
+on mismatched failures (the nearest of the tree's seven names; fit on even trees, scored on odd), with the
+stage's mean RMS per kind beside it: a head sending 0.002–0.012 of its attention to h₁ has an output near
+zero in which a probe can still find A's direction. At S4 also the match probe; each head's attention split
+by kind. **Read** on eleven head sets: the uniform C1 main head sets at step 10,000 and both C1 arms at step
+20,000 (three seeds), and the oracle on s2 at step 20,000 (both arms); the other head sets are computed and
+kept in `stages.json`, not read. **Reads** means ≥ 0.8 (≥ 0.9 at S0), **at chance** ≤ 0.2. A probe at chance
+is evidence that a slot can't name A, not proof: a slot's score is linear in its RMS-normalized o″, the
+probe regresses raw o″ onto the names' embeddings, similar function classes but not the same.
+
+**2. The clone** (`hint_merge --mode clone`, `blrMc_s{0,1,2}`). From the uniform pilot's C1 main head set at
+step 10,000: every parameter of the second merge (u, the record's norm, both heads' W_q, W_k, W_v, the null
+keys, the gate, W_f) is copied into two merges, the favorite reading o″ from one and the disfavorite from the
+other; each copy gets its own clone of the saved AdamW state (moments and step); the projections and their
+state as saved, `empty` split by row as in the pre-check. At the restart the head computes what the saved
+head did. Weight decay follows the pilot's rule on the parameter's name without its copy prefix (u, the null
+keys, the empty vectors and 1-D tensors undecayed). Training: 10,000 steps with the pre-check's batches,
+objective and learning rate; clipping per head set over all its parameters, the fraction of steps clipped
+reported. A replica of the pre-check's continue arm trains in the same job, so the comparison is paired
+within the job.
+
+**3. Fresh training from the pilot's step 0** (`hint_merge --mode fresh`, `blrMf_s{0,1,2}`): a 2 × 2 of
+{shared, independent} merge × {original, balanced} mix, one job per seed with four head sets, shared +
+original the pilot's replica. Every cell starts from the pilot's own step-0 head set for that seed
+(`torch.manual_seed(seed)`, a HintHeads on the CPU, W_f scaled on the step-0 batch with C1 main's input);
+the independent cells copy that merge, after the scaling, into both. The balanced mix: loss weights 3/2 per
+matched failure and 3/4 per mismatched one, divided by the number of visited failures as the pilot's loss
+(the two kinds' total weights equal and the mean weight 1 in expectation; a batch's share of matches
+varies). At the start, favoring A and avoiding A then have slope 0, favoring A₁ −½, avoiding A₁ +½.
+Everything else as in the pilot: the stream from step 0, 10,000 steps, the uniform walker, C1 main.
+
+**Logged in 2 and 3:** on the pilot's 1,000 check trees, at the start, after 100 steps and every 500, the
+scores, check 1's quantities (p_A per kind among them) and the fraction of steps clipped; at the start and
+every 1,000 steps, the staged probes and the attention split of each merge (a twin's two copies; a shared
+head). On the score trees at the end: the scores with the criterion, held-out types, check 1, the staged
+probes and the attention of each merge, and how often the favorite names A on mismatched failures.
+
+**The criterion** (2 and 3): the pre-check's three conditions, the retry's success on matched failures ≥ 0.75,
+on mismatched failures ≥ the pilot's C1 value − 0.03 (**0.442 / 0.438 / 0.450**), disabling the favorite
+lowering overall success by ≥ 0.05; a head set passes if at least 2 of 3 seeds meet all three.
+
+**Readings, the clone:** by the criterion only a pass is diagnostic, and it counts for sharing. A failure is
+read through the trajectories, on the final weights' o″ (score trees): the **sign signature** is the
+favorite's copy below 0.5 on A on mismatched failures with the disfavorite's copy ≥ 0.8; the **sharing
+signature** is the favorite's copy above 0.2 on A on matched failures.
+
+**Readings, the 2 × 2** (made on the three new cells; pass or fail by the criterion; the clone column says
+only what each account allows):
+
+| Account | Independent, original | Shared, balanced | Independent, balanced | Clone |
+|---|---|---|---|---|
+| Sharing alone | Pass | Fail | Pass | Pass or fail |
+| The early push of the mix alone | Fail | Pass | Pass | Fail |
+| Sign: sharing and the mix together | Fail | Fail | Pass | Fail |
+| Something else | Fail | Fail | Fail | Fail |
+
+Any other pattern is recorded and examined before it is read.
+
+**4. Step 4's signal** (`hint_pairs --outcomes` on the six learned walkers, GPU; `hint_pairs --signal`, CPU).
+The 49-pair path class of each tree's retry is saved (each tree's 4 matched failures accept keep, its 8
+mismatched ones revise). At two head states, per failure, check 1's slope (R ≥ 10⁻⁶) and logit gradient
+for favoring A, p_A (R_A/R − 1), in float64 whenever R > 0 (it lies between −p_A and 1 − p_A); failures with
+R = 0 counted:
+- **step 0:** both slots uniform over the 2,049 entries;
+- **the avoid-only state:** the disfavorite on A₁ with 0.84 on matches and on A with 0.87 on mismatches
+  (the means of check 1's three C1 seeds), the favorite on A at 1/2049, the rest on empty.
+
+Under the harness mapping (a name that is never a child counts as empty), as step 4 trains; the reading uses
+it. A variant, reported and not read, adds an outside class (one name absent from the prompt per tree; 64
+pairs), which takes the empty class's mass but for the empty entry and X (2 of 2,043). Matched failures by
+class: stable ((∅, A₁) and (A, A₁) keep), rescue ((∅, A₁) fails, (A, A₁) keeps), neither, other; mismatched
+ones: blocked ((∅, A) revises, (A, A) doesn't), unblocked, neither; the fraction whose empty-hint retry
+succeeds. The same means with the uniform walker's table at the same states, for scale (matched: 4.9·10⁻⁴
+at both). Read on step 4's walkers, long s0 and long s1; the other four are reported, not read.
+
+**Checks, not predictions:**
+- the replicas reproduce their controls: the continue replica the pre-check's continue arm (`blrF_s*`), the
+  pilot replica the pilot's result.json, overall within 0.005 (GPU numerics between jobs);
+- at the avoid-only state, step 4's matched mean is at least the rescue fraction minus terms of order p_A, and
+  the recorded pairs bound that fraction by keep(A, A₁) − keep(∅, A₁): 2.3% on long s0, 4.2% on long s1, so
+  ≥ 47 times the uniform walker's.
+
+**Predictions,** set before results:
+- **1, in all eleven head sets read:** A reads on both kinds at S0 (h₁, ≥ 0.9); A on matched failures is at
+  chance (≤ 0.2) at S1 in the output of the head that reads h₂ (the head not on h₁) and stays there (S2, S3,
+  S4 raw and normalized); A on mismatched failures reads at every stage (≥ 0.8 at [f₁; f₂], S2, S3, S4 raw and
+  normalized); A₁ on matched failures reads at every stage (≥ 0.9 on h₃; ≥ 0.8 at [f₁; f₂], S2, S3, S4 raw and
+  normalized).
+- **2:** the clone fails the criterion.
+- **3:** the sign row, with low to moderate confidence: independent + balanced passes, independent + original
+  and shared + balanced fail. Its signature, in at least 2 of 3 seeds: at step 5,000, A in the favorite's
+  o″ at chance (≤ 0.2) on both kinds under independent + original, and still reading ≥ 0.5 on both kinds
+  under independent + balanced; at the end, independent + balanced's favorite names A on at least half of
+  the mismatched failures (it favors A everywhere, not only on matches).
+- **4:** at step 0, on long s0 and long s1, the mean logit gradient on matched failures is at least 10 times
+  the uniform walker's at step 0, under the harness mapping.
+
+**Commands** (the benches first; sections 1 and 4 need no training; the six jobs are independent):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrM_bench_clone --time=00:15:00 slurm/extrap.sbatch hint_merge \
+    --mode clone --source checkpoints/extrap/blrH_uniform_s0 --bench_steps 200
+sbatch -p "${PART:-l40s}" -J extrap_blrM_bench_fresh --time=00:15:00 slurm/extrap.sbatch hint_merge \
+    --mode fresh --source checkpoints/extrap/blrH_uniform_s0 --bench_steps 200
+sbatch -p "${PART:-l40s}" -J extrap_blrM_stages --time=00:20:00 slurm/extrap.sbatch hint_merge \
+    --stages checkpoints/extrap/blrF_s0 checkpoints/extrap/blrF_s1 checkpoints/extrap/blrF_s2
+sbatch -p "${PART:-l40s}" -J extrap_blrW_outcomes --time=00:20:00 slurm/extrap.sbatch hint_pairs \
+    --outcomes checkpoints/extrap/blrW_s0 checkpoints/extrap/blrW_s1 checkpoints/extrap/blrW_s2 \
+    checkpoints/extrap/blrW_long_s0 checkpoints/extrap/blrW_long_s1 checkpoints/extrap/blrW_long_s2
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrMc_s$s --time=00:45:00 slurm/extrap.sbatch hint_merge \
+        --mode clone --source checkpoints/extrap/blrH_uniform_s$s --run_name blrMc_s$s
+    sbatch -p "${PART:-l40s}" -J extrap_blrMf_s$s --time=01:00:00 slurm/extrap.sbatch hint_merge \
+        --mode fresh --source checkpoints/extrap/blrH_uniform_s$s --run_name blrMf_s$s
+done
+# after the fetch (CPU)
+python -m looped_lm.extrap.hint_pairs --signal checkpoints/extrap/blrW_s? checkpoints/extrap/blrW_long_s?
+python -m looped_lm.extrap.hint_pairs --report checkpoints/extrap/blrW_s? checkpoints/extrap/blrW_long_s?
+python -m looped_lm.extrap.hint_merge --report checkpoints/extrap/blrF_s? checkpoints/extrap/blrMc_s? checkpoints/extrap/blrMf_s?
+```
+
+**Cost:** sections 1 and 4 about a minute each; the clone jobs about 15–20 minutes each (the pre-check's
+four head sets ran at 87–118 ms per step); the 2 × 2 jobs about 20–30 minutes each; about 2 GPU-hours in all.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -7524,3 +7668,16 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     attention check: the pooled attention equal to result.json's, the two kinds averaging back to it,
     the head on h₁ and the prediction as defined, a missing checkpoint refused) and compare on hand-set
     results.
+  - the shared merge: the clone computes the saved head's function (o″ per slot, both copies equal), the
+    copies' gradients sum to the shared merge's, each copy holds its own clone of the saved AdamW state
+    (step included, nothing shared), weight decay by the stripped name; independent merges from a step-0
+    head equal the shared head; the balanced loss (half per kind on a batch with a third matches, mean
+    weight 1; the original as the pilot's); the stages (S4 = o′ + S3 = the merge's o″; the probe per kind
+    equal to the pre-check's split; an A planted in one kind read there only); section 1's predictions on
+    hand reports; tiny runs: the clone's replica equal to the pre-check's continue arm, the fresh replica
+    equal to the pilot trained from step 0, the four cells equal at step 0, resume equal to an uninterrupted
+    run, section 1's S4 split equal to check 1's, refusals, the report; the readings and signatures on
+    hand-set results. Step 4's signal on hand tables: a rescue at the avoid-only state 1 − p_A, a stable
+    failure 0, the uniform walker's matched p_A (R_A/R − 1), a mismatched flip, a step-0 table by hand, the
+    logit gradient against autograd over 2,049 entries, R = 0 counted, the classes; on a tiny run, the
+    outcomes reproducing the 49 pairs' rates, the 64-pair variant holding them, the signal and its report.
