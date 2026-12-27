@@ -6934,6 +6934,49 @@ def test_hint_learned_parts():
     assert c["avoid-only"]["keep"] == 2 / 5 and c["favor A2, avoid A1; avoid A"]["keep"] == 1 / 5
     assert c["best over {empty, A, A1}, the favorite not A"]["match"] == "favor empty, avoid A1"
     assert abs(c["no_match_bound"]["keep_plus_revise"] - 4 / 5) < 1e-12 and c["no_match_bound"]["pair"] == "favor empty, avoid A" and c["first_valid"] == 4 / 5
+    # the diagnostic on a hand head: the favorite's A1 entry the largest single entry (3 against 0 for the 2,043 others),
+    # its class mass on empty; the disfavorite on A1; the walker keeps under (empty, A1) only
+    N = 2
+    nodes = FIRST_NODE + torch.arange(6)[None].expand(N, 6)
+
+    class Hand:
+        training = False
+
+        def eval(self):
+            pass
+
+        def train(self, was):
+            pass
+
+        def merge(self, o1, hs):
+            return o1
+
+        def logits(self, x, E):
+            lg = torch.zeros(len(x), 2, NODE_POOL + 1)
+            lg[:, 0, 2] = 3.0
+            lg[:, 1, 2] = 10.0
+            return lg
+    t7 = torch.zeros(N, 7, 7, 4)
+    t7[:, hd.EMPTY, hd.A1, hd.A2 - hd.A1] = 1
+    t7[:, hd.EMPTY, hd.A, hd.B1 - hd.A1] = 1
+    keys = {"o1": {("oracle", r): torch.zeros(N, 1) for r in (0, 1)}, "rec": {a: None for a in (0, 1)},
+            "visited": torch.ones(N, dtype=torch.bool)}
+    dg = hl.diag_headset(Hand(), [({"x": torch.full((N,), FIRST_NODE + 7), "nodes": nodes, "table7": t7}, keys)],
+                         "oracle", None, 0)
+    f = dg["favorite_matched"]
+    pa1 = math.exp(3) / (math.exp(3) + NODE_POOL)
+    assert abs(f["p"]["A1"] - pa1) < 1e-6 and abs(f["p"]["empty"] - (1 - 5 / (math.exp(3) + NODE_POOL) - pa1)) < 1e-6
+    assert f["entry_argmax"]["A1"] == 1.0 and f["class_argmax"]["empty"] == 1.0 and f["p_A1_above_half"] == 0.0
+    assert f["entry_A1"]["class_argmax_empty"] == 1.0
+    assert abs(f["entry_A1"]["top_never_child"] - 1 / (math.exp(3) + NODE_POOL)) < 1e-6
+    assert dg["entries"]["match"] == 0.0 and dg["classes"]["match"] == 1.0 and dg["fav_off_entries"]["match"] == 1.0
+    assert dg["entries"]["matched_groups_all"] == 0.0 and dg["classes"]["matched_groups_all"] == 0.0  # mismatches fail
+    assert abs(dg["expected"]["match"] - f["p"]["empty"] * math.exp(10) / (math.exp(10) + NODE_POOL)) < 1e-6
+    assert dg["objective"]["mismatch"] is not None and dg["objective"]["match"] < 0
+    r = hl.diag_reading(dg)
+    assert r == {"mass_on_empty": True, "A1_by_entries_only": True, "holds": True}
+    dg["favorite_matched"]["p"].update(A1=0.6, empty=0.4)
+    assert hl.diag_reading(dg) == {"mass_on_empty": False, "A1_by_entries_only": True, "holds": False}
 
 
 def test_hint_learned_runs():
@@ -6991,6 +7034,9 @@ def test_hint_learned_runs():
             assert hl.train(hl.LearnedConfig(run_name="cut", **kw), stop_after=2) == {"interrupted_at": 2}
             again = hl.train(hl.LearnedConfig(run_name="cut", **kw))
             bench = hl.train(hl.LearnedConfig(bench_steps=2, **{**kw, "pool": ""}))
+            dg = hl.diagnose(os.path.join(d, "r0"), "cpu")
+            assert hl.diagnose(os.path.join(d, "r0"), "cpu") == json.loads(json.dumps(dg))   # read from diag.json
+            hl.main(["--diagnose", os.path.join(d, "r0"), "--device", "cpu"])
         assert set(r0["score"]) == set(r0["score_unmapped"]) == set(r0["held_out"]) == set(hl.NAMES)
         assert [c["step"] for c in r0["checks"]] == [0, 1, 2, 4] and [c["step"] for c in r0["probe_checks"]] == [0, 2, 4]
         assert r0["head_seed"] == 0 and r1["head_seed"] == 100 and r0["reuse"] == 1.0 and r0["pool_size"] == 32
@@ -7011,6 +7057,17 @@ def test_hint_learned_runs():
         assert conf["device"] == "cpu" and conf["head_seed"] == 0 and len(conf["wf_scale"]) == 10
         assert conf["pool"]["reuse"] == 1.0
         assert {"step_ms", "tables_ms", "device"} <= set(bench)
+        # the diagnostic: the entries' decode reproduces the run's scores; the class probabilities and shares sum to one
+        assert set(dg["headsets"]) == set(hl.READ) and dg["step"] == 4 and "The reading" in out.getvalue()
+        for k, x in dg["headsets"].items():
+            s = r0["score"][k]
+            assert abs(x["vs_result"]["overall_all"]) < 1e-9 and abs(x["vs_result"]["matched_groups_all"]) < 1e-9
+            assert abs(x["expected"]["overall"] - s["expected"]["mean"]) < 1e-6
+            assert abs(x["fav_off_entries"]["overall_all"] - s["fav_off"]["mean"]) < 1e-6
+            f = x["favorite_matched"]
+            assert all(abs(sum(f[q].values()) - 1) < 1e-6 for q in ("p", "entry_argmax", "class_argmax"))
+            assert abs(f["entry_argmax"]["A1"] - s["names"]["favorite"]["A1"]["match"]) < 1e-9
+            assert set(x["reading"]) == {"mass_on_empty", "A1_by_entries_only", "holds"}
         # refusals
         for bad in (dict(mode="greedy"), dict(hint_walker=""), dict(pool=""), dict(replicate=3), dict(steps=5),
                     dict(probe_interval=3), dict(first_check=2), dict(score_seed=hl.EVAL_SEED)):

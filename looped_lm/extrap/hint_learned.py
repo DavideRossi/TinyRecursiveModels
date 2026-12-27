@@ -11,6 +11,8 @@ criterion and the predictions).
                                                                    (the retry tables and the step time; nothing written)
     python -m looped_lm.extrap.hint_learned --ceilings checkpoints/extrap/blrW_long_s0 [...]   (CPU; pairs_outcomes.json)
     python -m looped_lm.extrap.hint_learned --report RUN_DIR [RUN_DIR ...]
+    python -m looped_lm.extrap.hint_learned --diagnose RUN_DIR [RUN_DIR ...]
+                       (the diagnostic on the final weights, diag.json per run; printed from diag.json when present)
 
 The pilot's head (hint_pilot: the stage A walker and C1's merge frozen, the second merge and the two projections
 trained; the pilot's 8 head sets, {oracle, c1} x {main, req_off, obs_off, both_off}; its schedule, AdamW, clipping), with
@@ -1049,9 +1051,159 @@ def report(dirs: list) -> dict:
     return c
 
 
+# ---------------------------------------------------------------- the diagnostic on the saved weights
+
+DIAG_EMPTY_ABOVE, DIAG_CLASS_EMPTY_ABOVE = 0.5, 0.5
+
+
+@torch.no_grad()
+def diag_headset(h, feats: list, v: str, E: torch.Tensor, n_invalid: int) -> dict:
+    """One mapped main head set on the score trees (README, step 4, "The diagnostic"): on matched failures the
+    favorite's mean class probabilities (empty: the never-child names, X among them, and the empty entry), the share
+    with p(A1) > 0.5, and where its argmax entry is A1 the class argmax and the largest single never-child entry; the
+    scores with each slot decoded over the 2,049 entries (as the run's) and over the 7 classes; the expected success
+    under the full softmax and the objective; the favorite off under both decodes."""
+    was = h.training
+    h.eval()
+    R = {k: [] for k in ("p", "ent", "cls", "top", "le", "lc", "foe", "foc", "exp", "J", "ok")}
+    vis = []
+    for bt, fe in feats:
+        rows = {k: [] for k in R}
+        ar = torch.arange(len(bt["x"]), device=bt["x"].device)
+        t7 = bt["table7"]
+        for r, a in hp.CONDS:
+            o1, hs = hp.headset_input(fe, v, "main", r, a)
+            lg, lp = class_lp(h, o1, hs, E, bt, False)
+            ent, _ = hp.hint_classes(lg, bt["nodes"])
+            cl = lp.argmax(-1)
+            pe = lg.float().softmax(-1)
+            kids = (bt["nodes"] - FIRST_NODE)[:, None].expand(-1, 2, -1)
+            rows["top"].append(pe.scatter(-1, kids, 0.0).amax(-1))
+            p = lp.exp()
+            rows["p"].append(p)
+            rows["ent"].append(ent)
+            rows["cls"].append(cl)
+            rows["le"].append(t7[ar, ent[:, 0], ent[:, 1]])
+            rows["lc"].append(t7[ar, cl[:, 0], cl[:, 1]])
+            rows["foe"].append(t7[ar, torch.zeros_like(ent[:, 0]), ent[:, 1]])
+            rows["foc"].append(t7[ar, torch.zeros_like(cl[:, 0]), cl[:, 1]])
+            rows["exp"].append(torch.einsum("bf,bd,bfdt->bt", p[:, 0], p[:, 1], t7))
+            J, ok = objective(lp, t7, hp.target_mask("main", torch.full((len(o1),), r == a, device=o1.device)))
+            rows["J"].append(J)
+            rows["ok"].append(ok)
+        for k, x in rows.items():
+            R[k].append(torch.stack(x, 1))
+        vis.append(fe["visited"])
+    h.train(was)
+    R = {k: torch.cat(x).cpu() for k, x in R.items()}
+    vis = torch.cat(vis).cpu().bool()
+    m = torch.tensor(hfv.MATCH)
+    pf = R["p"][vis][:, m, 0].double()                                                     # [N, 2, 7] the favorite
+    ent, cl = R["ent"][vis][:, m, 0], R["cls"][vis][:, m, 0]
+    a1 = ent == hd.A1
+    top = R["top"][vis][:, m, 0].double()
+    mean = lambda x: float(x.double().mean()) if x.numel() else None  # noqa: E731
+    out = {"favorite_matched": {
+        "p": {nm: mean(pf[..., i]) for i, nm in enumerate(hd.CLASSES)},
+        "p_A1_above_half": mean((pf[..., hd.A1] > 0.5).float()),
+        "entry_argmax": {nm: mean((ent == i).float()) for i, nm in enumerate(hd.CLASSES)},
+        "class_argmax": {nm: mean((cl == i).float()) for i, nm in enumerate(hd.CLASSES)},
+        "entry_A1": {"share": mean(a1.float()), "class_argmax_empty": mean((cl[a1] == hd.EMPTY).float()),
+                     "p_A1": mean(pf[..., hd.A1][a1]), "p_empty": mean(pf[..., hd.EMPTY][a1]),
+                     "top_never_child": mean(top[a1])}}}
+    for k, x in (("entries", "le"), ("classes", "lc"), ("fav_off_entries", "foe"), ("fav_off_classes", "foc")):
+        s = _score(R[x], vis, n_invalid)
+        out[k] = {"overall_all": s["overall_all"], "matched_groups_all": s["matched_groups_all"],
+                  "match": s["match"]["mean"], "mismatch": s["mismatch"]["mean"], "acceptable": s["acceptable"],
+                  "case": case(s)["case"]}
+    pt = hp.per_tree(R["exp"])
+    ok = R["ok"][vis]
+    out["expected"] = {k: float(pt[k][vis].double().mean()) for k in ("overall", "match", "mismatch")}
+    out["objective"] = {kind: mean(R["J"][vis][:, sel][ok[:, sel]]) for kind, sel in (("match", m), ("mismatch", ~m))}
+    return out
+
+
+def diag_reading(d: dict) -> dict:
+    """The reading (README, step 4, "The diagnostic") on one head set's diagnostic: the favorite's mass on matched
+    failures mostly on the empty class (> 0.5, and above A1's), and where A1 wins the argmax over entries the class
+    argmax is empty on most of them."""
+    f = d["favorite_matched"]
+    mass = f["p"]["empty"] > DIAG_EMPTY_ABOVE and f["p"]["empty"] > f["p"]["A1"]
+    ce = f["entry_A1"]["class_argmax_empty"]
+    entry = ce is not None and ce > DIAG_CLASS_EMPTY_ABOVE
+    return {"mass_on_empty": bool(mass), "A1_by_entries_only": bool(entry), "holds": bool(mass and entry)}
+
+
+def diagnose(run_dir: str, device: str = "cuda") -> dict:
+    """The diagnostic on a completed run's final weights (diag.json in the run directory; loaded if present)."""
+    path = os.path.join(run_dir, "diag.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    with open(os.path.join(run_dir, "config.json")) as f:
+        conf = json.load(f)
+    with open(os.path.join(run_dir, "result.json")) as f:
+        res = json.load(f)
+    cfg = LearnedConfig(**{**conf["hint_learned"], "device": device})
+    dev, gpu = device_of(cfg)
+    amp = dev.type == "cuda"
+    ck = torch.load(os.path.join(run_dir, "ckpt_latest.pt"), map_location=dev, weights_only=False)
+    if ck["step"] != res["end_step"]:
+        raise ValueError(f"{run_dir}: the checkpoint is at step {ck['step']}, the run ended at {res['end_step']}")
+    model, t, data, n, _ = load_walker(cfg.walker, dev, cfg.walker_step)
+    c1 = hp.load_c1(cfg.c1, model, cfg.walker, dev, cfg.c1_step)
+    wm, wn, wiso, _, _, _ = load_hint_walker(cfg.hint_walker, dev)
+    E = hp.name_embeddings(model)
+    tr = hd.episode_set(cfg.score_seed, cfg.score_trees, t["edges"], data.num_targets, "deterministic")
+    b, ninv, _ = labeled_set(wm, tr, wn, wiso, amp, cfg.walker_bs, dev)
+    feats = hp.features_of_set(model, c1, b, n, isolation(t), data.num_targets, amp, E, cfg.eval_bs, dev)
+    out = {"run": res["run"], "seed": res["seed"], "replicate": res["replicate"], "device": gpu, "step": ck["step"],
+           "headsets": {}}
+    for (v, a, un), nm in zip(HEADSETS, NAMES):
+        if nm not in READ:
+            continue
+        h = hp.HintHeads(model.config.width).to(dev)
+        h.load_state_dict(ck["heads"][nm])
+        d = diag_headset(h, feats, v, E, ninv)
+        s = res["score"][nm]
+        d["vs_result"] = {k: d["entries"][k] - s[k] for k in ("overall_all", "matched_groups_all")}
+        d["reading"] = diag_reading(d)
+        out["headsets"][nm] = d
+    with open(path, "w") as f:
+        json.dump(out, f, indent=1)
+    return out
+
+
+def print_diag(D: list) -> dict:
+    print("| run | head set | favorite on matched failures: p(empty) / p(A1) / p(A) | p(A1) > 0.5 | argmax entry A1: "
+          "share, class argmax empty, p(A1) / p(empty) / top never-child entry | entries: overall / matched groups | "
+          "classes: overall / matched groups | expected (softmax): overall / match / mismatch | objective J: match / "
+          "mismatch | favorite off, matched groups: entries / classes | vs result.json | reading |")
+    print("|" + "---|" * 12)
+    for x in sorted(D, key=lambda x: (x["seed"], x["replicate"])):
+        for nm, d in x["headsets"].items():
+            f, ea = d["favorite_matched"], d["favorite_matched"]["entry_A1"]
+            print(f"| s{x['seed']} r{x['replicate']} | {nm} | {_f(f['p']['empty'])} / {_f(f['p']['A1'])} / "
+                  f"{_f(f['p']['A'])} | {_f(f['p_A1_above_half'])} | {_f(ea['share'])}, {_f(ea['class_argmax_empty'])}, "
+                  f"{_f(ea['p_A1'])} / {_f(ea['p_empty'])} / {_f(ea['top_never_child'])} | "
+                  f"{_f(d['entries']['overall_all'])} / {_f(d['entries']['matched_groups_all'])} | "
+                  f"{_f(d['classes']['overall_all'])} / {_f(d['classes']['matched_groups_all'])} | "
+                  f"{_f(d['expected']['overall'])} / {_f(d['expected']['match'])} / {_f(d['expected']['mismatch'])} | "
+                  f"{_f(d['objective']['match'])} / {_f(d['objective']['mismatch'])} | "
+                  f"{_f(d['fav_off_entries']['matched_groups_all'])} / {_f(d['fav_off_classes']['matched_groups_all'])} | "
+                  f"{d['vs_result']['overall_all']:+.1e} / {d['vs_result']['matched_groups_all']:+.1e} | "
+                  f"{'holds' if d['reading']['holds'] else 'does not hold'} |")
+    hold = [d["reading"]["holds"] for x in D for d in x["headsets"].values()]
+    verdict = bool(hold) and all(hold)
+    print(f"\nThe reading (every run, oracle main and C1 main): {'confirmed' if verdict else 'not confirmed'} "
+          f"({sum(hold)} of {len(hold)} hold)")
+    return {"confirmed": verdict, "holds": sum(hold), "of": len(hold)}
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
+    p.add_argument("--diagnose", nargs="+", default=None)
     p.add_argument("--ceilings", nargs="+", default=None)
     for f in dataclasses.fields(LearnedConfig):
         if f.type in ("int", int):
@@ -1070,6 +1222,9 @@ def main(argv=None):
         return
     if a.ceilings:
         ceilings(a.ceilings)
+        return
+    if a.diagnose:
+        print_diag([diagnose(d, a.device) for d in a.diagnose])
         return
     cfg = LearnedConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(LearnedConfig)})
     if cfg.mode == "pool":

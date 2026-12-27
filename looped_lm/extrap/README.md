@@ -202,7 +202,7 @@ extrap/hint_walker.py   the hintable walker, steps 2 and 3: the stage A walker w
 extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no training; run at the end of each hint_walker job, or alone): stability binned by the reference variant's top share among eligible children, step 3's deterministic keep binned by the empty-hint walk's share at X, the fraction of flips below 0.7: python -m looped_lm.extrap.hint_margin
 extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs; --restricted: the best fixed policies over {empty, A, A1} and {empty, A, A1, A2}, exactly, and the rule choosing step 4's walkers; --outcomes: each tree's path class under the 49 pairs (and 64 with an outside class); --signal: step 4's slopes and logit gradients for favoring A at step 0 and at the avoid-only state: python -m looped_lm.extrap.hint_pairs
 extrap/hint_merge.py    does the shared merge keep A from the favorite: the staged probes along the second merge (--stages; A and A1 per kind, the RMS per kind); TwinHintHeads (a merge per slot); the clone from the pilot's step 10,000 with the continue replica (--mode clone); the 2 x 2 of {shared, independent} merge x {original, balanced} mix from the pilot's step 0 (--mode fresh); the criterion, the readings, the report: python -m looped_lm.extrap.hint_merge
-extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head: python -m looped_lm.extrap.hint_learned
+extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head; --diagnose: the favorite's class probabilities and the class-argmax decode on the final weights: python -m looped_lm.extrap.hint_learned
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -7162,7 +7162,7 @@ The re-decoded outcomes reproduce pairs.json's best fixed policy exactly on four
 - The checks: the continue replica held; the fresh replica failed on two seeds; the avoid-only signal held
   (≥ 47×).
 
-## Hintable walker, step 4: learned named hints with the learned walker (planned)
+## Hintable walker, step 4: learned named hints with the learned walker (the criterion fails on both seeds; predictions 1, 4, 5 met; the fork did not appear)
 
 `docs/Hintable_walker_proposal.md`, step 4, is the reference. This section records the design, the revision of the rule
 for step 4's walkers, the criterion and the predictions, before any result. Code: `hint_learned.py`.
@@ -7306,6 +7306,83 @@ python -m looped_lm.extrap.hint_learned --report checkpoints/extrap/blrL_s?_r?
 - Training: the pilot's 8 head sets took 22–23 minutes on L40S; 10 head sets, the probes and the final scoring make
   it about 35–45 minutes per job.
 - In all, about 5 GPU-hours.
+
+### Result (the criterion fails on both seeds; predictions 1, 4, 5 met; the fork did not appear)
+
+The first submissions: five jobs (the bench, pool s1 and four training jobs) landed on an H100 NVL node of the l40s
+partition and were refused at startup; resubmitted, all ran on L40S. The bench never ran. The pools took 11.1 and
+11.3 minutes (about 25,500 and 25,150 walker queries per second; first walks valid 0.9975 and 0.9961), the training
+jobs 28–31.5 minutes. Output of `hint_learned --report`, as produced.
+
+**The criterion fails for oracle main and C1 main on both walker seeds** (prediction 6 missed). The score trees,
+an invalid first walk counted as a failure; overall / matched groups (≥ 0.70 / ≥ 0.90). The unassisted head sets
+are reported, not read:
+
+| seed | replicate | oracle main | C1 main | oracle unassisted | C1 unassisted |
+|---|---|---|---|---|---|
+| s0 | r0 | 0.729 / 0.896 | 0.714 / 0.797 | 0.732 / 0.909 | 0.717 / 0.804 |
+| s0 | r1 | 0.729 / 0.896 | 0.714 / 0.791 | 0.734 / 0.918 | 0.717 / 0.804 |
+| s0 | r2 | 0.729 / 0.899 | 0.713 / 0.781 | 0.732 / 0.910 | 0.717 / 0.807 |
+| s1 | r0 | 0.715 / 0.844 | 0.702 / 0.770 | 0.724 / 0.884 | 0.713 / 0.803 |
+| s1 | r1 | 0.714 / 0.840 | 0.703 / 0.778 | 0.726 / 0.893 | 0.711 / 0.793 |
+| s1 | r2 | 0.714 / 0.843 | 0.698 / 0.737 | 0.727 / 0.8999 | 0.713 / 0.805 |
+
+Oracle main on s0 misses the matched-group line by 0.001–0.004 in every replicate; the perfect head's ceiling is
+0.9915 / 0.9850. **The fork did not appear:** the replicates of a walker are within about 0.01 of each other on
+every line, and every main head set left the plateau.
+
+**Predictions:**
+1. **Met.** Every main head set left the no-match plateau at the first check after step 100: step 500, or 1,000
+   (C1 main on s0 r2, s1 r0 and s1 r1).
+2. **Missed by its rule, on one of its three parts.** A in o″ on matched failures went above 0.2 at 1–6 of the 9
+   probes from step 2,000, peaking at 0.202–0.258 (mismatched 0.95–0.99). The other two parts held: the favorite
+   named A on 0.1–1.1% of matched failures, and the h₁ head's RMS ratio was 0.028–0.076.
+3. **Met on s0, missed on s1.** In all 12 trajectories the favorite's p_A × 2049 on matched failures rises by step
+   1,000 (to 1.73–2.46), keeps rising to a peak at steps 1,500–2,500 (one at 8,500), then falls. On s1 it ends
+   (1.96–2.79) above its maximum up to step 1,000. p_A stays about 0.001 throughout.
+4. **Met.** Disabling the favorite doesn't lower C1 main's overall; it raises it in every run, by 0.002–0.013
+   (oracle main by 0.003–0.012; the trees with a valid first walk).
+5. **Met**, by majority on each seed (s1 r2's C1 main at 0.698 overall).
+7. **The controls half met** (0.491–0.498). **The held-out half missed:** held-out types score 0.011–0.020 below
+   trained ones; s1 r0's oracle main at −0.02005 against 0.02.
+8. Without the mapping: within 0.004 overall of the mapped scores, matched groups within 0.011.
+
+A₂ (no prediction): the favorite names it on 0.7–1.4% of matched failures.
+
+**What the favorite names on matched failures** (the class of its argmax entry; the score trees). In the main head
+sets, A₁, the name the disfavorite avoids, on 72.5–81.3% (empty 16.9–26.5%); in the unassisted ones, empty on 97–100%. The
+walker's outcome tables (score trees, avoiding A₁) rank the favorites: A₁ keeps 0.955 / 0.902 (s0 / s1), empty
+0.973 / 0.953, A 0.9975 / 0.996. The main heads' modal favorite is worse than naming nothing, as prediction 4's
+signs show.
+
+### The diagnostic on the saved weights (planned; reported, not read: the criterion's verdict stands)
+
+`hint_learned --diagnose`, on each run's final weights and the score trees, for oracle main and C1 main (diag.json
+in the run directory):
+- on matched failures, the favorite's mean probability on A₁, on A and on the empty class (under the mapping: the
+  never-child names, X among them, and the empty entry), and the share where p(A₁) > 0.5; where its argmax entry is
+  A₁, the share whose class argmax is empty, p(A₁), p(empty) and the largest single never-child entry;
+- the scores with each slot decoded as the argmax over the seven classes instead of over the 2,049 entries; the
+  expected success under the full softmax (the objective's quantity) per kind, and the objective J per kind;
+- matched groups with the favorite disabled, under both decodes.
+
+The entries' decode recomputes the run's scores; the difference from result.json is reported.
+
+**The reading to check:** the favorite's mass is mostly on the empty class, and A₁ wins the argmax over entries only
+because it beats each single never-child name; the objective, which works on classes, barely sees it. Set before
+the result, per run and read head set, the reading holds if, on matched failures, the favorite's mean probability on
+the empty class is > 0.5 and above its mean on A₁, and where the argmax entry is A₁ the class argmax is empty on more
+than half of them. It is confirmed if it holds in all 12 (6 runs × 2 head sets).
+
+Commands (L40S, as the runs; the job refuses another GPU):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrL_diag --time=00:30:00 slurm/extrap.sbatch hint_learned \
+    --diagnose checkpoints/extrap/blrL_s0_r0 checkpoints/extrap/blrL_s0_r1 checkpoints/extrap/blrL_s0_r2 \
+    checkpoints/extrap/blrL_s1_r0 checkpoints/extrap/blrL_s1_r1 checkpoints/extrap/blrL_s1_r2
+# after the fetch (CPU; printed from diag.json)
+python -m looped_lm.extrap.hint_learned --diagnose checkpoints/extrap/blrL_s?_r?
+```
 
 ## Open directions
 
@@ -7975,11 +8052,14 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       2,049 × 2,049 entries, with the mapping and with the outside class; a failure no pair rescues is out of the
       loss with finite gradients; check 1's quantities with per-tree tables equal those with one table; the pool's
       permutation covers every index once per epoch, by the head seed; the relabeling; the scores with invalid first
-      walks and the plateau's flag; the ceilings and the no-match bound on hand codes.
+      walks and the plateau's flag; the ceilings and the no-match bound on hand codes; the diagnostic on a hand head
+      (A₁ the largest single entry, the empty class holding the mass: the probabilities, the two decodes, the
+      expected success, the favorite off, the reading).
     - tiny runs with the oracle walker: the pool's trees are the stream's and its codes the live tables'; the score
       trees' tables equal `hint_pairs --outcomes`; two replicates (different heads); checks, probes with A₂, the
       scores, the run without the mapping equal to the mapping's (the oracle ignores non-children), held-out types; an
       interrupted run resumed equals an uninterrupted one; the bench; refusals (a GPU other than the required one, a
-      pool for another seed); the report.
+      pool for another seed); the report; the diagnostic (the entries' decode reproduces the run's scores, the expected
+      success and the favorite off; the probabilities and shares sum to one; read back from diag.json).
     - the criterion by the revised rule and the predictions on hand-set results (2 of 3 replicates; a replicate that
       never left the plateau out of predictions 2–4).
