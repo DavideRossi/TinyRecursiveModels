@@ -7810,7 +7810,7 @@ named conditionally on the match. The favorite's objective is nearly flat in A, 
 
 **This closes the hintable walker's learned-walker line; nothing else is run.**
 
-## Hintable walker, step 1 revisited, 3: the uniform walker's objective over its defaults
+## Hintable walker, step 1 revisited, 3: the uniform walker's objective over its defaults (learned in 3 of 4 new-objective cells, 0 of 4 old; predictions 1, 3, 5 met, 2 and 4 missed)
 
 The reference is `docs/Uniform_walker_objective_proposal.md` (draft 3). This section records the design, the
 decisions, the criterion and the predictions before any result. Code: `hint_assign.py`;
@@ -7933,14 +7933,100 @@ PART=l40s
 sbatch -p "${PART:-l40s}" -J extrap_blrU_bench --time=00:20:00 slurm/extrap.sbatch hint_assign \
     --source checkpoints/extrap/blrH_uniform_s0 --bench_steps 200
 for s in 0 1 2; do
-    sbatch -p "${PART:-l40s}" -J extrap_blrU_s$s --time=02:00:00 slurm/extrap.sbatch hint_assign \
+    sbatch -p "${PART:-l40s}" -J extrap_blrU_s$s --time=01:00:00 slurm/extrap.sbatch hint_assign \
         --source checkpoints/extrap/blrH_uniform_s$s --run_name blrU_s$s
 done
 python -m looped_lm.extrap.hint_assign --report checkpoints/extrap/blrU_s?
 ```
 
-**Cost:** the pilot's 8 shared head sets took 22–23 minutes per job on L40S; 14 head sets, ten of them with two
-merges, plus the checks and probes, about 45–70 minutes per job; about 3–4 GPU-hours in all.
+**Cost:** the bench on s0 (L40S): median step 172.4 ms, a check 0.8 s, a probe round 7.8 s; the job (10,000
+steps, 22 checks, 6 probe rounds, the score) about 30 minutes, the frozen features not counted; the limit 1 hour.
+About 1.5 GPU-hours in all.
+
+### Result (learned in 3 of 4 new-objective cells, 0 of 4 old; predictions 1, 3, 5 met, 2 and 4 missed)
+
+Three jobs on L40S (the device recorded in each run). Output of `hint_assign --report`, as produced; the table below
+is from the three result.json files.
+
+**The criterion** (expected overall ≥ 0.70 and the favorite-off drop ≥ 0.05 in the same seed, 2 of 3 seeds):
+- **learned** in 3 of the 4 new-objective cells: oracle shared, oracle independent, C1 independent (3 of 3 seeds each);
+- **C1 shared, new objective: not learned.** Overall 0.688–0.699, short of 0.70 by 0.001–0.012; the favorite-off
+  drop 0.092–0.098, clearing its bar in all three seeds;
+- **none of the 4 old-objective cells** learned it (0 of 3 each).
+
+| head set | seed | expected overall | favorite-off drop | retries: match / mismatch | favorite on A: match / mismatch | disfavorite: A₁ match / A mismatch | J old / new | clipped |
+|---|---|---|---|---|---|---|---|---|
+| oracle main shared new | s0 | 0.734 | 0.117 | 0.949 / 0.493 | 0.986 / 0.026 | 0.94 / 0.98 | -0.41 / -0.43 | 0.80 |
+| oracle main shared new | s1 | 0.734 | 0.117 | 0.948 / 0.494 | 0.984 / 0.022 | 0.93 / 0.98 | -0.41 / -0.43 | 0.83 |
+| oracle main shared new | s2 | 0.732 | 0.116 | 0.949 / 0.489 | 0.978 / 0.063 | 0.93 / 0.96 | -0.41 / -0.44 | 0.85 |
+| oracle main independent new | s0 | 0.740 | 0.120 | 0.969 / 0.495 | 0.990 / 0.499 | 0.96 / 0.99 | -0.38 / -0.40 | 0.58 |
+| oracle main independent new | s1 | 0.739 | 0.120 | 0.967 / 0.495 | 0.993 / 0.628 | 0.96 / 0.99 | -0.39 / -0.41 | 0.58 |
+| oracle main independent new | s2 | 0.736 | 0.118 | 0.960 / 0.493 | 0.987 / 0.508 | 0.95 / 0.98 | -0.39 / -0.42 | 0.62 |
+| c1 main shared new | s0 | 0.699 | 0.098 | 0.860 / 0.467 | 0.935 / 0.170 | 0.83 / 0.91 | -0.53 / -0.63 | 0.97 |
+| c1 main shared new | s1 | 0.688 | 0.092 | 0.816 / 0.468 | 0.927 / 0.262 | 0.78 / 0.92 | -0.60 / -0.71 | 0.97 |
+| c1 main shared new | s2 | 0.693 | 0.095 | 0.851 / 0.460 | 0.913 / 0.219 | 0.82 / 0.89 | -0.56 / -0.68 | 0.98 |
+| c1 main independent new | s0 | 0.719 | 0.110 | 0.922 / 0.478 | 0.959 / 0.338 | 0.91 / 0.94 | -0.46 / -0.54 | 0.88 |
+| c1 main independent new | s1 | 0.718 | 0.107 | 0.906 / 0.483 | 0.944 / 0.491 | 0.90 / 0.96 | -0.47 / -0.54 | 0.89 |
+| c1 main independent new | s2 | 0.714 | 0.107 | 0.905 / 0.475 | 0.941 / 0.341 | 0.89 / 0.93 | -0.46 / -0.56 | 0.91 |
+| oracle main shared old | s0 | 0.495 | 0.000 | 0.477 / 0.251 | 0.000 / 0.000 | 0.92 / 0.00 | -1.08 / -5.63 | 0.02 |
+| oracle main shared old | s1 | 0.495 | 0.000 | 0.478 / 0.250 | 0.000 / 0.000 | 0.93 / 0.00 | -1.08 / -5.14 | 0.02 |
+| oracle main shared old | s2 | 0.495 | 0.000 | 0.479 / 0.250 | 0.000 / 0.000 | 0.92 / 0.00 | -1.07 / -5.08 | 0.02 |
+| oracle main independent old | s0 | 0.495 | 0.000 | 0.478 / 0.250 | 0.000 / 0.000 | 0.92 / 0.00 | -1.07 / -5.58 | 0.02 |
+| oracle main independent old | s1 | 0.493 | 0.000 | 0.471 / 0.251 | 0.000 / 0.000 | 0.90 / 0.00 | -1.09 / -5.75 | 0.03 |
+| oracle main independent old | s2 | 0.494 | 0.000 | 0.476 / 0.251 | 0.000 / 0.000 | 0.92 / 0.00 | -1.08 / -5.32 | 0.01 |
+| c1 main shared old | s0 | 0.596 | 0.000 | 0.454 / 0.465 | 0.001 / 0.001 | 0.83 / 0.86 | -0.82 / -3.25 | 0.19 |
+| c1 main shared old | s1 | 0.595 | 0.000 | 0.453 / 0.463 | 0.003 / 0.001 | 0.83 / 0.85 | -0.83 / -3.27 | 0.21 |
+| c1 main shared old | s2 | 0.601 | -0.000 | 0.457 / 0.474 | 0.000 / 0.000 | 0.85 / 0.90 | -0.82 / -3.07 | 0.20 |
+| c1 main independent old | s0 | 0.495 | 0.000 | 0.478 / 0.250 | 0.000 / 0.000 | 0.93 / 0.00 | -1.08 / -6.23 | 0.02 |
+| c1 main independent old | s1 | 0.600 | 0.001 | 0.451 / 0.475 | 0.006 / 0.006 | 0.82 / 0.90 | -0.83 / -2.82 | 0.20 |
+| c1 main independent old | s2 | 0.619 | 0.019 | 0.534 / 0.472 | 0.183 / 0.170 | 0.84 / 0.90 | -0.76 / -2.02 | 0.19 |
+
+The masses are mean class probabilities under the full softmax; the clipped column is the fraction of steps on which
+the clip at 1.0 bound.
+
+**Predictions:**
+1. **Met, exactly.** The shared old cells reproduce the pilot: +0.0000 on the argmax overall and on the expected
+   overall, both sources, all three seeds.
+2. **Missed, on C1 shared.** The favorite is learned in oracle shared, oracle independent and C1 independent; C1
+   shared misses the overall line as above.
+3. **Met.** Every new main head set learns the match, 12 of 12: matched retries 0.816–0.969, mismatched 0.460–0.495;
+   the 2 × 2's form holds in all 12 (A in the disfavorite's or the shared o″ at S4 on mismatched failures
+   0.975–0.999).
+4. **Missed.** On the 9 head sets meeting the per-seed condition, the favorite's mass on A on matched / mismatched
+   failures: oracle shared 0.978–0.986 / 0.022–0.063, oracle independent 0.987–0.993 / 0.499–0.628, C1 independent
+   0.941–0.959 / 0.338–0.491. None within 0.1.
+5. **Met.** The old-objective cells: 0 of 3 in each.
+
+**Correction, recorded as such: prediction 4 predicted a value for a quantity the objective barely constrains.** On
+a mismatch with the disfavorite on A, the favorite on A and the favorite on empty give the same result (R_i = 0.5) in
+all eight assignments: avoidance wins the collision. The learned disfavorite puts 0.89–0.99 on A on mismatched
+failures, so the favorite's mass on A there is nearly free. Its miss says little about conditioning.
+
+**The controls' check holds:** expected overall 0.497–0.500 in all 18.
+
+**Decision 1:** no favorite learned on A₂ (its mass on A₂ on matched failures 0.00 in every main head set).
+
+**The readings, per source, by the rule recorded beforehand:**
+- **oracle: learned with both merges.** The missing incentive along the way was the block, and sharing blocked only
+  weak signals.
+- **C1: learned only with independent merges.** Sharing still matters with a strong signal. This rests on a gap of
+  at most 0.012 on the overall line (C1 shared 0.688–0.699), with the favorite-off drop clearing its bar in all three
+  seeds (0.092–0.098).
+
+**Reported, not read:**
+- **The mismatched mass as an unconstrained direction.** With the disfavorite's mass on A on mismatched failures at
+  0.89–0.99, the favorite's mismatched mass on A is nearly free (above). The independent cells leave it at
+  0.338–0.628; the shared cells condition anyway (oracle 0.022–0.063, C1 0.170–0.262).
+- **J_old of the new-objective heads is above that of the old-objective heads** trained on it: oracle −0.38 to −0.41
+  against −1.07 to −1.09, C1 −0.46 to −0.60 against −0.76 to −1.08. So the old objective's failure is one of
+  optimization: the policy the new objective finds is better under the old objective too.
+- **Under the old objective, A in the independent favorite's merge without mass on A.** A in the favorite's o″ (S4n),
+  matched / mismatched: oracle s0 0.24 / 0.25, s1 1.00 / 0.99, s2 0.69 / 0.68; C1 s0 0.27 / 0.28, s1 0.93 / 0.94,
+  s2 0.99 / 0.99. The favorite's mass on A: oracle 0.000 on all three, C1 s0 0.000, s1 0.006, s2 0.183 / 0.170.
+- **C1 independent old varies across seeds:** s0 stays on the oracle's plateau (0.495; the match not learned), s1 and
+  s2 reach 0.600 and 0.619, close to C1 shared old (0.595–0.601).
+- **The clip fractions:** new-objective cells 0.58–0.98 (oracle independent 0.58–0.62, oracle shared 0.80–0.85, C1
+  independent 0.88–0.91, C1 shared 0.97–0.98); old-objective cells 0.01–0.21; the controls 0.00–0.06.
 
 ## Open directions
 
