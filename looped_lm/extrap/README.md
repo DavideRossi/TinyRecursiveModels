@@ -7423,7 +7423,7 @@ them on all three s0 replicates (0.909–0.913) and misses on s1 (0.895–0.897)
 columns in 12 of 12. Its gain over the classes' decode comes from the disfavorite's decode, since the classes'
 decode already turns the favorite off.
 
-### Pre-check for independent merges: the favorite replaced, the learned disfavorite kept (planned)
+### Pre-check for independent merges: the favorite replaced, the learned disfavorite kept (neither rule fires on either seed; the first expectation met by count, below its size; the second missed)
 
 No training. On step 4's six runs (final weights; oracle main and C1 main, the shared merge) and the score trees,
 each head's learned disfavorite is kept with its full class distribution, and only the favorite is replaced:
@@ -7466,6 +7466,65 @@ sbatch -p "${PART:-l40s}" -J extrap_blrL_precheck --time=00:30:00 slurm/extrap.s
 # after the fetch (CPU; printed from precheck.json)
 python -m looped_lm.extrap.hint_learned --precheck checkpoints/extrap/blrL_s?_r?
 ```
+
+**The rules, recorded before the result.** They fix the form of prediction 3 of step 4 with independent merges:
+- if row 6 is below 0.90 matched groups for C1 main on a seed, prediction 3's C1 part follows from arithmetic on that
+  seed; it is recorded as such, not as a test;
+- if row 4 is below 0.90 for oracle main on a seed, prediction 3's oracle part changes to "fails" on that seed; it is
+  recorded as a change, with its reason;
+- both apply by the criterion's count: a rule fires on a seed when the row is below 0.90 in at least 2 of its 3
+  replicates;
+- the rows use step 4's disfavorite, and the experiment retrains it. They estimate the headroom; they don't
+  guarantee it.
+
+### Result: the pre-check (neither rule fires on either seed)
+
+One job on L40S, as recorded in each precheck.json. Row 1 reproduces result.json's expected success (largest
+difference 7.1e-09).
+
+Expected overall / matched groups, per run:
+
+| row | oracle main s0 r0 | s0 r1 | s0 r2 | s1 r0 | s1 r1 | s1 r2 |
+|---|---|---|---|---|---|---|
+| 1 learned | 0.727 / 0.871 | 0.728 / 0.880 | 0.728 / 0.878 | 0.722 / 0.864 | 0.721 / 0.860 | 0.721 / 0.863 |
+| 2 empty | 0.727 / 0.874 | 0.729 / 0.884 | 0.728 / 0.883 | 0.723 / 0.870 | 0.722 / 0.867 | 0.722 / 0.870 |
+| 3 A | 0.732 / 0.893 | 0.733 / 0.901 | 0.733 / 0.899 | 0.723 / 0.873 | 0.723 / 0.871 | 0.722 / 0.873 |
+| 4 A by the true match | 0.733 / 0.897 | 0.734 / 0.906 | 0.734 / 0.904 | 0.733 / 0.911 | 0.733 / 0.909 | 0.732 / 0.912 |
+| 5 A by the disfavorite | 0.733 / 0.897 | 0.734 / 0.906 | 0.734 / 0.904 | 0.733 / 0.911 | 0.733 / 0.908 | 0.732 / 0.911 |
+| 6 best per failure | 0.744 / 0.971 | 0.745 / 0.971 | 0.744 / 0.965 | 0.743 / 0.971 | 0.742 / 0.967 | 0.742 / 0.965 |
+
+| row | C1 main s0 r0 | s0 r1 | s0 r2 | s1 r0 | s1 r1 | s1 r2 |
+|---|---|---|---|---|---|---|
+| 1 learned | 0.707 / 0.739 | 0.705 / 0.729 | 0.704 / 0.717 | 0.705 / 0.757 | 0.705 / 0.761 | 0.700 / 0.723 |
+| 2 empty | 0.707 / 0.740 | 0.705 / 0.730 | 0.704 / 0.718 | 0.706 / 0.760 | 0.706 / 0.764 | 0.700 / 0.726 |
+| 3 A | 0.711 / 0.755 | 0.709 / 0.744 | 0.708 / 0.733 | 0.706 / 0.764 | 0.707 / 0.770 | 0.701 / 0.729 |
+| 4 A by the true match | 0.712 / 0.759 | 0.710 / 0.748 | 0.709 / 0.737 | 0.716 / 0.798 | 0.716 / 0.802 | 0.711 / 0.763 |
+| 5 A by the disfavorite | 0.712 / 0.758 | 0.710 / 0.748 | 0.709 / 0.737 | 0.716 / 0.796 | 0.716 / 0.801 | 0.710 / 0.761 |
+| 6 best per failure | 0.737 / 0.913 | 0.735 / 0.902 | 0.735 / 0.899 | 0.738 / 0.934 | 0.736 / 0.926 | 0.733 / 0.897 |
+
+**The rules, by the count:**
+- **Oracle main, row 4:** below 0.90 in 1 of 3 on s0 (r0, 0.8969; r1 0.9057, r2 0.9041) and 0 of 3 on s1
+  (0.9085–0.9116). The rule doesn't fire: prediction 3's oracle part stays "meets the criterion" on both seeds. On s0
+  the margin is under 0.006 in the two replicates above the line.
+- **C1 main, row 6:** below 0.90 in 1 of 3 on s0 (r2, 0.8986; r0 0.9132, r1 0.9020) and 1 of 3 on s1 (r2, 0.8969;
+  r0 0.9336, r1 0.9260). The rule doesn't fire on either seed: prediction 3's C1 part is a test on both seeds, not
+  arithmetic.
+
+**The expectations, as produced:**
+- "Row 4 brings oracle main to ≥ 0.90 on both seeds (about 0.92–0.94)": met by the count, not in size. Row 4 is
+  0.897–0.906 on s0 and 0.909–0.912 on s1, below 0.92 in all six.
+- "Row 6 leaves C1 main below 0.90 on both seeds": missed. Row 6 is 0.899–0.913 on s0 and 0.897–0.934 on s1, below
+  0.90 in 1 of 3 on each.
+
+**The differences between rows** (matched groups, per run):
+- **Rows 4 and 5 agree within 0.0023 in all twelve.** Where the disfavorite puts more mass on A₁ than on A, it tracks
+  the true match as well as the truth does, for this choice of favorite. The gap between rows 4 and 5 is the
+  match-detection part.
+- **Row 4 over row 1:** oracle main +0.026 on s0, +0.047–0.049 on s1; C1 main +0.019–0.021 on s0, +0.040–0.041 on s1.
+- **Row 6 over row 4:** oracle main +0.054–0.074; C1 main +0.124–0.162. For C1 main, A on the true match leaves
+  0.737–0.802; the best per failure needs classes other than A on many failures, given step 4's disfavorite.
+- **Rows 2 and 3:** always empty is above the learned favorite in all twelve (+0.001–0.008); always A is above
+  always empty, by 0.014–0.019 on s0 and 0.002–0.005 on s1.
 
 ## Open directions
 
