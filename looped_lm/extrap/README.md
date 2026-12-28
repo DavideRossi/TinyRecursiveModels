@@ -7310,8 +7310,8 @@ python -m looped_lm.extrap.hint_learned --report checkpoints/extrap/blrL_s?_r?
 
 ### Result (the criterion fails on both seeds; predictions 1, 4, 5 met; the fork did not appear)
 
-The first submissions: five jobs (the bench, pool s1 and four training jobs) landed on an H100 NVL node of the l40s
-partition and were refused at startup; resubmitted, all ran on L40S. The bench never ran. The pools took 11.1 and
+The first submissions: five jobs (the bench, pool s1 and four training jobs) landed on an H100 NVL node and were
+refused at startup; resubmitted, all ran on L40S. The bench never ran. The pools took 11.1 and
 11.3 minutes (about 25,500 and 25,150 walker queries per second; first walks valid 0.9975 and 0.9961), the training
 jobs 28–31.5 minutes. Output of `hint_learned --report`, as produced.
 
