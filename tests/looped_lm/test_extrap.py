@@ -7487,6 +7487,7 @@ def test_hint_assign_runs():
             again = ha.train(ha.AssignConfig(source=src, run_name="cut", **ak))
             bench = ha.train(ha.AssignConfig(source=src, bench_steps=2, **ak))
             cmp = ha.report([os.path.join(d, "ua")])
+            fh = ha.heads_report([os.path.join(d, "ua")])
         load = lambda n: torch.load(os.path.join(d, n, "ckpt_latest.pt"), weights_only=False)  # noqa: E731
         ua, s0 = load("ua"), load("src")
         # the shared old cells are the pilot's replicas
@@ -7498,6 +7499,13 @@ def test_hint_assign_runs():
         assert len(rows) == 2 and all(abs(x["overall"]) < 1e-6 and abs(x["expected"]) < 1e-6 for x in rows)
         assert set(r["score"]) == set(r["assess"]) == set(ha.NAMES) and len(ha.NAMES) == 14
         assert set(r["probes_final"]) == set(ha.MAIN_NAMES) and set(r["two_by_two_form"]) == set(ha.MAIN_NAMES)
+        # the feedback heads: both heads, the one on h1 first, attention summing to 1, A at S1 from the head's own output
+        for nm in ha.HEADS_CELLS:
+            hs, x = fh["ua"][nm], r["probes_final"][nm]["shared"]
+            assert [h["head"] for h in hs] == [x["attention"]["h1_head"], 1 - x["attention"]["h1_head"]]
+            for h in hs:
+                assert all(abs(sum(h["attention"][k].values()) - 1) < 1e-4 for k in ("match", "mismatch"))
+                assert h["A"] == x["stages"][f"f{h['head'] + 1}"]["A"]
         assert set(r["probes_final"]["c1_main_indep_new"]) == {"favorite", "disfavorite"}
         assert set(r["probes_final"]["c1_main_shared_new"]) == {"shared"}
         assert r["device"] == "cpu" and all(0 <= x <= 1 for x in r["clipped"].values())

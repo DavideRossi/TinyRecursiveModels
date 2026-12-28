@@ -204,7 +204,7 @@ extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run
 extrap/hint_merge.py    does the shared merge keep A from the favorite: the staged probes along the second merge (--stages; A and A1 per kind, the RMS per kind); TwinHintHeads (a merge per slot); the clone from the pilot's step 10,000 with the continue replica (--mode clone); the 2 x 2 of {shared, independent} merge x {original, balanced} mix from the pilot's step 0 (--mode fresh); the criterion, the readings, the report: python -m looped_lm.extrap.hint_merge
 extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head; --diagnose: the favorite's class probabilities and the class-argmax decode on the final weights; --precheck: the favorite replaced, the learned disfavorite kept, expected scores: python -m looped_lm.extrap.hint_learned
 extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json; --fixed_mass: the best fixed mass on A on the final weights, the disfavorite kept: python -m looped_lm.extrap.hint_indep
-extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_assign
+extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report; the feedback heads of the shared new-objective cells from result.json (--heads): python -m looped_lm.extrap.hint_assign
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -8028,6 +8028,43 @@ failures, so the favorite's mass on A there is nearly free. Its miss says little
 - **The clip fractions:** new-objective cells 0.58–0.98 (oracle independent 0.58–0.62, oracle shared 0.80–0.85, C1
   independent 0.88–0.91, C1 shared 0.97–0.98); old-objective cells 0.01–0.21; the controls 0.00–0.06.
 
+### A diagnostic from the final weights: the feedback heads of the shared new-objective cells (reported, not read)
+
+**The question.** The shared oracle favorite names A on matched failures (0.978–0.986) and not on mismatched ones
+(0.022–0.063), through one merge and a projection bilinear in o″. How does the one merge let it? Two quantities, for
+the shared new-objective cells (oracle and C1), on each seed:
+- each feedback head's attention per entry (null, h1, h2, h3, outcome), split by match status;
+- A per kind at S1, in each head's own output (f1 for head 0, f2 for head 1); A₁ beside it.
+
+No job: each run's result.json holds the staged report of every main head set on its final weights
+(`hint_merge.merge_report`: the attention on the visited score trees; the ridge probes on the 2,000 score trees, fit
+on even trees and scored on odd). `hint_assign --heads` reads it. Output, as produced:
+
+| run | head set | head | attention, matched: null / h1 / h2 / h3 / outcome | mismatched | A at S1: match / mismatch | A1 at S1: match / mismatch |
+|---|---|---|---|---|---|---|
+| blrU_s0 | oracle_main_shared_new | 1 (on h1) | 0.001 / 0.999 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 | 0.138 / 0.138 |
+| blrU_s0 | oracle_main_shared_new | 0 (other) | 0.025 / 0.070 / 0.274 / 0.401 / 0.230 | 0.003 / 0.880 / 0.036 / 0.055 / 0.026 | 0.435 / 0.992 | 0.973 / 0.155 |
+| blrU_s0 | c1_main_shared_new | 1 (on h1) | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 | 0.139 / 0.139 |
+| blrU_s0 | c1_main_shared_new | 0 (other) | 0.002 / 0.086 / 0.359 / 0.441 / 0.112 | 0.000 / 0.813 / 0.073 / 0.094 / 0.020 | 0.471 / 0.936 | 0.938 / 0.226 |
+| blrU_s1 | oracle_main_shared_new | 0 (on h1) | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 | 0.132 / 0.132 |
+| blrU_s1 | oracle_main_shared_new | 1 (other) | 0.008 / 0.080 / 0.283 / 0.419 / 0.210 | 0.001 / 0.912 / 0.028 / 0.042 / 0.017 | 0.369 / 0.995 | 0.979 / 0.109 |
+| blrU_s1 | c1_main_shared_new | 0 (on h1) | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 | 0.123 / 0.123 |
+| blrU_s1 | c1_main_shared_new | 1 (other) | 0.000 / 0.111 / 0.375 / 0.490 / 0.024 | 0.000 / 0.862 / 0.057 / 0.078 / 0.003 | 0.414 / 0.944 | 0.933 / 0.126 |
+| blrU_s2 | oracle_main_shared_new | 1 (on h1) | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 | 0.133 / 0.133 |
+| blrU_s2 | oracle_main_shared_new | 0 (other) | 0.002 / 0.041 / 0.241 / 0.526 / 0.190 | 0.000 / 0.924 / 0.018 / 0.046 / 0.012 | 0.368 / 0.986 | 0.983 / 0.144 |
+| blrU_s2 | c1_main_shared_new | 0 (on h1) | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.999 / 0.999 | 0.123 / 0.124 |
+| blrU_s2 | c1_main_shared_new | 1 (other) | 0.000 / 0.047 / 0.325 / 0.607 / 0.021 | 0.000 / 0.885 / 0.034 / 0.079 / 0.002 | 0.371 / 0.934 | 0.953 / 0.184 |
+
+**Over the six head sets** (2 cells × 3 seeds):
+- **the head on h1** (head 1 on s0 and on oracle s2, head 0 otherwise): attention to h1 0.999–1.000 on both kinds;
+  in its output, A 0.999–1.000 on both kinds, A₁ 0.123–0.139 on both kinds;
+- **the other head:**
+  - attention on matched failures: h1 0.041–0.111, h2 0.241–0.375, h3 0.401–0.607; outcome 0.190–0.230 (oracle),
+    0.021–0.112 (C1); null 0.000–0.025;
+  - attention on mismatched failures: h1 0.880–0.924 (oracle), 0.813–0.885 (C1); every other entry ≤ 0.094;
+  - in its output, A 0.368–0.435 (oracle) and 0.371–0.471 (C1) on matched failures, 0.986–0.995 and 0.934–0.944 on
+    mismatched ones; A₁ 0.933–0.983 matched, 0.109–0.226 mismatched.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -8728,4 +8765,4 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     (weights and scores); at step 0 the four main cells of a source give the same logits and a twin's copies are equal;
     the checks and probes where set; an interrupted run resumed equals an uninterrupted one; the bench (nothing
     written); refusals; the report; compare on hand-set results (the criterion in 1 of 3 seeds, the four readings,
-    prediction 4 not read, each prediction missing, the controls' check, a run on another GPU, favorites on A2).
+    prediction 4 not read, each prediction missing, the controls' check, a run on another GPU, favorites on A2); the feedback heads: both, the one on h1 first, the attention summing to 1, A at S1 from the head's own output).

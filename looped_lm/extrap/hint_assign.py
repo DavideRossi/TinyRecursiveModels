@@ -6,6 +6,8 @@ predictions).
     python -m looped_lm.extrap.hint_assign --source ... --bench_steps 200   (the step time, a check's and a probe
         round's time, the job's estimate; nothing written)
     python -m looped_lm.extrap.hint_assign --report RUN_DIR [RUN_DIR ...]
+    python -m looped_lm.extrap.hint_assign --heads RUN_DIR [RUN_DIR ...]   (the feedback heads of the shared
+        new-objective cells, from result.json; no computation)
 
 The uniform pilot (hint_pilot, policy uniform) repeated from step 0 with the source run's walker, C1, seed, batches,
 schedule and clipping, 14 head sets per job on the same batches:
@@ -632,9 +634,52 @@ def report(dirs: list) -> dict:
     return c
 
 
+# ---------------------------------------------------------------- the feedback heads of the shared new cells
+
+ENTRIES = ("null", "h1", "h2", "h3", "outcome")             # hp.HintHeads.heads' attention order
+HEADS_CELLS = ("oracle_main_shared_new", "c1_main_shared_new")
+
+
+def feedback_heads(r: dict, nm: str) -> list:
+    """One shared head set's two feedback heads, from result.json (hint_merge.merge_report on the final weights, the
+    score trees): the head on h1 first, then the other; each with its attention per entry per kind (the visited trees)
+    and the probes for A and A1 per kind in its own output at S1 (f1 for head 0, f2 for head 1)."""
+    x = r["probes_final"][nm]["shared"]
+    a = x["attention"]
+    out = []
+    for i in (a["h1_head"], 1 - a["h1_head"]):
+        hh, st = a["heads"][i], x["stages"][f"f{i + 1}"]
+        out.append({"head": i, "role": "on h1" if i == a["h1_head"] else "other",
+                    "attention": {kind: dict(zip(ENTRIES, hh[kind])) for kind in ("match", "mismatch")},
+                    "A": st["A"], "A1": st["A1"]})
+    return out
+
+
+def heads_report(dirs: list) -> dict:
+    """The feedback heads of the shared new-objective cells, per run (feedback_heads)."""
+    out = {}
+    print("| run | head set | head | attention, matched: " + " / ".join(ENTRIES) + " | mismatched | A at S1: match / "
+          "mismatch | A1 at S1: match / mismatch |")
+    print("|---|---|---|---|---|---|---|")
+    for d in dirs:
+        with open(os.path.join(d, "result.json")) as f:
+            r = json.load(f)
+        run = os.path.basename(d.rstrip("/"))
+        out[run] = {}
+        for nm in HEADS_CELLS:
+            out[run][nm] = hs = feedback_heads(r, nm)
+            for h in hs:
+                at = lambda k: " / ".join(f"{h['attention'][k][e]:.3f}" for e in ENTRIES)  # noqa: E731
+                print(f"| {run} | {nm} | {h['head']} ({h['role']}) | {at('match')} | {at('mismatch')} | "
+                      f"{_f(h['A']['match'])} / {_f(h['A']['mismatch'])} | {_f(h['A1']['match'])} / "
+                      f"{_f(h['A1']['mismatch'])} |")
+    return out
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
+    p.add_argument("--heads", nargs="+", default=None)
     for f in dataclasses.fields(AssignConfig):
         typ = int if f.type in ("int", int) else str
         p.add_argument(f"--{f.name}", type=typ, default=f.default)
@@ -645,6 +690,9 @@ def main(argv=None):
     a = parse_args(argv)
     if a.report:
         report(a.report)
+        return
+    if a.heads:
+        heads_report(a.heads)
         return
     train(AssignConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(AssignConfig)}))
 
