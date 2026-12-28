@@ -181,6 +181,30 @@ def retry_table(policy: str) -> np.ndarray:
     return t
 
 
+ASSIGNMENTS = tuple(itertools.product((A, B), (A1, A2), (B1, B2)))    # a default child at X, at A, at B
+
+
+def assignment_table(defaults: tuple) -> np.ndarray:
+    """[7, 7, 4]: the retry's leaf (0/1) under one assignment of a default child per fork (X, A, B): the rules of
+    _fork with the default first in the walker's order (a favorite that is a child and not the disfavorite wins;
+    otherwise the first eligible child, the default unless avoided; avoidance wins a collision)."""
+    dx, da, db = defaults
+    kids = {A: (A1, A2), B: (B1, B2)}
+    first = lambda ch, d: (d,) + tuple(c for c in ch if c != d)  # noqa: E731
+    t = np.zeros((7, 7, 4))
+    for f, d in itertools.product(range(7), range(7)):
+        for c, pc in _fork(first((A, B), dx), f, d, "deterministic").items():
+            for leaf, pl in _fork(first(kids[c], da if c == A else db), f, d, "deterministic").items():
+                t[f, d, leaf - A1] += pc * pl
+    return t
+
+
+def assignment_tables() -> np.ndarray:
+    """[8, 7, 7, 4]: the eight equally likely assignments (ASSIGNMENTS), independent of the first walk; their mean is
+    retry_table("uniform")."""
+    return np.stack([assignment_table(a) for a in ASSIGNMENTS])
+
+
 def overall_of(table: np.ndarray, match_pair: tuple, mismatch_pair: tuple) -> float:
     """The expected success over both attempts (the first fails with prob 3/4: a match whose A1 is defective,
     1/4; a mismatch, 1/2) with these hints on a match and on a mismatch."""

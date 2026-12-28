@@ -204,6 +204,7 @@ extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run
 extrap/hint_merge.py    does the shared merge keep A from the favorite: the staged probes along the second merge (--stages; A and A1 per kind, the RMS per kind); TwinHintHeads (a merge per slot); the clone from the pilot's step 10,000 with the continue replica (--mode clone); the 2 x 2 of {shared, independent} merge x {original, balanced} mix from the pilot's step 0 (--mode fresh); the criterion, the readings, the report: python -m looped_lm.extrap.hint_merge
 extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head; --diagnose: the favorite's class probabilities and the class-argmax decode on the final weights; --precheck: the favorite replaced, the learned disfavorite kept, expected scores: python -m looped_lm.extrap.hint_learned
 extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json; --fixed_mass: the best fixed mass on A on the final weights, the disfavorite kept: python -m looped_lm.extrap.hint_indep
+extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_assign
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -7809,6 +7810,138 @@ named conditionally on the match. The favorite's objective is nearly flat in A, 
 
 **This closes the hintable walker's learned-walker line; nothing else is run.**
 
+## Hintable walker, step 1 revisited, 3: the uniform walker's objective over its defaults
+
+The reference is `docs/Uniform_walker_objective_proposal.md` (draft 3). This section records the design, the
+decisions, the criterion and the predictions before any result. Code: `hint_assign.py`;
+`hint_data.assignment_tables`.
+
+**The question.** In the uniform pilot the favorite went unused. Would it learn if the objective rewarded it along
+the way? The experiment repeats the uniform pilot from step 0 and changes one thing in the training objective: where
+the average over the walker's choices sits relative to the logarithm. The walker the head is tested on, and the best
+policy, stay as they are.
+
+**The objective.** Enumerate the eight equally likely assignments of a default child to each fork: X (A or B), A (A₁
+or A₂), B (B₁ or B₂). The defaults are independent of the first walk and hidden from the head. Each assignment gives
+a deterministic table over the 49 pairs, built from `hint_data._fork` with the default first in the walker's order:
+- a favorite that is a child, and not also the disfavorite, wins;
+- otherwise the first eligible child, which is the default unless the default is avoided;
+- avoidance wins a collision.
+
+For each failure, R_i is the retry's success under assignment i, averaged over both full hint distributions and the
+compatible targets (main: {A₂} on a match, {B₁, B₂} on a mismatch; the controls {A₂, B₁, B₂}). Then:
+- **old** (the pilot's): J = log((1/8) Σᵢ Rᵢ), computed by `hint_pilot.objective` with the uniform table, unchanged;
+- **new:** J = (1/8) Σᵢ log Rᵢ.
+
+−J averaged over the visited failures, as in the pilot. Checked before any run: the eight tables average to
+`retry_table("uniform")` for all 49 pairs; favor A with avoid A₁ keeps in all eight on a match, and avoid A revises
+in all eight on a mismatch; avoid-only (avoid A₁) keeps in the four where X defaults to A. At both slots uniform
+over the 2,049 entries, the favor-A logit gradient is +0.000488 (old) and +0.249695 (new) on a match, −0.000488 and
+−0.000366 on a mismatch, −0.000163 and +0.082988 on the natural mix. The disfavorite gets gradients of the same size
+under the new objective: +0.249756 for avoid A₁ and for avoid B on a match, +0.249878 for avoid A on a mismatch.
+
+**The head sets** (14 per job, one job per seed, all on the same batches):
+- **the eight main cells:** {shared, independent} merge × {oracle, C1} × {old, new}. Each starts from the pilot's
+  own step-0 head for its source (`torch.manual_seed(seed)`, a HintHeads, W_f scaled on the step-0 batch with the
+  source's input). The shared cells take that head; the independent cells its twin (`hint_merge.TwinHintHeads`),
+  copied after the scaling, as in the 2 × 2. The shared old cells are the pilot's replicas.
+- **the controls:** requirement off, observation off, both off, per source; independent merges, the new objective.
+
+**As in the pilot** (read from the source run, `blrH_uniform_s{0,1,2}`): the walker `blrA_s`, C1 `blrC_c1_main_s`,
+the uniform walker, the records, the data seed, 10,000 steps of 128 failures, AdamW at 1e-3 with 200 warmup steps,
+weight decay 0.1 by the pilot's groups (independent: the same rule on the stripped name), the clip at 1.0 per head
+set, no hint labels.
+
+**GPU.** The pilot ran on L40S, and the shared old cells are its replicas only on the same GPU type (the 2 × 2's
+fresh replicas, on H100 PCIe, differed from the pilot on all three seeds). The jobs go to the l40s partition; each
+records its device's name in config.json and result.json, and nothing is refused (step 4's refusal killed five
+jobs). The report flags a run on another type. The 2 × 2's independent cells ran on H100, so they serve as
+comparisons for nothing here.
+
+**The measurements** (the final weights, the pilot's 2,000 score trees per seed, the visited trees):
+- **the read:** expected two-attempt success under the uniform walker and the full hint distributions (overall, as
+  the pilot's "expected");
+- the expected retries per kind (matched, mismatched);
+- each slot's class probabilities per condition: the favorite's mass on A and on A₂ per kind, the disfavorite's on
+  B, A and A₁ per kind;
+- both argmax decodes: over the 2,049 entries (the pilot's) and over the seven classes; overall and matched groups;
+- the slot ablations on expected success: the favorite set to empty with the disfavorite's full distribution kept,
+  and the reverse (the pilot's argmax ablations are reported too);
+- on each main head set, per merge copy: the staged probes for A and A₁ per kind (`hint_merge.merge_report`), the
+  match probe at S4, the attention split;
+- whether each main head set learned the match (below);
+- both objectives' values per head set and the fraction of steps clipped.
+
+Held-out types are not scored. **Logged** on the pilot's 1,000 check trees, not read: at steps 0 and 100 and every
+500 the expected success, the retries per kind, the favorite-off drop, the favorite's mass on A per kind, the match,
+both objectives, the clip fraction; at step 0 and every 2,000 the probes on the main head sets.
+
+**Learned the match:** the matched and the mismatched expected retries both ≥ 0.40. A policy blind to the match
+can't exceed ⅓ on both: P(A₂) on a match caps the mismatched retry at (1 − P(A₂))/2. The 2 × 2's form (A in the
+disfavorite's, or the shared, o″ at S4 ≥ 0.9 on mismatched failures) is reported beside it.
+
+**The criterion** (set before results; the draft's). The favorite counts as learned in a cell when, in the same
+seed, expected overall success is ≥ 0.70 and disabling the favorite (set to empty, the disfavorite's full
+distribution kept) lowers it by ≥ 0.05, in at least 2 of 3 seeds. The avoid-only policy reaches 0.625; the ceiling
+is 0.75.
+
+**Predictions** (set before results):
+1. **A check:** the shared old cells reproduce the pilot within 0.005 on every seed, both on the pilot's argmax
+   decode and on expected success. The pilot's values (overall / expected): oracle 0.4960 / 0.4947, 0.4966 / 0.4948,
+   0.4963 / 0.4950; C1 0.6004 / 0.5959, 0.5980 / 0.5946, 0.6053 / 0.6012 (s0, s1, s2).
+2. **Under the new objective, the favorite is learned in all four cells:** shared and independent, oracle and C1.
+   Confidence moderate for the independent cells, lower for the shared ones.
+3. **Under the new objective, every main head set learns the match** on all three seeds, oracle included.
+4. **Under the new objective, the favorite is unconditional:** its mass on A (the mean class probability under the
+   full softmax) on mismatched failures is within 0.1 of its mass on matched ones. Read only on the head sets whose
+   favorite meets the criterion's per-seed condition; elsewhere not read.
+5. **Under the old objective, the favorite is learned in at most 1 of 3 seeds** in each cell.
+
+**A check, not a prediction:** the controls are within 0.02 of 0.50 on expected overall. It holds by construction:
+the controls' targets are A₂, B₁ and B₂, so any policy with no mass on A₁ scores exactly 0.50.
+
+**Readings, per source** (oracle, C1); any pattern not listed is recorded and examined before it is read:
+- **learned under the new objective with both merges:** the missing incentive along the way was the block, and
+  sharing blocked only weak signals;
+- **learned only with independent merges:** sharing still matters with a strong signal;
+- **learned with neither:** a stronger gradient at the output wasn't enough; the merge can't use it.
+
+A favorite learned but unconditional (prediction 4) is a useful favorite. Whether a favorite can learn to condition
+on the match stays open.
+
+**Decisions on points the draft left open:**
+1. **Two pairs force on a match:** favor A with avoid A₁, and favor A₂ with avoid B (R_i = 1 in all eight). The
+   favorite's mass on A₂ and the disfavorite's on B are reported per kind; a favorite learned on A₂ (more mass on A₂
+   than on A on matched failures, the per-seed condition met) is recorded and examined. A note on the draft's "neither
+   name is in the record": A₂ is partly there. Iteration 2, with E(A) as input, puts 0.38–0.47 of its mass on A₂ in
+   the pilot's identity check.
+2. **Learned the match** as above, the 2 × 2's form beside it.
+3. **Prediction 4** read only where the per-seed condition holds.
+4. **Readings per source.**
+5. **Prediction 1** on both decodes, every seed, against the pilot's values above.
+6. **The clip stays at 1.0.** The new objective's gradients are several hundred times larger at the start, so the clip
+   will bind far more often; the clip fraction is reported beside every new-objective result.
+7. **Held-out types** not scored; the controls' 0.50 is a check.
+
+The criterion needs both conditions in the same seed.
+
+**Commands** (the bench first: it writes nothing and gives the step time, a check's and a probe round's time, and the
+job's estimate; the bench sets the time limit):
+
+```bash
+PART=l40s
+sbatch -p "${PART:-l40s}" -J extrap_blrU_bench --time=00:20:00 slurm/extrap.sbatch hint_assign \
+    --source checkpoints/extrap/blrH_uniform_s0 --bench_steps 200
+for s in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrU_s$s --time=02:00:00 slurm/extrap.sbatch hint_assign \
+        --source checkpoints/extrap/blrH_uniform_s$s --run_name blrU_s$s
+done
+python -m looped_lm.extrap.hint_assign --report checkpoints/extrap/blrU_s?
+```
+
+**Cost:** the pilot's 8 shared head sets took 22–23 minutes per job on L40S; 14 head sets, ten of them with two
+merges, plus the checks and probes, about 45–70 minutes per job; about 3–4 GPU-hours in all.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -8501,3 +8634,12 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     the tiny run, q = 0 and q = 1 reproduce the run's rows 2 and 3, q* at least as good as a grid of q, the expected
     scores at q*, read back from fixed_mass.json; the pairs' revise rates from a hand outcomes file; the prediction's
     count.
+  - the uniform walker's objective over its defaults (`hint_assign.py`): the eight assignment tables average to the pilot's
+    table for all 49 pairs; both forcing pairs keep in all eight, avoid A revises in all eight on a mismatch, avoid-only
+    keeps in the four where X defaults to A; the new objective equals the old when the eight tables are equal (and is
+    below it with the real ones); at both slots uniform, the favor-A logit gradients are the draft's (±1e-6); the matched
+    groups on a hand case. Tiny runs: the shared old cells equal the pilot's c1_main and oracle_main trained from step 0
+    (weights and scores); at step 0 the four main cells of a source give the same logits and a twin's copies are equal;
+    the checks and probes where set; an interrupted run resumed equals an uninterrupted one; the bench (nothing
+    written); refusals; the report; compare on hand-set results (the criterion in 1 of 3 seeds, the four readings,
+    prediction 4 not read, each prediction missing, the controls' check, a run on another GPU, favorites on A2).

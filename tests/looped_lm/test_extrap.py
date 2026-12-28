@@ -7409,6 +7409,209 @@ def test_hint_indep_runs():
     assert not hi.compare(runs_f, S4)["predictions"]["4_controls_near_half"]["met"]
 
 
+# ---------------------------------------------------------------- the uniform walker's objective over its defaults
+
+def test_hint_assign_parts():
+    """The eight default assignments (hint_data.assignment_tables): their mean is the pilot's table for all 49 pairs;
+    the forcing pairs (favor A, avoid A1; favor A2, avoid B) keep in all eight, avoid-only in the four where X defaults
+    to A; on a mismatch avoid A revises in all eight. The new objective equals the old one when the eight tables are
+    equal. At both slots uniform over the 2,049 entries, the favor-A logit gradients are the draft's."""
+    from looped_lm.extrap import hint_assign as ha
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    from looped_lm.extrap import hint_data as hd
+    T, U = hd.assignment_tables(), hd.retry_table("uniform")
+    assert T.shape == (8, 7, 7, 4) and np.array_equal(T.mean(0), U)
+    assert set(np.unique(T)) == {0.0, 1.0} and np.array_equal(T.sum(-1), np.ones((8, 7, 7)))
+    a2 = hd.A2 - hd.A1
+    assert all(T[i, hd.A, hd.A1, a2] == 1 and T[i, hd.A2, hd.B, a2] == 1 for i in range(8))
+    rev = lambda i, p: T[i, p[0], p[1], hd.B1 - hd.A1] + T[i, p[0], p[1], hd.B2 - hd.A1]  # noqa: E731
+    assert all(rev(i, (hd.A, hd.A)) == 1 and rev(i, (hd.EMPTY, hd.A)) == 1 for i in range(8))
+    avoid_only = [T[i, hd.EMPTY, hd.A1, a2] for i in range(8)]
+    assert avoid_only == [1.0 if hd.ASSIGNMENTS[i][0] == hd.A else 0.0 for i in range(8)] and sum(avoid_only) == 4
+    # J new = J old when the eight tables are equal; differs with the real ones
+    torch.manual_seed(0)
+    lp = torch.randn(5, 2, 7).log_softmax(-1)
+    tm = hp.target_mask("main", torch.tensor([True, False, True, False, True]))
+    Ut = torch.tensor(U, dtype=torch.float32)
+    same = ha.objective_assign(lp, Ut[None].expand(8, -1, -1, -1), tm)
+    assert torch.allclose(same, hp.objective(lp, Ut, tm), atol=1e-6)
+    new = ha.objective_assign(lp, torch.tensor(T, dtype=torch.float32), tm)
+    assert bool((new <= hp.objective(lp, Ut, tm) + 1e-6).all()) and not torch.allclose(new, same)   # Jensen
+    # the draft's gradients at both slots uniform (float64; the favorite's logit for A's name)
+    nodes = torch.arange(6)[None] + FIRST_NODE
+    want = {(True, "old"): 0.000488, (True, "new"): 0.249695, (False, "old"): -0.000488, (False, "new"): -0.000366}
+    for (match, obj), g_want in want.items():
+        z = torch.zeros(1, 2, hp.NODE_POOL + 1, dtype=torch.float64, requires_grad=True)
+        lp = hp.collapse(z, nodes)
+        J = ha.objective_of(obj, lp, torch.tensor(U), torch.tensor(T), hp.target_mask("main", torch.tensor([match])))
+        J.sum().backward()
+        assert abs(float(z.grad[0, 0, 0]) - g_want) < 1e-6, (match, obj, float(z.grad[0, 0, 0]))
+    # the measurements' helpers: the acceptability table and matched groups
+    acc = ha.acceptable_table(U)
+    assert acc[hd.A, hd.A1, 1] and acc[hd.EMPTY, hd.A, 0] and not acc[hd.EMPTY, hd.A1, 1]
+    # conditions (r, a) in hp.CONDS: 0 and 3 matched, 1 and 2 mismatched; tree 1 misses on its last condition
+    good = [[hd.A, hd.A1], [hd.A, hd.A], [hd.A, hd.A], [hd.A, hd.A1]]
+    cls = torch.tensor([good, good[:3] + [[hd.EMPTY, hd.A1]]])
+    assert ha.matched_groups(cls, acc) == 0.5
+
+
+def test_hint_assign_runs():
+    """Tiny runs (every walk counted as visited): the shared old cells equal the pilot's c1_main and oracle_main trained
+    from step 0 (weights and scores); at step 0 the four main cells of a source give the same logits and a twin's copies
+    are equal; the checks and probes where set; an interrupted run resumed equals an uninterrupted one; refusals; the
+    report; compare on hand-set results (the criterion, predictions 1-5, the controls' check, the readings, the
+    favorites on A2)."""
+    import contextlib
+    import copy
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_assign as ha
+    from looped_lm.extrap import hint_favorite as hfv
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_pilot as hp
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        kw = dict(walker=wd, c1=c1p, out_dir=d, batch_size=8, check_interval=2, check_trees=8, score_trees=8,
+                  log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2, walker_step=5,
+                  policy="uniform", steps=4)
+        ak = dict(out_dir=d, first_check=1, check_interval=2, probe_interval=2, log_interval=1, ckpt_interval=2,
+                  num_workers=0, device="cpu", eval_bs=8)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hp.train(hp.HintConfig(run_name="src", **kw))
+            src = os.path.join(d, "src")
+            r = ha.train(ha.AssignConfig(source=src, run_name="ua", **ak))
+            cut = ha.train(ha.AssignConfig(source=src, run_name="cut", **ak), stop_after=2)
+            again = ha.train(ha.AssignConfig(source=src, run_name="cut", **ak))
+            bench = ha.train(ha.AssignConfig(source=src, bench_steps=2, **ak))
+            cmp = ha.report([os.path.join(d, "ua")])
+        load = lambda n: torch.load(os.path.join(d, n, "ckpt_latest.pt"), weights_only=False)  # noqa: E731
+        ua, s0 = load("ua"), load("src")
+        # the shared old cells are the pilot's replicas
+        for v in ("c1", "oracle"):
+            a, b = ua["heads"][f"{v}_main_shared_old"], s0["heads"][f"{v}_main"]
+            assert set(a) == set(b) and all(torch.allclose(a[k], b[k], atol=1e-6) for k in a), v
+            assert not torch.allclose(ua["heads"][f"{v}_main_shared_new"]["w_f.weight"], a["w_f.weight"])
+        rows = cmp["predictions"]["1_shared_old_reproduces_pilot"]["rows"]
+        assert len(rows) == 2 and all(abs(x["overall"]) < 1e-6 and abs(x["expected"]) < 1e-6 for x in rows)
+        assert set(r["score"]) == set(r["assess"]) == set(ha.NAMES) and len(ha.NAMES) == 14
+        assert set(r["probes_final"]) == set(ha.MAIN_NAMES) and set(r["two_by_two_form"]) == set(ha.MAIN_NAMES)
+        assert set(r["probes_final"]["c1_main_indep_new"]) == {"favorite", "disfavorite"}
+        assert set(r["probes_final"]["c1_main_shared_new"]) == {"shared"}
+        assert r["device"] == "cpu" and all(0 <= x <= 1 for x in r["clipped"].values())
+        a = r["assess"]["c1_main_indep_new"]
+        assert abs(a["expected"]["overall"]["mean"] - r["score"]["c1_main_indep_new"]["expected"]["mean"]) < 1e-6
+        assert abs(a["entries"]["overall"] - r["score"]["c1_main_indep_new"]["overall"]["mean"]) < 1e-6
+        assert abs(a["entries"]["matched_groups"] - r["score"]["c1_main_indep_new"]["matched_groups"]) < 1e-9
+        assert abs(sum(a["probs"]["favorite"][0].values()) - 1) < 1e-6 and a["J_new"] <= a["J_old"] + 1e-6
+        assert [c["step"] for c in r["checks"]] == [0, 1, 2, 4] and [c["step"] for c in r["probe_checks"]] == [0, 2, 4]
+        with open(os.path.join(d, "ua", "config.json")) as f:
+            conf = json.load(f)
+        assert conf["device"] == "cpu" and len(conf["wf_scale"]) == 8 and len(conf["assignments"]) == 8
+        # step 0: the four main cells of a source give the same logits; a twin's copies are equal
+        P = hfv.load_pilot(src, torch.device("cpu"))
+        heads, _ = ha.build(P, torch.device("cpu"), False)
+        bt = {k: x for k, x in hd_batch(P).items()}
+        fe = hp.frozen_features(P["model"], P["c1"], bt, P["n"], P["iso"], P["nt"], False, P["E"], conds=False)
+        for v in ("oracle", "c1"):
+            o1, hs = hp.headset_input(fe, v, "main", "r", "a")
+            ref = heads[(v, "main", "shared", "old")]
+            lg0 = ref.logits(ref.merge(o1, hs), P["E"])
+            for k in ha.MAIN:
+                if k[0] == v:
+                    h = heads[k]
+                    assert torch.allclose(h.logits(h.merge(o1, hs), P["E"]), lg0, atol=1e-6), k
+            t = heads[(v, "main", "indep", "new")]
+            m0, m1 = t.merges[0].state_dict(), t.merges[1].state_dict()
+            assert all(torch.equal(m0[k], m1[k]) for k in m0)
+        z = r["checks"][0]
+        for v in ("oracle", "c1"):
+            cells = [f"{v}_main_{k}_{o}" for k in ("shared", "indep") for o in ("old", "new")]
+            assert all(abs(z[c]["expected"] - z[cells[0]]["expected"]) < 1e-6 for c in cells)
+        # an interrupted run resumed equals an uninterrupted one
+        assert cut == {"interrupted_at": 2}
+        cu = load("cut")
+        assert all(torch.allclose(cu["heads"][h][k], ua["heads"][h][k]) for h in ua["heads"] for k in ua["heads"][h])
+        assert again["assess"]["c1_main_indep_new"]["expected"] == r["assess"]["c1_main_indep_new"]["expected"]
+        assert set(bench) == {"step_ms", "check_s", "probe_s", "estimate_min", "device"}
+        assert not os.path.exists(os.path.join(d, "ckpt_latest.pt"))
+        for want in ("ua: seed 0", "**The criterion**", "1. The shared old cells", "**The readings, per source:**",
+                     "**Learned the match**", "bench:"):
+            assert want in out.getvalue(), want
+        # refusals
+        for bad in (dict(source=""), dict(probe_interval=3), dict(first_check=2), dict(run_name="src")):
+            try:
+                ha.AssignConfig(**{**ak, "source": src, "run_name": "x", **bad}).validate()
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        try:
+            ha.AssignConfig(**{**ak, "source": src, "run_name": "x", "check_interval": 3, "probe_interval": 3,
+                               "first_check": 1}).validate(4)
+            raise AssertionError("steps")
+        except ValueError:
+            pass
+    # compare on hand-set results
+
+    def fake(seed, learned=(), match=True, fav=(0.9, 0.85), fav_a2=0.01, repro=0.0, ctrl=0.5, device="NVIDIA L40S"):
+        x = copy.deepcopy(r)
+        x["seed"], x["run"], x["device"] = seed, f"blrU_s{seed}", device
+        for nm in ha.NAMES:
+            a = x["assess"][nm]
+            good = nm in learned
+            a["expected"]["overall"]["mean"] = 0.73 if good else 0.60
+            a["fav_drop"] = 0.12 if good else 0.0
+            a["learned_match"] = match
+            a["mass"]["fav_A"] = {"match": fav[0], "mismatch": fav[1]}
+            a["mass"]["fav_A2"] = {"match": fav_a2, "mismatch": 0.0}
+        for nm in ha.CONTROL_NAMES:
+            x["assess"][nm]["expected"]["overall"]["mean"] = ctrl
+        for v in ("oracle", "c1"):
+            nm = f"{v}_main_shared_old"
+            x["pilot"][v] = {"overall": x["score"][nm]["overall"]["mean"] + repro,
+                             "expected": x["score"][nm]["expected"]["mean"]}
+        return x
+    new = [f"{v}_main_{k}_new" for v in ("oracle", "c1") for k in ("shared", "indep")]
+    c = ha.compare([fake(s, new) for s in range(3)])
+    P_ = c["predictions"]
+    assert all(c["criterion"][f"{v}_{k}_new"]["learned"] for v in ("oracle", "c1") for k in ("shared", "indep"))
+    assert P_["1_shared_old_reproduces_pilot"]["met"] and P_["2_favorite_learned_new"]["met"]
+    assert P_["3_match_learned_new"]["met"] and P_["4_favorite_unconditional"]["met"] and P_["5_old_at_most_one"]["met"]
+    assert c["controls"]["holds"] and c["readings"]["c1"].startswith("the favorite is learned with both")
+    assert c["not_l40s"] == [] and c["favorite_on_A2"] == []
+    # learned in one seed only: not learned; the reading "neither"; prediction 4 not read
+    c = ha.compare([fake(s, new if s == 0 else ()) for s in range(3)])
+    assert not c["predictions"]["2_favorite_learned_new"]["met"] and c["readings"]["oracle"].startswith("learned with neither")
+    c = ha.compare([fake(s) for s in range(3)])
+    assert c["predictions"]["4_favorite_unconditional"]["met"] is None
+    # only independent: that reading; only shared: a pattern not listed
+    indep = [x for x in new if "indep" in x]
+    assert ha.compare([fake(s, indep) for s in range(3)])["readings"]["c1"].startswith("learned only with independent")
+    shared = [x for x in new if "shared" in x]
+    assert ha.compare([fake(s, shared) for s in range(3)])["readings"]["c1"].startswith("a pattern not listed")
+    # a conditional favorite; a match not learned; the pilot off by more than 0.005; old cells learned in 2 seeds;
+    # a control off 0.50; another GPU; a favorite on A2
+    assert not ha.compare([fake(s, new, fav=(0.9, 0.5)) for s in range(3)])["predictions"]["4_favorite_unconditional"]["met"]
+    assert not ha.compare([fake(s, new, match=False) for s in range(3)])["predictions"]["3_match_learned_new"]["met"]
+    assert not ha.compare([fake(s, new, repro=0.01) for s in range(3)])["predictions"]["1_shared_old_reproduces_pilot"]["met"]
+    old = ["c1_main_indep_old"]
+    c = ha.compare([fake(s, new + (old if s < 2 else [])) for s in range(3)])
+    assert not c["predictions"]["5_old_at_most_one"]["met"] and c["predictions"]["5_old_at_most_one"]["cells"]["c1_indep_old"] == 2
+    assert not ha.compare([fake(s, new, ctrl=0.53 if s == 1 else 0.5) for s in range(3)])["controls"]["holds"]
+    assert ha.compare([fake(s, new, device="NVIDIA H100 NVL" if s == 2 else "NVIDIA L40S") for s in range(3)])["not_l40s"] == ["blrU_s2"]
+    assert len(ha.compare([fake(s, new, fav_a2=0.95) for s in range(3)])["favorite_on_A2"]) == 12
+
+
+def hd_batch(P):
+    """The source pilot's step-0 batch (hint_assign.build's)."""
+    from looped_lm.extrap import hint_data as hd
+    pc = P["pcfg"]
+    return hd.episode_batch("train", pc["seed"], 0, pc["batch_size"], P["edges"], P["nt"], policy=pc["policy"],
+                            failure_only=True)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
