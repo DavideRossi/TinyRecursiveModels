@@ -7203,6 +7203,167 @@ def test_hint_learned_runs():
     assert not hl.compare(runs)["predictions"]["4_fav_off_drop"]["met"]
 
 
+def test_hint_indep_runs():
+    """Step 4 with independent merges (hint_indep.py) on tiny runs with the oracle walker: the shared head sets
+    reproduce a step-4 run of the same seed and replicate (weights and scores); each independent head set equals its
+    arm's shared head at step 0 (the same class log-probabilities on both slots); the expected matched groups on a
+    hand-set case; an interrupted run resumed equals an uninterrupted one; refusals; the report, the forms the
+    pre-check fixes, and the predictions on hand-set results."""
+    import contextlib
+    import copy
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_indep as hi
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_walker as hw
+    # the expected matched groups on a hand-set case: acceptance 0.9, 0.8 (matched: A2), 1.0, 0.5 (mismatched: B1 + B2)
+    leaf = torch.zeros(1, 4, 4, dtype=torch.float64)
+    leaf[0, 0, hd.A2 - hd.A1], leaf[0, 3, hd.A2 - hd.A1] = 0.9, 0.8
+    leaf[0, 1, hd.B1 - hd.A1], leaf[0, 2, hd.B1 - hd.A1], leaf[0, 2, hd.B2 - hd.A1] = 1.0, 0.25, 0.25
+    ex = hl.expected_scores(leaf, torch.ones(1, dtype=torch.bool), 1)
+    assert abs(ex["matched_groups"] - 0.9 * 1.0 * 0.5 * 0.8 / 2) < 1e-12
+    assert abs(ex["overall"] - (2 + 2 * 0.9 + 2 + 2 * 0.8 + 4 * 0.5 + 4 * 0.25) / 16 / 2) < 1e-12
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        with um.patch.object(hw, "greedy_walks", _oracle_greedy()), um.patch.object(hpr, "greedy_walks", _oracle_greedy()), \
+                contextlib.redirect_stdout(out):
+            hl.build_pool(hl.LearnedConfig(mode="pool", hint_walker=hwd, seed=0, out_dir=d, run_name="pool",
+                                           pool_size=32, pool_bs=8, num_workers=0, device="cpu", require_gpu="",
+                                           walker_bs=4))
+            kw = dict(walker=wd, c1=c1p, hint_walker=hwd, pool=os.path.join(d, "pool"), out_dir=d, seed=0, steps=4,
+                      batch_size=8, first_check=1, check_interval=2, probe_interval=2, check_trees=8, score_trees=8,
+                      log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2, walker_step=5,
+                      require_gpu="", eval_bs=4, walker_bs=4)
+            s4 = hl.train(hl.LearnedConfig(run_name="blrL_s0_r0", **kw))
+            hl.precheck(os.path.join(d, "blrL_s0_r0"), "cpu")
+            ri = hi.train(hl.LearnedConfig(run_name="blrI_s0_r0", **kw))
+            assert hi.train(hl.LearnedConfig(run_name="cut", **kw), stop_after=2) == {"interrupted_at": 2}
+            again = hi.train(hl.LearnedConfig(run_name="cut", **kw))
+            # the independent heads at step 0 equal the shared head of their arm
+            from looped_lm.extrap.exclusion import load_walker
+            model, t, data, n, _ = load_walker(wd, "cpu", 5)
+            c1 = hp.load_c1(c1p, model, wd, "cpu", hp.C1_STEPS)
+            E = hp.name_embeddings(model)
+            P = torch.load(os.path.join(d, "pool", "pool.pt"), weights_only=False)
+            idx = hl.pool_indices(0, 32, 8, 0)
+            from looped_lm.extrap.retention_data import collate
+            b0 = collate([hd.episode("train", 0, int(i), t["edges"], data.num_targets, policy="deterministic",
+                                     failure_only=True) for i in idx])
+            b0 = hl.relabel(b0, P["nodes"][idx], P["valid"][idx])
+            f0 = hp.frozen_features(model, c1, b0, n, isolation(t), data.num_targets, False, E, conds=False)
+            heads = hi.skeletons(model.config.width, "cpu")
+            hi.initialize(heads, 0, model.config.width, f0, "cpu")
+        # the shared head sets reproduce step 4's (weights and scores)
+        a = torch.load(os.path.join(d, "blrI_s0_r0", "ckpt_latest.pt"), weights_only=False)
+        b = torch.load(os.path.join(d, "blrL_s0_r0", "ckpt_latest.pt"), weights_only=False)
+        for k, k4 in hi.STEP4.items():
+            assert all(torch.equal(a["heads"][k][p], b["heads"][k4][p]) for p in b["heads"][k4])
+            assert ri["score"][k]["overall_all"] == s4["score"][k4]["overall_all"]
+            assert abs(ri["score"][k]["expected_all"]["overall"] - s4["score"][k4]["expected_all"]["overall"]) < 1e-9
+        # step 0: the twins equal the shared heads (both slots' class log-probabilities)
+        for v, arm in hp.HEADSETS:
+            torch.manual_seed(0)
+            h = hp.HintHeads(model.config.width)
+            hp.wf_scale(h, *hp.headset_input(f0, v, arm, "r", "a"))
+            o1, hs = hp.headset_input(f0, v, arm, "r", "a")
+            _, lp0 = hl.class_lp(h, o1, hs, E, b0, False)
+            _, lp1 = hl.class_lp(heads[(v, arm, "indep")], o1, hs, E, b0, False)
+            assert torch.allclose(lp0, lp1, atol=1e-6), (v, arm)
+            if (v, arm) in hi.SHARED:
+                assert torch.allclose(hl.class_lp(heads[(v, arm, "shared")], o1, hs, E, b0, False)[1], lp0, atol=1e-6)
+        assert isinstance(heads[("oracle", "main", "indep")], hm.TwinHintHeads)
+        # resume equals uninterrupted
+        c = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)
+        assert all(torch.allclose(c["heads"][k][p], a["heads"][k][p]) for k in a["heads"] for p in a["heads"][k])
+        assert again["score"]["c1_main_indep"] == ri["score"]["c1_main_indep"]
+        # the run's content
+        assert set(ri["score"]) == set(hi.NAMES) == set(ri["held_out"]) and set(ri["precheck_rows"]) == set(hi.MAIN)
+        assert set(ri["probes_final"]["oracle_main_indep"]) == {"favorite", "disfavorite"}
+        assert set(ri["probes_final"]["oracle_main_shared"]) == {"shared"}
+        assert "S4n" in ri["probes_final"]["c1_main_indep"]["favorite"]["stages"]
+        fc = ri["favorite_classes_final"]["c1_main_indep"]
+        assert len(fc["by_condition"]) == 4 and abs(sum(fc["by_condition"][0].values()) - 1) < 1e-6
+        assert [x["step"] for x in ri["checks"]] == [0, 1, 2, 4] and [x["step"] for x in ri["probe_checks"]] == [0, 2, 4]
+        conf = json.load(open(os.path.join(d, "blrI_s0_r0", "config.json")))
+        assert conf["device"] == "cpu" and len(conf["wf_scale"]) == 8
+        for bad in (dict(mode="pool"), dict(bench_steps=2)):
+            try:
+                hi.train(hl.LearnedConfig(**{**kw, "run_name": "x", **bad}))
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hi.main(["--report", os.path.join(d, "blrI_s0_r0"), "--step4_dir", d])
+        for want in ("| c1_main_indep |", "**The criterion**", "**Predictions:**", "rows 4 / 5 / 6"):
+            assert want in out.getvalue(), want
+        pc4 = json.load(open(os.path.join(d, "blrL_s0_r0", "precheck.json")))
+    # the criterion, the forms and the predictions on hand-set results: 2 seeds x 3 replicates
+
+    def fake(seed, rep, ok=True, c1_ok=False, share=0.7, s4n=0.9, learned=500, row6=0.85, ctrl=0.5):
+        r = copy.deepcopy(ri)
+        r["seed"], r["replicate"], r["run"] = seed, rep, f"blrI_s{seed}_r{rep}"
+        for k in hi.NAMES:
+            r["learned_at"][k] = learned
+        for k, good in (("oracle_main_indep", ok), ("c1_main_indep", c1_ok)):
+            r["score"][k]["expected_all"].update(overall=0.73, matched_groups=0.93 if good else 0.85)
+            r["favorite_classes_final"][k]["A_above_half_matched"] = share
+            r["probes_final"][k]["favorite"]["stages"]["S4n"]["A"]["match"] = s4n
+        r["precheck_rows"]["c1_main_indep"]["best_per_failure"]["matched_groups"] = row6
+        for k in hi.CONTROLS:
+            r["score"][k]["expected_all"]["overall"] = ctrl
+        return r
+
+    def step4(seed, rep, row4=0.93, c1_row6=0.85):
+        pc = copy.deepcopy(pc4)
+        pc["headsets"]["oracle_main"]["A_by_true_match"]["matched_groups"] = row4
+        pc["headsets"]["c1_main"]["best_per_failure"]["matched_groups"] = c1_row6
+        r4 = copy.deepcopy(s4)
+        for k, k4 in hi.STEP4.items():
+            r4["score"][k4]["overall_all"] = ri["score"][k]["overall_all"] + 0.001
+            pc["headsets"][k4]["learned"]["overall"] = ri["score"][k]["expected_all"]["overall"] - 0.002
+        return {"result": r4, "precheck": pc}
+    runs = [fake(s, k) for s in (0, 1) for k in range(3)]
+    S4 = {(s, k): step4(s, k) for s in (0, 1) for k in range(3)}
+    cmp_ = hi.compare(runs, S4)
+    P_ = cmp_["predictions"]
+    assert cmp_["criterion"]["oracle_main_indep"]["holds"] and not cmp_["criterion"]["c1_main_indep"]["holds"]
+    assert P_["1_shared_reproduces_step4"]["met"] and P_["2_favorite_learns_A"]["met"]
+    assert P_["3_oracle_and_c1"]["met"] and P_["4_controls_near_half"]["met"]
+    assert cmp_["forms"] == {0: {"oracle": "passes", "c1_arithmetic": True}, 1: {"oracle": "passes", "c1_arithmetic": True}}
+    # the pre-check puts oracle main's row 4 below 0.90 on seed 1 (2 of 3): the form there is "fails"
+    S4b = {k: (step4(*k, row4=0.88) if k[0] == 1 and k[1] < 2 else v) for k, v in S4.items()}
+    c2 = hi.compare(runs, S4b)
+    assert c2["forms"][1]["oracle"] == "fails" and not c2["predictions"]["3_oracle_and_c1"]["met"]
+    runs_b = [fake(s, k, ok=(s == 0)) for s in (0, 1) for k in range(3)]
+    assert hi.compare(runs_b, S4b)["predictions"]["3_oracle_and_c1"]["met"]
+    # C1's row 6 at or above 0.90: the favorite limits it; prediction 3 missed
+    runs_c = [fake(s, k, row6=0.95) for s in (0, 1) for k in range(3)]
+    assert not hi.compare(runs_c, S4)["predictions"]["3_oracle_and_c1"]["met"]
+    # prediction 2: two replicates of a seed miss; a replicate that never left the plateau is out
+    runs_d = [fake(s, k, share=0.3 if (s == 1 and k > 0) else 0.7) for s in (0, 1) for k in range(3)]
+    assert not hi.compare(runs_d, S4)["predictions"]["2_favorite_learns_A"]["met"]
+    runs_e = [fake(s, k, learned=None if (s == 1 and k == 0) else 500) for s in (0, 1) for k in range(3)]
+    assert hi.compare(runs_e, S4)["predictions"]["2_favorite_learns_A"]["met"]
+    # a shared head set off step 4 by more than 0.005: prediction 1 missed; a control off 0.5: prediction 4 missed
+    S4c = {k: step4(*k) for k in S4}
+    S4c[(0, 0)]["result"]["score"]["c1_main"]["overall_all"] += 0.01
+    assert not hi.compare(runs, S4c)["predictions"]["1_shared_reproduces_step4"]["met"]
+    runs_f = [fake(s, k, ctrl=0.53 if k == 0 else 0.5) for s in (0, 1) for k in range(3)]
+    assert not hi.compare(runs_f, S4)["predictions"]["4_controls_near_half"]["met"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

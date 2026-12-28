@@ -382,9 +382,9 @@ def score_headset(h, feats: list, v: str, arm: str, un: bool, E: torch.Tensor, n
     the empty entry; the argmax entries kept (raw) for the run without the mapping."""
     was = h.training
     h.eval()
-    R = {k: [] for k in ("leaf", "exp", "fo", "do", "cls", "et", "raw", "vis", "loss")}
+    R = {k: [] for k in ("leaf", "lc", "exp", "fo", "do", "cls", "et", "raw", "vis", "loss")}
     for bt, fe in feats:
-        rows = {k: [] for k in ("leaf", "exp", "fo", "do", "cls", "et", "raw", "loss")}
+        rows = {k: [] for k in ("leaf", "lc", "exp", "fo", "do", "cls", "et", "raw", "loss")}
         ar = torch.arange(len(bt["x"]), device=bt["x"].device)
         t7 = bt["table7"]
         for r, a in hp.CONDS:
@@ -396,6 +396,8 @@ def score_headset(h, feats: list, v: str, arm: str, un: bool, E: torch.Tensor, n
             J, ok = objective(lp, t, hp.target_mask(arm, match))
             rows["loss"].append(torch.where(ok, -J, torch.full_like(J, float("nan"))))
             rows["leaf"].append(t7[ar, cls[:, 0], cls[:, 1]])
+            cc = lp.argmax(-1)
+            rows["lc"].append(t[ar, cc[:, 0], cc[:, 1]] if un else t7[ar, cc[:, 0], cc[:, 1]])
             p = lp.exp()
             rows["exp"].append(torch.einsum("bf,bd,bfdt->bt", p[:, 0], p[:, 1], t))
             rows["fo"].append(t7[ar, torch.zeros_like(cls[:, 0]), cls[:, 1]])
@@ -411,6 +413,9 @@ def score_headset(h, feats: list, v: str, arm: str, un: bool, E: torch.Tensor, n
     vis = R["vis"].bool()
     out = _score(R["leaf"], vis, n_invalid)
     out["expected"] = hp._ms(hp.per_tree(R["exp"])["overall"][vis])
+    out["expected_all"] = expected_scores(R["exp"], vis, n_invalid)
+    sc = _score(R["lc"], vis, n_invalid)
+    out["classes"] = {"overall_all": sc["overall_all"], "matched_groups_all": sc["matched_groups_all"]}
     out["fav_off"] = hp._ms(hp.per_tree(R["fo"])["overall"][vis])
     out["dis_off"] = hp._ms(hp.per_tree(R["do"])["overall"][vis])
     ls = R["loss"][vis]

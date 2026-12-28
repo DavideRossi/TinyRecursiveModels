@@ -203,6 +203,7 @@ extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no
 extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs; --restricted: the best fixed policies over {empty, A, A1} and {empty, A, A1, A2}, exactly, and the rule choosing step 4's walkers; --outcomes: each tree's path class under the 49 pairs (and 64 with an outside class); --signal: step 4's slopes and logit gradients for favoring A at step 0 and at the avoid-only state: python -m looped_lm.extrap.hint_pairs
 extrap/hint_merge.py    does the shared merge keep A from the favorite: the staged probes along the second merge (--stages; A and A1 per kind, the RMS per kind); TwinHintHeads (a merge per slot); the clone from the pilot's step 10,000 with the continue replica (--mode clone); the 2 x 2 of {shared, independent} merge x {original, balanced} mix from the pilot's step 0 (--mode fresh); the criterion, the readings, the report: python -m looped_lm.extrap.hint_merge
 extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head; --diagnose: the favorite's class probabilities and the class-argmax decode on the final weights; --precheck: the favorite replaced, the learned disfavorite kept, expected scores: python -m looped_lm.extrap.hint_learned
+extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json: python -m looped_lm.extrap.hint_indep
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -7526,6 +7527,110 @@ Expected overall / matched groups, per run:
 - **Rows 2 and 3:** always empty is above the learned favorite in all twelve (+0.001–0.008); always A is above
   always empty, by 0.014–0.019 on s0 and 0.002–0.005 on s1.
 
+## Hintable walker, step 4 with independent merges (planned)
+
+This section records the design, the decisions, the criterion and the predictions before any result. The predictions
+take the form the pre-check fixes. Code: `hint_indep.py`; `hint_learned.score_headset` now also returns the expected
+success over all trees and the class-argmax decode.
+
+**The question.** In step 4 the favorite and the disfavorite share the second merge, and the favorite names A on at
+most 1.1% of matched failures. Section 1 of "does the shared merge keep A from the favorite" found A lost at the
+attention. Here each slot gets its own merge from step 0 (`hint_merge.TwinHintHeads`), under step 4's learned walker
+and objective. Does the favorite then carry A on matched failures, and do the head sets meet the criterion?
+
+**Unchanged from step 4:**
+- the pools (`blrLpool_s0`, `blrLpool_s1`);
+- the walkers (long s0, long s1) and the three replicates (head seeds s, s + 100, s + 200);
+- L40S (each job records its device and refuses another GPU), 10,000 steps, the objective, the schedule;
+- the criterion lines: overall ≥ 0.70 and matched groups ≥ 0.90, an invalid first walk counted as a failure. A walker
+  seed passes if at least 2 of its 3 replicates meet them, and both seeds must pass. The criterion is read separately
+  on oracle main and C1 main.
+
+**The head sets** (10 per job):
+- oracle main and C1 main with the shared merge, step 4's head sets from the same initialization. They reproduce step
+  4's runs of the same seed and replicate (prediction 1).
+- the same two with independent merges. Per arm: `torch.manual_seed(head seed)`, step 4's HintHeads, W_f scaled on the
+  step-0 batch with the arm's input; that merge is then copied into both slots (`hint_merge.twin_state`). At step 0
+  each independent head set equals its shared one.
+- the independent controls (requirement off, observation off, both off; oracle and C1).
+- no unassisted head sets, and no run without the mapping.
+
+**Read on the expected success** (a change from step 4, which read the argmax decode over the 2,049 entries). The
+criterion uses `hint_learned.expected_scores` under the full softmax: overall, and matched groups as the probability
+that all four conditions' retries are acceptable with hints drawn independently per failure. **The reason:**
+- the entries' decode overcounts a small bump on one name. In step 4, A₁ won the argmax over entries while the
+  empty class held the mass (the diagnostic);
+- the class decode overcounts thinly spread mass;
+- only the expected success matches the objective.
+
+The decodes over the entries and over the classes are reported, not read.
+
+**Logged** (the 1,000 check trees; at the start, after 100 steps and every 500):
+- per head set: the expected scores and both decodes, whether it has left the no-match plateau, the fraction of steps
+  clipped;
+- on the main head sets (shared and independent): p_A per kind (check 1's quantities), the favorite's mean probability
+  on each class per condition, and the share of matched failures where its p(A) > 0.5;
+- every 1,000 steps, on the main head sets per merge copy: the staged probes (A and A₁ per kind, with the RMS; S4n is
+  S4 RMS-normalized) and the attention split.
+
+At the end (the 2,000 score trees, and as many with held-out types): the same, plus the pre-check's six favorite rows
+on each main head set's final weights, its own disfavorite kept.
+
+**Decisions, recorded before the pre-check ran:**
+1. The line stays at 0.90 expected matched groups.
+2. A replicate that never leaves the no-match plateau (by step 3,000) is out of prediction 2, as in step 4. "Left the
+   plateau" keeps step 4's definition, on the decoded acceptance.
+3. Prediction 3's "not limited by the favorite" means the final independent C1 main's row 6 is below 0.90 expected
+   matched groups. Its rows 4 and 5 are also reported; their gap is the match-detection part.
+4. C1 main has no separate reading. Its read on the merge question is prediction 2; its scores are reported.
+5. Held-out types: reported, with no prediction.
+6. Prediction 2's quantities are read on the score trees at step 10,000, with S4 RMS-normalized (S4n) on the
+   favorite's copy.
+7. Step 4's pools are reused.
+
+**The pre-check's form** (its result above, by the count, at least 2 of 3 replicates):
+- oracle main's row 4 is at or above 0.90 on both seeds, so prediction 3's oracle part stays "meets the criterion" on
+  both;
+- C1 main's row 6 is at or above 0.90 on both seeds, so prediction 3's C1 part is a test on both seeds, not
+  arithmetic.
+
+**Predictions,** set before results. Each prediction about the main head sets is read per (walker seed, head set) by
+the majority of its replicates; it is met if it holds for every one.
+1. The shared head sets reproduce step 4: within 0.005 overall on the entries' decode (against step 4's result.json),
+   and their expected overall within 0.005 of the pre-check's row 1.
+2. **The favorite carries A with its own merge** (low to moderate confidence). In independent oracle main and C1 main,
+   at step 10,000:
+   - the favorite's p(A) > 0.5 on at least 50% of matched failures;
+   - A in the favorite's o″ (S4n, its own copy) on matched failures ≥ 0.8.
+
+   Both must hold, in at least 2 of the replicates that left the plateau per seed (at least 2 must have left it).
+3. Independent oracle main meets the criterion on both seeds. Independent C1 main fails on both (matched groups below
+   0.90): it is limited by match detection, not the favorite, read as its final row 6 below 0.90 by the count. At
+   step 4's weights, rows 4 and 5 agree within 0.0023 and row 6 is at or above 0.90 in 2 of 3 on each seed, so the
+   pre-check doesn't support this part. It is kept as planned, as a test on both seeds.
+4. Every independent control is within 0.02 of 0.50 expected overall, in every run.
+
+**Reading for oracle main:**
+- independent passes and prediction 2 met: the shared merge was the block;
+- independent fails and prediction 2 met: something else limits the score; compare its rows 4–6;
+- prediction 2 missed: an own merge doesn't help under the strong signal, so the block isn't only the sharing.
+
+**Commands** (six jobs, L40S; submit with `PART` unset or set to `l40s`):
+
+```bash
+for s in 0 1; do for r in 0 1 2; do
+    sbatch -p "${PART:-l40s}" -J extrap_blrI_s${s}_r$r --time=01:30:00 slurm/extrap.sbatch hint_indep \
+        --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+        --hint_walker checkpoints/extrap/blrW_long_s$s --pool checkpoints/extrap/blrLpool_s$s \
+        --seed $s --replicate $r --run_name blrI_s${s}_r$r
+done; done
+# after the fetch (CPU; reads step 4's result.json and precheck.json of the same seed and replicate)
+python -m looped_lm.extrap.hint_indep --report checkpoints/extrap/blrI_s?_r?
+```
+
+**Cost:** step 4's jobs took 28–31 minutes on L40S with 10 head sets. The twins' second merge and the probes on four
+main head sets (two copies each on the independent ones) make it about 35–45 minutes per job, about 4 GPU-hours in all.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -8208,3 +8313,9 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
       (the learned row reproduces the run's expected success, the best row bounds the others; read back).
     - the criterion by the revised rule and the predictions on hand-set results (2 of 3 replicates; a replicate that
       never left the plateau out of predictions 2–4).
+  - step 4 with independent merges (`hint_indep.py`): the expected matched groups on a hand case (the product of the
+    four conditions' acceptance probabilities); tiny runs with the oracle walker: the shared head sets equal step 4's
+    run of the same seed and replicate (weights and scores), each independent head set equal to its shared one at step
+    0, an interrupted run resumed equals an uninterrupted one, refusals (--mode pool, --bench_steps), the report against step
+    4's run and pre-check; prediction 3's form and the predictions on hand-set results (a rule firing in 2 of 3
+    replicates, row 6 at or above 0.90, the plateau's exclusions, predictions 1 and 4 failing).
