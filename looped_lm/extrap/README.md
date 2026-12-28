@@ -7527,7 +7527,7 @@ Expected overall / matched groups, per run:
 - **Rows 2 and 3:** always empty is above the learned favorite in all twelve (+0.001–0.008); always A is above
   always empty, by 0.014–0.019 on s0 and 0.002–0.005 on s1.
 
-## Hintable walker, step 4 with independent merges (planned)
+## Hintable walker, step 4 with independent merges (the criterion fails on both seeds; predictions 1 and 4 met, 2 and 3 missed)
 
 This section records the design, the decisions, the criterion and the predictions before any result. The predictions
 take the form the pre-check fixes. Code: `hint_indep.py`; `hint_learned.score_headset` now also returns the expected
@@ -7630,6 +7630,98 @@ python -m looped_lm.extrap.hint_indep --report checkpoints/extrap/blrI_s?_r?
 
 **Cost:** step 4's jobs took 28–31 minutes on L40S with 10 head sets. The twins' second merge and the probes on four
 main head sets (two copies each on the independent ones) make it about 35–45 minutes per job, about 4 GPU-hours in all.
+
+### Result (the criterion fails on both seeds; predictions 1 and 4 met, 2 and 3 missed)
+
+Six jobs on L40S, 29–31 minutes each. **The verdict:** read on the expected success, the criterion fails for every
+head set on both seeds. Overall is at least 0.70 everywhere; matched groups is below 0.90 everywhere. Predictions 1 and
+4 are met; 2 and 3 are missed.
+
+| head set | run | expected: overall / matched groups | entries | classes | p(A) > 0.5, matched | A in the favorite's o″ (S4n): match / mismatch | left the plateau at |
+|---|---|---|---|---|---|---|---|
+| oracle main indep | s0 r0 | 0.729 / 0.879 | 0.735 / 0.915 | 0.731 / 0.905 | 0.058 | 0.908 / 0.913 | 500 |
+| oracle main indep | s0 r1 | 0.729 / 0.882 | 0.735 / 0.919 | 0.732 / 0.907 | 0.060 | 0.980 / 0.978 | 500 |
+| oracle main indep | s0 r2 | 0.729 / 0.879 | 0.736 / 0.919 | 0.732 / 0.903 | 0.072 | 0.988 / 0.984 | 500 |
+| oracle main indep | s1 r0 | 0.722 / 0.858 | 0.726 / 0.877 | 0.724 / 0.884 | 0.041 | 0.968 / 0.966 | 500 |
+| oracle main indep | s1 r1 | 0.722 / 0.869 | 0.727 / 0.896 | 0.726 / 0.895 | 0.000 | 0.952 / 0.952 | 500 |
+| oracle main indep | s1 r2 | 0.724 / 0.872 | 0.729 / 0.898 | 0.726 / 0.898 | 0.031 | 0.950 / 0.947 | 500 |
+| oracle main shared | s0 r0 | 0.727 / 0.871 | 0.729 / 0.896 | 0.731 / 0.898 | 0.000 | 0.153 / 0.992 | 500 |
+| oracle main shared | s0 r1 | 0.728 / 0.880 | 0.729 / 0.896 | 0.732 / 0.907 | 0.000 | 0.157 / 0.997 | 500 |
+| oracle main shared | s0 r2 | 0.728 / 0.878 | 0.729 / 0.899 | 0.732 / 0.906 | 0.000 | 0.151 / 0.998 | 500 |
+| oracle main shared | s1 r0 | 0.722 / 0.864 | 0.715 / 0.844 | 0.726 / 0.893 | 0.000 | 0.203 / 0.997 | 500 |
+| oracle main shared | s1 r1 | 0.721 / 0.860 | 0.714 / 0.840 | 0.725 / 0.891 | 0.000 | 0.186 / 0.996 | 500 |
+| oracle main shared | s1 r2 | 0.721 / 0.863 | 0.714 / 0.843 | 0.725 / 0.893 | 0.000 | 0.202 / 0.998 | 500 |
+| c1 main indep | s0 r0 | 0.708 / 0.751 | 0.717 / 0.808 | 0.716 / 0.805 | 0.000 | 0.254 / 0.251 | 500 |
+| c1 main indep | s0 r1 | 0.705 / 0.737 | 0.715 / 0.801 | 0.713 / 0.792 | 0.000 | 0.397 / 0.399 | 500 |
+| c1 main indep | s0 r2 | 0.706 / 0.739 | 0.717 / 0.807 | 0.714 / 0.788 | 0.000 | 0.776 / 0.766 | 500 |
+| c1 main indep | s1 r0 | 0.704 / 0.745 | 0.714 / 0.804 | 0.712 / 0.796 | 0.000 | 0.973 / 0.972 | 1000 |
+| c1 main indep | s1 r1 | 0.703 / 0.743 | 0.709 / 0.780 | 0.710 / 0.792 | 0.000 | 0.407 / 0.385 | 500 |
+| c1 main indep | s1 r2 | 0.703 / 0.742 | 0.709 / 0.783 | 0.710 / 0.788 | 0.000 | 0.298 / 0.296 | 500 |
+| c1 main shared | s0 r0 | 0.707 / 0.739 | 0.714 / 0.797 | 0.715 / 0.796 | 0.000 | 0.188 / 0.981 | 500 |
+| c1 main shared | s0 r1 | 0.705 / 0.729 | 0.714 / 0.791 | 0.713 / 0.781 | 0.000 | 0.197 / 0.986 | 500 |
+| c1 main shared | s0 r2 | 0.704 / 0.717 | 0.713 / 0.781 | 0.713 / 0.774 | 0.000 | 0.213 / 0.984 | 1000 |
+| c1 main shared | s1 r0 | 0.705 / 0.757 | 0.702 / 0.770 | 0.713 / 0.808 | 0.000 | 0.199 / 0.982 | 1000 |
+| c1 main shared | s1 r1 | 0.705 / 0.761 | 0.703 / 0.778 | 0.713 / 0.816 | 0.000 | 0.195 / 0.985 | 1000 |
+| c1 main shared | s1 r2 | 0.700 / 0.723 | 0.698 / 0.737 | 0.708 / 0.772 | 0.000 | 0.216 / 0.982 | 500 |
+
+**Predictions:**
+1. **Met, exactly.** The shared head sets reproduce step 4: the difference is 0.0000 on the entries' overall (against
+   step 4's result.json) and on the expected overall (against the pre-check's row 1), in all 12 comparisons.
+2. **Missed.** The favorite's p(A) > 0.5 on 0.000–0.072 of matched failures (oracle main), 0.000 (C1 main), against
+   the line of 0.5. The second part, A in the favorite's o″ (S4n) on matched failures ≥ 0.8, holds for oracle main
+   in 6 of 6 (0.908–0.988) and for C1 main in 1 of 6 (s0 0.254, 0.397, 0.776; s1 0.973, 0.407, 0.298).
+3. **Missed.** Independent oracle main fails on both seeds (matched groups 0.879–0.882 on s0, 0.858–0.872 on s1),
+   where the pre-check's form was "meets". Independent C1 main fails the criterion, but its final row 6 is at or
+   above 0.90 in 6 of 6 (0.914–0.933), so the part "not limited by the favorite" is missed.
+4. **Met.** Every independent control is at 0.491–0.498 expected overall.
+
+**The reading, by the rule recorded beforehand:** prediction 2 is missed, so an own merge doesn't help under the
+strong signal, and the block isn't only the sharing.
+
+**Under it, the details** (oracle main independent at the end):
+- **A gets in.** The second part of prediction 2 holds in 6 of 6: A reaches the favorite's own o″ on matched failures
+  (0.91–0.99). The match-dependent attention split is gone in the favorite's copy (the head on h₁ has the same output
+  RMS on both kinds, ratio 1.00), while the disfavorite's copy keeps it (0.03–0.05; A in its o″ 0.16–0.21 on matched
+  failures, 0.995–0.998 on mismatched ones).
+- **The favorite doesn't condition on the match.** It puts the same mass on A on both kinds: 0.13–0.16 in five runs,
+  0.007 in s1 r1. The rest is mostly on the empty class. The shared favorite's A₁ mass on matched failures (0.05–0.11)
+  falls to 0.001–0.009.
+- **The rows at the end:** row 4 (A by the true match) is 0.901–0.920. With the disfavorite it learned, a favorite
+  that names A on matches would clear the line.
+- So getting A in was solved by the own merge; conditioning on the match was not learned.
+
+| run | favorite: empty / A / A₁, matched | empty / A / A₁, mismatched | A in o″ (S4n), favorite's copy: match / mismatch; h₁ RMS ratio | disfavorite's copy |
+|---|---|---|---|---|
+| s0 r0 | 0.855 / 0.134 / 0.009 | 0.856 / 0.133 / 0.009 | 0.908 / 0.913; 1.00 | 0.173 / 0.995; 0.03 |
+| s0 r1 | 0.845 / 0.153 / 0.001 | 0.846 / 0.152 / 0.001 | 0.980 / 0.978; 1.00 | 0.181 / 0.996; 0.03 |
+| s0 r2 | 0.834 / 0.164 / 0.001 | 0.834 / 0.163 / 0.001 | 0.988 / 0.984; 1.00 | 0.161 / 0.995; 0.05 |
+| s1 r0 | 0.862 / 0.134 / 0.002 | 0.864 / 0.131 / 0.002 | 0.968 / 0.966; 1.00 | 0.190 / 0.995; 0.05 |
+| s1 r1 | 0.990 / 0.007 / 0.001 | 0.990 / 0.007 / 0.001 | 0.952 / 0.952; 1.00 | 0.206 / 0.998; 0.04 |
+| s1 r2 | 0.869 / 0.125 / 0.003 | 0.874 / 0.120 / 0.004 | 0.950 / 0.947; 1.00 | 0.191 / 0.995; 0.05 |
+
+The pre-check's rows on the final weights (expected matched groups; the favorite replaced, the head's own disfavorite
+kept):
+
+| run | oracle main independent: rows 1 / 2 / 3 / 4 / 5 / 6 | C1 main independent: rows 1 / 4 / 5 / 6 |
+|---|---|---|
+| s0 r0 | 0.879 / 0.881 / 0.898 / 0.903 / 0.903 / 0.973 | 0.751 / 0.769 / 0.769 / 0.917 |
+| s0 r1 | 0.882 / 0.883 / 0.899 / 0.904 / 0.904 / 0.968 | 0.737 / 0.757 / 0.757 / 0.914 |
+| s0 r2 | 0.879 / 0.880 / 0.896 / 0.901 / 0.901 / 0.965 | 0.739 / 0.761 / 0.760 / 0.923 |
+| s1 r0 | 0.858 / 0.867 / 0.867 / 0.904 / 0.904 / 0.965 | 0.745 / 0.783 / 0.781 / 0.933 |
+| s1 r1 | 0.869 / 0.871 / 0.871 / 0.910 / 0.910 / 0.967 | 0.743 / 0.780 / 0.779 / 0.920 |
+| s1 r2 | 0.872 / 0.879 / 0.881 / 0.920 / 0.919 / 0.976 | 0.742 / 0.779 / 0.778 / 0.923 |
+
+**Correction, recorded as such: prediction 3's C1 part was wrong.** C1 main's final row 6 is 0.914–0.933, so C1 main
+is not limited by its match detection alone. Rows 4 and 5 agree within 0.002 (0.757–0.783).
+
+**The decodes** (reported, not read): the decodes over entries (matched groups 0.915–0.919) and over classes
+(0.903–0.907) would pass independent oracle main on s0. The read was fixed on the expected success before the runs,
+for the reason recorded above.
+
+**Also reported:**
+- Every main head set left the no-match plateau by step 1,000.
+- Steps clipped: oracle main independent 0.71–0.72, C1 main independent 0.91–0.93.
+- Held-out types, expected overall: independent oracle main 0.698–0.711, C1 main 0.687–0.691.
 
 ## Open directions
 
