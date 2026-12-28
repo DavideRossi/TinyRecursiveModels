@@ -1143,12 +1143,12 @@ def diag_reading(d: dict) -> dict:
 
 def _saved_run(run_dir: str, device: str) -> tuple:
     """(result.json, the device's name, the final checkpoint, the stage A walker, E, the score trees' features, the
-    number of invalid first walks) of a completed run, on its config's device type."""
+    number of invalid first walks) of a completed run (hint_learned or hint_indep), on its config's device type."""
     with open(os.path.join(run_dir, "config.json")) as f:
         conf = json.load(f)
     with open(os.path.join(run_dir, "result.json")) as f:
         res = json.load(f)
-    cfg = LearnedConfig(**{**conf["hint_learned"], "device": device})
+    cfg = LearnedConfig(**{**(conf.get("hint_learned") or conf["hint_indep"]), "device": device})
     dev, gpu = device_of(cfg)
     amp = dev.type == "cuda"
     ck = torch.load(os.path.join(run_dir, "ckpt_latest.pt"), map_location=dev, weights_only=False)

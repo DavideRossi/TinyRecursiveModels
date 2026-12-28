@@ -5,6 +5,7 @@ independent merges": the design, the decisions, the criterion read on the expect
         --hint_walker checkpoints/extrap/blrW_long_s0 --pool checkpoints/extrap/blrLpool_s0 --seed 0 --replicate 0 \
         --run_name blrI_s0_r0
     python -m looped_lm.extrap.hint_indep --report RUN_DIR [RUN_DIR ...] [--step4_dir checkpoints/extrap]
+    python -m looped_lm.extrap.hint_indep --fixed_mass RUN_DIR [RUN_DIR ...]   (fixed_mass.json; the runs' GPU type)
 
 Step 4 (hint_learned: its pools, walkers, replicates, objective, schedule, checks) with 10 head sets per job:
 - oracle main and C1 main with the shared merge (step 4's HintHeads, the same initialization; they reproduce step 4's
@@ -510,10 +511,168 @@ def report(dirs: list, step4_dir: str = "checkpoints/extrap") -> dict:
     return c
 
 
+# ---------------------------------------------------------------- the best fixed mass on A (a check on the final weights)
+
+FIXED_NEAR, FIXED_RUNS = 0.05, 4
+MIX = (1 / 6, 1 / 3, 1 / 3, 1 / 6)          # per condition (hp.CONDS): failures 1/3 matched, 2/3 mismatched
+PAIR_EMPTY_A, PAIR_A_A = 0 * 7 + hd.A, hd.A * 7 + hd.A
+
+
+@torch.no_grad()
+def fixed_mass_terms(h, feats: list, v: str, E: torch.Tensor) -> dict:
+    """Per failure (the score trees' visited trees x the four conditions, [N, 4]): S_E and S_A, the target reach
+    sum_d P_d m(f, d) with the favorite on empty and on A (the head's own disfavorite P_d; m the retry's probability of
+    the targets, A2 on a match, the mean of B1 and B2 on a mismatch); R of the learned favorite; its p(A); whether some
+    pair reaches the targets; the retry's leaves with the favorite on empty and on A ([N, 4, 4])."""
+    was = h.training
+    h.eval()
+    out = {k: [] for k in ("SE", "SA", "R", "pA", "ok", "leafE", "leafA", "vis")}
+    for bt, fe in feats:
+        rows = {k: [] for k in ("SE", "SA", "R", "pA", "ok", "leafE", "leafA")}
+        t7 = bt["table7"].double()
+        for r, a in hp.CONDS:
+            o1, hs = hp.headset_input(fe, v, "main", r, a)
+            _, lp = hl.class_lp(h, o1, hs, E, bt, False)
+            p = lp.double().exp()
+            tm = hp.target_mask("main", torch.full((len(o1),), r == a, device=o1.device)).double()
+            M = (t7 * tm[:, None, None]).sum(-1) / tm.sum(-1)[:, None, None]                    # [B, 7, 7]
+            S = torch.einsum("bd,bfd->bf", p[:, 1], M)
+            rows["SE"].append(S[:, hd.EMPTY])
+            rows["SA"].append(S[:, hd.A])
+            rows["R"].append((p[:, 0] * S).sum(-1))
+            rows["pA"].append(p[:, 0, hd.A])
+            rows["ok"].append(M.flatten(1).amax(1) > 0)
+            rows["leafE"].append(torch.einsum("bd,bdt->bt", p[:, 1], t7[:, hd.EMPTY]))
+            rows["leafA"].append(torch.einsum("bd,bdt->bt", p[:, 1], t7[:, hd.A]))
+        for k, x in rows.items():
+            out[k].append(torch.stack(x, 1).cpu())
+        out["vis"].append(fe["visited"].cpu().bool())
+    h.train(was)
+    return {k: torch.cat(x) for k, x in out.items()}
+
+
+def best_fixed_mass(SE: torch.Tensor, SA: torch.Tensor, w: torch.Tensor, iters: int = 100) -> float:
+    """argmax over q in [0, 1] of sum w log((1 - q) SE + q SA) (concave; bisection on the derivative). The terms must
+    have SE + SA > 0."""
+    def slope(q):
+        return float((w * (SA - SE) / ((1 - q) * SE + q * SA)).sum())
+    if slope(0.0) <= 0:
+        return 0.0
+    if slope(1.0) >= 0:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(iters):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if slope(mid) > 0 else (lo, mid)
+    return (lo + hi) / 2
+
+
+def fixed_mass_headset(T: dict, n_invalid: int) -> dict:
+    """The best fixed mass on A for one head set from fixed_mass_terms: q*, the objective at q* and at the learned
+    favorite, the learned favorite's mean mass on A (the same failures and weights; per kind unweighted), the expected
+    scores at q*, 0 and 1."""
+    w = torch.tensor(MIX, dtype=torch.float64).expand_as(T["SE"])
+    vis = T["vis"][:, None].expand_as(T["SE"])
+    reach = (T["SE"] + T["SA"]) > 0
+    use = vis & T["ok"] & reach
+    SE, SA, W = T["SE"][use], T["SA"][use], w[use]
+    q = best_fixed_mass(SE, SA, W)
+    J = lambda R: float((W * R.log()).sum() / W.sum())  # noqa: E731
+    match = torch.tensor(hfv.MATCH)
+    pA = T["pA"]
+    at = lambda x: hl.expected_scores((1 - x) * T["leafE"] + x * T["leafA"], T["vis"], n_invalid)  # noqa: E731
+    return {"q_star": q, "J_q_star": J((1 - q) * SE + q * SA), "J_learned": J(T["R"][use]),
+            "J_0": J(SE) if bool((SE > 0).all()) else None, "J_1": J(SA) if bool((SA > 0).all()) else None,
+            "mass_A_learned": float((W * pA[use]).sum() / W.sum()),
+            "mass_A_by_kind": {"match": float(pA[use & match].mean()), "mismatch": float(pA[use & ~match].mean())},
+            "n_failures": int(vis.sum()), "n_used": int(use.sum()), "n_no_pair": int((vis & ~T["ok"]).sum()),
+            "n_no_reach": int((vis & T["ok"] & ~reach).sum()),
+            "at_q_star": at(q), "at_0": at(0.0), "at_1": at(1.0)}
+
+
+def pair_revise_rates(hint_walker: str) -> dict:
+    """From the walker's pairs_outcomes.json (the score trees, valid first walks): the fraction whose retry revises
+    under (empty, A) and under (A, A) (favor, avoid); None if the file is missing."""
+    p = os.path.join(hint_walker, "pairs_outcomes.json")
+    if not os.path.exists(p):
+        return None
+    with open(p) as f:
+        d = json.load(f)
+    if d["pairs"][PAIR_EMPTY_A] != "favor empty, avoid A" or d["pairs"][PAIR_A_A] != "favor A, avoid A":
+        raise ValueError(f"{p}: unexpected pair order")
+    codes = [c for c in d["codes"] if c is not None]
+    rate = lambda i: sum(c[i] == "r" for c in codes) / len(codes)  # noqa: E731
+    return {"walker": d.get("run"), "n": len(codes), "empty_A": rate(PAIR_EMPTY_A), "A_A": rate(PAIR_A_A)}
+
+
+def fixed_mass(run_dir: str, device: str = "cuda") -> dict:
+    """The check on a completed run's final weights (fixed_mass.json in the run directory; loaded if present)."""
+    path = os.path.join(run_dir, "fixed_mass.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    res, gpu, ck, model, E, feats, ninv = hl._saved_run(run_dir, device)
+    with open(os.path.join(run_dir, "config.json")) as f:
+        conf = json.load(f)["hint_indep"]
+    dev = feats[0][0]["x"].device
+    out = {"run": res["run"], "seed": res["seed"], "replicate": res["replicate"], "device": gpu, "step": ck["step"],
+           "headsets": {}, "pairs": pair_revise_rates(conf["hint_walker"])}
+    for nm in READ:
+        h = hm.TwinHintHeads(model.config.width).to(dev)
+        h.load_state_dict(ck["heads"][nm])
+        d = fixed_mass_headset(fixed_mass_terms(h, feats, "oracle" if nm.startswith("oracle") else "c1", E), ninv)
+        rows = res["precheck_rows"][nm]
+        d["check"] = {"q0_vs_empty": max(abs(d["at_0"][k] - rows["empty"][k]) for k in ("overall", "matched_groups")),
+                      "q1_vs_A": max(abs(d["at_1"][k] - rows["A"][k]) for k in ("overall", "matched_groups"))}
+        d["rows"] = {k: {"overall": rows[k]["overall"], "matched_groups": rows[k]["matched_groups"]}
+                     for k in hl.PRECHECK_ROWS}
+        out["headsets"][nm] = d
+    with open(path, "w") as f:
+        json.dump(out, f, indent=1)
+    return out
+
+
+def fixed_mass_prediction(D: list) -> dict:
+    """q* within 0.05 of the learned mean mass on A for independent oracle main in >= 4 of the 6 runs."""
+    near = [abs(x["headsets"]["oracle_main_indep"]["q_star"] - x["headsets"]["oracle_main_indep"]["mass_A_learned"])
+            <= FIXED_NEAR + EPS for x in D]
+    return {"near": near, "count": sum(near), "met": len(D) == 2 * hl.REPLICATES and sum(near) >= FIXED_RUNS}
+
+
+def print_fixed_mass(D: list) -> dict:
+    print("| run | head set | q* | learned mass on A (match / mismatch) | |q* − mass| | objective: q* / learned | "
+          "expected at q*: overall / matched groups | row 1 | rows 2 / 3 (empty, A) | rows 4 / 5 | failures used "
+          "(no pair; no reach) | check q=0 / q=1 |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for x in sorted(D, key=lambda x: (x["seed"], x["replicate"])):
+        for nm, d in x["headsets"].items():
+            r, k = d["rows"], d["mass_A_by_kind"]
+            print(f"| s{x['seed']} r{x['replicate']} | {nm} | {d['q_star']:.3f} | {d['mass_A_learned']:.3f} "
+                  f"({k['match']:.3f} / {k['mismatch']:.3f}) | {abs(d['q_star'] - d['mass_A_learned']):.3f} | "
+                  f"{d['J_q_star']:.5f} / {d['J_learned']:.5f} | {d['at_q_star']['overall']:.3f} / "
+                  f"{d['at_q_star']['matched_groups']:.3f} | {r['learned']['matched_groups']:.3f} | "
+                  f"{r['empty']['matched_groups']:.3f} / {r['A']['matched_groups']:.3f} | "
+                  f"{r['A_by_true_match']['matched_groups']:.3f} / {r['A_by_disfavorite']['matched_groups']:.3f} | "
+                  f"{d['n_used']} of {d['n_failures']} ({d['n_no_pair']}; {d['n_no_reach']}) | "
+                  f"{d['check']['q0_vs_empty']:.1e} / {d['check']['q1_vs_A']:.1e} |")
+    seen = {}
+    for x in D:
+        if x["pairs"]:
+            seen[x["pairs"]["walker"]] = x["pairs"]
+    for w, p in seen.items():
+        print(f"- {w} ({p['n']} valid score trees): revise under (empty, A) {p['empty_A']:.4f}, under (A, A) "
+              f"{p['A_A']:.4f}")
+    P = fixed_mass_prediction(D)
+    print(f"Prediction (independent oracle main, |q* − learned mass on A| ≤ {FIXED_NEAR} in ≥ {FIXED_RUNS} of 6 runs): "
+          f"{P['count']} of {len(D)}, {'met' if P['met'] else 'missed'}")
+    return P
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
     p.add_argument("--step4_dir", type=str, default="checkpoints/extrap")
+    p.add_argument("--fixed_mass", nargs="+", default=None)
     for f in dataclasses.fields(hl.LearnedConfig):
         if f.type in ("int", int):
             p.add_argument(f"--{f.name}", type=int, default=f.default)
@@ -528,6 +687,9 @@ def main(argv=None):
     a = parse_args(argv)
     if a.report:
         report(a.report, a.step4_dir)
+        return
+    if a.fixed_mass:
+        print_fixed_mass([fixed_mass(d, a.device) for d in a.fixed_mass])
         return
     train(hl.LearnedConfig(**{f.name: getattr(a, f.name) for f in dataclasses.fields(hl.LearnedConfig)}))
 

@@ -7308,6 +7308,51 @@ def test_hint_indep_runs():
             hi.main(["--report", os.path.join(d, "blrI_s0_r0"), "--step4_dir", d])
         for want in ("| c1_main_indep |", "**The criterion**", "**Predictions:**", "rows 4 / 5 / 6"):
             assert want in out.getvalue(), want
+        # the best fixed mass on A: q = 0 and q = 1 reproduce the run's rows 2 and 3; q* maximizes the objective
+        with um.patch.object(hw, "greedy_walks", _oracle_greedy()), um.patch.object(hpr, "greedy_walks", _oracle_greedy()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            fmr = hi.fixed_mass(os.path.join(d, "blrI_s0_r0"), "cpu")
+            res_, _, ck_, model_, E_, feats_, ninv_ = hl._saved_run(os.path.join(d, "blrI_s0_r0"), "cpu")
+        assert set(fmr["headsets"]) == set(hi.READ)
+        for nm, x in fmr["headsets"].items():
+            assert x["check"]["q0_vs_empty"] < 1e-9 and x["check"]["q1_vs_A"] < 1e-9, (nm, x["check"])
+            assert 0 <= x["q_star"] <= 1 and 0 <= x["mass_A_learned"] <= 1
+            assert x["n_used"] + x["n_no_pair"] + x["n_no_reach"] == x["n_failures"]
+            h = hm.TwinHintHeads(model_.config.width)
+            h.load_state_dict(ck_["heads"][nm])
+            T = hi.fixed_mass_terms(h, feats_, nm.split("_")[0], E_)
+            use = T["vis"][:, None] & T["ok"] & ((T["SE"] + T["SA"]) > 0)
+            w = torch.tensor(hi.MIX, dtype=torch.float64).expand_as(T["SE"])[use]
+            Jq = lambda q: float((w * ((1 - q) * T["SE"][use] + q * T["SA"][use]).log()).sum() / w.sum())  # noqa: E731
+            assert all(x["J_q_star"] >= Jq(q) - 1e-12 for q in torch.linspace(0.001, 0.999, 101).tolist())
+            assert abs(x["J_q_star"] - Jq(x["q_star"])) < 1e-12
+            # the expected scores at q*
+            assert abs(x["at_q_star"]["matched_groups"] - hl.expected_scores(
+                (1 - x["q_star"]) * T["leafE"] + x["q_star"] * T["leafA"], T["vis"], ninv_)["matched_groups"]) < 1e-12
+        assert json.load(open(os.path.join(d, "blrI_s0_r0", "fixed_mass.json")))["headsets"].keys() == fmr["headsets"].keys()
+        # the bisection on hand cases: 1/3 log q + 2/3 log(1 - q) peaks at 1/3; endpoints
+        one, zero = torch.ones(1, dtype=torch.float64), torch.zeros(1, dtype=torch.float64)
+        q = hi.best_fixed_mass(torch.cat([zero, one]), torch.cat([one, zero]), torch.tensor([1 / 3, 2 / 3], dtype=torch.float64))
+        assert abs(q - 1 / 3) < 1e-12
+        assert hi.best_fixed_mass(one, 2 * one, one) == 1.0 and hi.best_fixed_mass(2 * one, one, one) == 0.0
+        q = hi.best_fixed_mass(torch.tensor([0.5, 1.0], dtype=torch.float64), torch.tensor([1.0, 0.5], dtype=torch.float64),
+                               torch.tensor([0.5, 0.5], dtype=torch.float64))
+        assert abs(q - 0.5) < 1e-12
+        # the pairs' revise rates from a hand outcomes file
+        with tempfile.TemporaryDirectory() as d2:
+            names = [f"favor {f}, avoid {g}" for f in hd.CLASSES for g in hd.CLASSES]
+            codes = ["o" * 49, "o" * 49, None]
+            codes[0] = codes[0][:hi.PAIR_EMPTY_A] + "r" + codes[0][hi.PAIR_EMPTY_A + 1:]
+            codes[1] = codes[1][:hi.PAIR_EMPTY_A] + "r" + codes[1][hi.PAIR_EMPTY_A + 1:hi.PAIR_A_A] + "r" + codes[1][hi.PAIR_A_A + 1:]
+            json.dump({"run": "w", "pairs": names, "codes": codes}, open(os.path.join(d2, "pairs_outcomes.json"), "w"))
+            pr = hi.pair_revise_rates(d2)
+            assert pr["n"] == 2 and pr["empty_A"] == 1.0 and pr["A_A"] == 0.5
+            assert hi.pair_revise_rates(os.path.join(d2, "none")) is None
+        # the prediction's count
+        fk = lambda q, m: {"headsets": {"oracle_main_indep": {"q_star": q, "mass_A_learned": m}}}  # noqa: E731
+        assert hi.fixed_mass_prediction([fk(0.2, 0.16)] * 4 + [fk(0.3, 0.1)] * 2)["met"]
+        assert not hi.fixed_mass_prediction([fk(0.2, 0.16)] * 3 + [fk(0.3, 0.1)] * 3)["met"]
+        assert not hi.fixed_mass_prediction([fk(0.2, 0.16)] * 5)["met"]
         pc4 = json.load(open(os.path.join(d, "blrL_s0_r0", "precheck.json")))
     # the criterion, the forms and the predictions on hand-set results: 2 seeds x 3 replicates
 

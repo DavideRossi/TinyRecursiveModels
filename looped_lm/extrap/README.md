@@ -203,7 +203,7 @@ extrap/hint_margin.py   the hintable walker, steps 2 and 3, the margin check (no
 extrap/hint_pairs.py    the hintable walker, the 49 hint pairs (no training; run at the end of each hint_walker job, or alone): on the pilot's trees, the greedy retry for each (favorite, disfavorite) pair over empty, A, B, A1, A2, B1, B2; the fraction of failures some pair makes acceptable, the best fixed policy (one pair for match cases, one for mismatch), held out, the intended pairs; --restricted: the best fixed policies over {empty, A, A1} and {empty, A, A1, A2}, exactly, and the rule choosing step 4's walkers; --outcomes: each tree's path class under the 49 pairs (and 64 with an outside class); --signal: step 4's slopes and logit gradients for favoring A at step 0 and at the avoid-only state: python -m looped_lm.extrap.hint_pairs
 extrap/hint_merge.py    does the shared merge keep A from the favorite: the staged probes along the second merge (--stages; A and A1 per kind, the RMS per kind); TwinHintHeads (a merge per slot); the clone from the pilot's step 10,000 with the continue replica (--mode clone); the 2 x 2 of {shared, independent} merge x {original, balanced} mix from the pilot's step 0 (--mode fresh); the criterion, the readings, the report: python -m looped_lm.extrap.hint_merge
 extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head; --diagnose: the favorite's class probabilities and the class-argmax decode on the final weights; --precheck: the favorite replaced, the learned disfavorite kept, expected scores: python -m looped_lm.extrap.hint_learned
-extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json: python -m looped_lm.extrap.hint_indep
+extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json; --fixed_mass: the best fixed mass on A on the final weights, the disfavorite kept: python -m looped_lm.extrap.hint_indep
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -7723,6 +7723,46 @@ for the reason recorded above.
 - Steps clipped: oracle main independent 0.71–0.72, C1 main independent 0.91–0.93.
 - Held-out types, expected overall: independent oracle main 0.698–0.711, C1 main 0.687–0.691.
 
+### A check on the final weights: the best fixed mass on A (planned; a test of a reading)
+
+No training. This tests a reading of the result above; it is reported as a test, not read against the criterion.
+
+**The reading:** the favorite settles at the best fixed mass on A for a slot that doesn't condition on the match.
+Rescue trees reward A, with diminishing returns under the log; collision failures on mismatches charge for it.
+
+**The prediction,** recorded before computing: for independent oracle main, the optimal fixed mass q* is within 0.05
+of the learned favorite's mean mass on A in at least 4 of the 6 runs.
+
+**The computation** (`hint_indep --fixed_mass`), on each final main head set with independent merges (oracle main and
+C1 main), on the score trees:
+- the head's disfavorite is kept with its full class distribution; the favorite is set to "A with probability q on
+  every failure, empty otherwise";
+- the training objective: the mean over failures of log R, R = Σ_f Σ_d P_f P_d m(f, d), with m the retry's
+  probability of the targets (A₂ on a match, the mean of B₁ and B₂ on a mismatch), from the per-failure tables. Log R
+  is the log of a linear function of q, so the mean is concave in q, and q* is found by bisection on its derivative;
+- the natural mix: in the training stream a match fails only when A₁ is defective, so failures are 1/3 matched and
+  2/3 mismatched. Each of the score trees' two matched conditions weighs 1/6, each mismatched one 1/3;
+- out of the mean: the failures no pair rescues (out of the loss in training), and those where neither empty nor A as
+  the favorite reaches a target under the disfavorite (log R is −∞ for every q). Both are counted;
+- the learned favorite's mean mass on A over the same failures and weights (and per kind), and the objective at the
+  learned favorite and at q*;
+- the expected overall and matched groups at q* (as in the pre-check). As checks, q = 0 and q = 1 reproduce rows 2
+  and 3 of result.json.
+
+**Also reported:** rows 2 and 3 (always empty, always A) at the end for independent oracle main, rows 4 and 5 for
+independent C1 main; and, from each walker's `pairs_outcomes.json`, the revise rate of (A, A) against (empty, A), the
+pairs a mismatched failure meets when the disfavorite avoids A.
+
+**Commands** (one job on L40S, the runs' type: the score trees' features are recomputed with the saved weights):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrI_fixedmass --time=00:30:00 slurm/extrap.sbatch hint_indep \
+    --fixed_mass checkpoints/extrap/blrI_s0_r0 checkpoints/extrap/blrI_s0_r1 checkpoints/extrap/blrI_s0_r2 \
+    checkpoints/extrap/blrI_s1_r0 checkpoints/extrap/blrI_s1_r1 checkpoints/extrap/blrI_s1_r2
+# after the fetch (CPU; printed from fixed_mass.json)
+python -m looped_lm.extrap.hint_indep --fixed_mass checkpoints/extrap/blrI_s?_r?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -8411,3 +8451,7 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     0, an interrupted run resumed equals an uninterrupted one, refusals (--mode pool, --bench_steps), the report against step
     4's run and pre-check; prediction 3's form and the predictions on hand-set results (a rule firing in 2 of 3
     replicates, row 6 at or above 0.90, the plateau's exclusions, predictions 1 and 4 failing).
+    The best fixed mass on A: the bisection on hand cases (1/3 log q + 2/3 log(1 − q) peaks at 1/3; the endpoints); on
+    the tiny run, q = 0 and q = 1 reproduce the run's rows 2 and 3, q* at least as good as a grid of q, the expected
+    scores at q*, read back from fixed_mass.json; the pairs' revise rates from a hand outcomes file; the prediction's
+    count.
