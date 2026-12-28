@@ -7723,7 +7723,7 @@ for the reason recorded above.
 - Steps clipped: oracle main independent 0.71–0.72, C1 main independent 0.91–0.93.
 - Held-out types, expected overall: independent oracle main 0.698–0.711, C1 main 0.687–0.691.
 
-### A check on the final weights: the best fixed mass on A (planned; a test of a reading)
+### A check on the final weights: the best fixed mass on A (the prediction missed, 0 of 6; the fixed-mass reading refuted)
 
 No training. This tests a reading of the result above; it is reported as a test, not read against the criterion.
 
@@ -7756,12 +7756,58 @@ pairs a mismatched failure meets when the disfavorite avoids A.
 **Commands** (one job on L40S, the runs' type: the score trees' features are recomputed with the saved weights):
 
 ```bash
+PART=l40s
 sbatch -p "${PART:-l40s}" -J extrap_blrI_fixedmass --time=00:30:00 slurm/extrap.sbatch hint_indep \
     --fixed_mass checkpoints/extrap/blrI_s0_r0 checkpoints/extrap/blrI_s0_r1 checkpoints/extrap/blrI_s0_r2 \
     checkpoints/extrap/blrI_s1_r0 checkpoints/extrap/blrI_s1_r1 checkpoints/extrap/blrI_s1_r2
 # after the fetch (CPU; printed from fixed_mass.json)
 python -m looped_lm.extrap.hint_indep --fixed_mass checkpoints/extrap/blrI_s?_r?
 ```
+
+#### Result (the prediction missed, 0 of 6; the fixed-mass reading refuted)
+
+One job on L40S. In all 12 head sets, q = 0 and q = 1 reproduce result.json's rows 2 and 3 exactly (difference 0).
+No failure is out for lack of a pair; 22 (s0) and 36 (s1) of about 7,950 are out because neither empty nor A as the
+favorite reaches a target under the disfavorite.
+
+| head set (independent) | run | q* | learned mass on A (match / mismatch) | objective: q* / learned favorite | expected at q*: overall / matched groups | row 1 | rows 2 / 3 (oracle main); rows 4 / 5 (C1 main) |
+|---|---|---|---|---|---|---|---|
+| oracle main | s0 r0 | 0.668 | 0.133 (0.134 / 0.133) | -0.5687 / -0.5723 | 0.731 / 0.886 | 0.879 | 0.881 / 0.898 |
+| oracle main | s0 r1 | 0.674 | 0.152 (0.153 / 0.152) | -0.5771 / -0.5734 | 0.731 / 0.888 | 0.882 | 0.883 / 0.899 |
+| oracle main | s0 r2 | 0.679 | 0.164 (0.164 / 0.163) | -0.5710 / -0.5717 | 0.731 / 0.885 | 0.879 | 0.880 / 0.896 |
+| oracle main | s1 r0 | 0.343 | 0.132 (0.134 / 0.131) | -0.5887 / -0.5868 | 0.722 / 0.850 | 0.858 | 0.867 / 0.867 |
+| oracle main | s1 r1 | 0.348 | 0.007 (0.007 / 0.007) | -0.5582 / -0.6026 | 0.723 / 0.853 | 0.869 | 0.871 / 0.871 |
+| oracle main | s1 r2 | 0.348 | 0.122 (0.125 / 0.120) | -0.5576 / -0.5708 | 0.724 / 0.862 | 0.872 | 0.879 / 0.881 |
+| C1 main | s0 r0 | 0.663 | 0.002 (0.002 / 0.002) | -0.9322 / -0.8231 | 0.711 / 0.756 | 0.751 | 0.769 / 0.769 |
+| C1 main | s0 r1 | 0.652 | 0.002 (0.002 / 0.002) | -0.9479 / -0.8454 | 0.708 / 0.743 | 0.737 | 0.757 / 0.757 |
+| C1 main | s0 r2 | 0.638 | 0.001 (0.001 / 0.001) | -1.0128 / -0.8535 | 0.709 / 0.745 | 0.739 | 0.761 / 0.760 |
+| C1 main | s1 r0 | 0.354 | 0.029 (0.029 / 0.029) | -0.8779 / -0.8040 | 0.704 / 0.733 | 0.745 | 0.783 / 0.781 |
+| C1 main | s1 r1 | 0.350 | 0.005 (0.006 / 0.005) | -0.8722 / -0.8215 | 0.703 / 0.731 | 0.743 | 0.780 / 0.779 |
+| C1 main | s1 r2 | 0.350 | 0.002 (0.002 / 0.002) | -0.9009 / -0.8294 | 0.704 / 0.731 | 0.742 | 0.779 / 0.778 |
+
+**The prediction is missed: 0 of 6** (|q* − learned mass on A| ≤ 0.05 in none), **and the fixed-mass reading is
+refuted.** The facts:
+- q* is 0.668–0.679 on s0 and 0.343–0.348 on s1 (oracle main), against a learned mass on A of 0.13–0.16 (0.007 in
+  s1 r1). C1 main: q* 0.638–0.663 on s0 and 0.350–0.354 on s1, against 0.001–0.029.
+- The learned favorite's objective beats the best fixed mass in 2 of 6 oracle runs (s0 r1, s1 r0) and 6 of 6 C1 runs
+  (by 0.05–0.16). So it varies its mass on A per failure, on something other than the match (its mass on A is the
+  same on both kinds); what it varies on is unknown.
+- q* tracks the walkers' collision cost. On the score trees, (empty, A) against (A, A) revises 0.9955 / 0.9905 on
+  long s0 and 0.9940 / 0.9538 on long s1: A costs 0.5% of mismatches on s0 and 4% on s1.
+- On s0, the learned favorite's objective is within 0.004 of the objective at q* (oracle main: 0.0036, 0.0037,
+  0.0007). The favorite's objective is nearly flat in its mass on A. (The objective at a fixed q equal to the learned
+  mass was not computed; the comparison is between the learned favorite and the best fixed mass.)
+- Oracle main, rows 2 and 3 (always empty, always A): 0.880–0.883 and 0.896–0.899 on s0; 0.867–0.879 and 0.867–0.881
+  on s1. C1 main, rows 4 and 5: 0.757–0.783, agreeing within 0.002.
+
+**Correction, recorded as such:** the collision share assumed when the reading was formed (about 5–6%) was a guess,
+not taken from the tables. The measured cost is 0.5% on s0 and 4% on s1.
+
+**The conclusion of the step with independent merges is unchanged.** The recorded reading stands (an own merge
+doesn't help under the strong signal; the block isn't only the sharing). A reaches the favorite's own o″, but it isn't
+named conditionally on the match. The favorite's objective is nearly flat in A, so its signal is weak.
+
+**This closes the hintable walker's learned-walker line; nothing else is run.**
 
 ## Open directions
 
