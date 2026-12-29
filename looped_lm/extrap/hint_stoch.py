@@ -451,6 +451,59 @@ def precheck_report(dirs: list) -> dict:
     return print_precheck(results)
 
 
+# ---------------------------------------------------------------- a post-hoc check: a common best pair per failure
+
+def no_common_optimum(S: dict, cutoff: float) -> dict:
+    """Under one rule's two tables, on a set's valid trees, per kind of failure (R_i of a pair: its success under
+    table i, keep on matched failures, revise on mismatched ones): the share of failures where no single pair of the
+    49 reaches both max R_0 and max R_1 (a table with no successful pair has every pair at its max). Where it is 0,
+    J_old and J_new share their optimum per failure. Also the share of failures in the loss (both tables with a
+    successful pair) and the first share among those."""
+    v = S["valid"]
+    C = [c[v] for c, _ in rule_codes(S, cutoff)]
+    out = {"cutoff": cutoff, "n": int(v.sum())}
+    for kind, want in (("match", KEEP), ("mismatch", REVISE)):
+        R = [c == want for c in C]
+        mx = [r.any(1, keepdim=True) for r in R]
+        common = ((R[0] == mx[0]) & (R[1] == mx[1])).any(1)
+        both = mx[0][:, 0] & mx[1][:, 0]
+        out[kind] = {"share": float((~common).double().mean()), "in_loss": float(both.double().mean()),
+                     "share_in_loss": float((~common & both).double().sum() / both.double().sum().clamp_min(1))}
+    return out
+
+
+def optimum_check(dirs: list, cutoffs: str) -> dict:
+    """The check per pool run, from pool.pt and sets.pt: greedy, then each cutoff, on the score trees and on the pool;
+    written to optimum.json in the run (read back when present) and printed. No training, no walker."""
+    cuts = [0.0] + [float(x) for x in cutoffs.split(",")]
+    res = {}
+    for d in dirs:
+        op = os.path.join(d, "optimum.json")
+        if os.path.exists(op):
+            with open(op) as f:
+                res[d] = json.load(f)
+            continue
+        P = torch.load(os.path.join(d, "pool.pt"), map_location="cpu", weights_only=False)
+        S = torch.load(os.path.join(d, "sets.pt"), map_location="cpu", weights_only=False)
+        r = {"run": os.path.basename(d.rstrip("/")), "seed": P["meta"]["seed"], "cutoffs": cuts,
+             "sets": {"score": [no_common_optimum(S["score"], c) for c in cuts],
+                      "pool": [no_common_optimum(P, c) for c in cuts]}}
+        with open(op + ".tmp", "w") as f:
+            json.dump(r, f, indent=1)
+        os.replace(op + ".tmp", op)
+        res[d] = r
+    print("| walker | trees | rule | valid | matched: no common best pair / in the loss / of those | mismatched: the same |")
+    print("|---|---|---|---|---|---|")
+    for r in res.values():
+        for key, name in (("score", "score"), ("pool", "pool")):
+            for x in r["sets"][key]:
+                rule = "greedy" if x["cutoff"] == 0 else f"{x['cutoff']:.2f}"
+                print(f"| long s{r['seed']} | {name} | {rule} | {x['n']:,} | "
+                      + " | ".join(f"{x[k]['share']:.4f} / {x[k]['in_loss']:.4f} / {x[k]['share_in_loss']:.4f}"
+                                   for k in ("match", "mismatch")) + " |")
+    return res
+
+
 # ---------------------------------------------------------------- the head sets
 
 def labels_of(cutoffs: list) -> tuple:
@@ -1078,6 +1131,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
     p.add_argument("--precheck", nargs="+", default=None)
+    p.add_argument("--optimum", nargs="+", default=None)
     seen = set()
     for C in (StochConfig, PoolConfig):
         for f in dataclasses.fields(C):
@@ -1100,6 +1154,9 @@ def main(argv=None):
         return
     if a.precheck:
         precheck_report(a.precheck)
+        return
+    if a.optimum:
+        optimum_check(a.optimum, a.cutoffs or "0.90,0.99")
         return
     if a.mode == "pool":
         build_pools(_cfg(PoolConfig, a))

@@ -7725,6 +7725,22 @@ def test_hint_stoch_parts():
     assert abs(p["collision"] - 1 / 8) < 1e-9 and abs(p0["collision"]) < 1e-12
     assert abs(p["invalid"]["A_A1"] - 1 / 8) < 1e-9 and abs(p["rise"]["A_A1"] - 1 / 8) < 1e-9
     assert p["fires"]["empty_A1"] == 0.25 and p["fires"]["A_A1"] == 0.25
+    # the post-hoc check: no single pair best under both tables. Tree 0: pair 1 keeps in the low table and revises in
+    # the high one, pair 2 keeps only in the low one, pair 3 only in the high one (matched: no common best pair;
+    # mismatched: the low table has no successful pair, so every pair is at its max); tree 1: pair 1 keeps in both;
+    # tree 2: an invalid first walk, not counted
+    go, fo = torch.zeros(3, 49, dtype=torch.int8), torch.zeros(3, 49, dtype=torch.int8)
+    sh, lo = torch.ones(3, 49), torch.zeros(3, 49, dtype=torch.bool)
+    go[0, 1], fo[0, 1], sh[0, 1], lo[0, 1] = hs.KEEP, hs.REVISE, 0.7, True
+    fo[0, 2], sh[0, 2], lo[0, 2] = hs.KEEP, 0.7, False
+    fo[0, 3], sh[0, 3], lo[0, 3] = hs.KEEP, 0.7, True
+    go[1, 1] = hs.KEEP
+    go[2], fo[2], sh[2] = go[0], fo[0], sh[0]
+    So = {**_stoch_S(go, fo, sh, lo), "valid": torch.tensor([True, True, False])}
+    o0, o8 = hs.no_common_optimum(So, 0.0), hs.no_common_optimum(So, 0.8)
+    assert o0["n"] == 2 and o0["match"]["share"] == 0.0 and o0["mismatch"]["share"] == 0.0
+    assert o8["match"] == {"share": 0.5, "in_loss": 1.0, "share_in_loss": 0.5}
+    assert o8["mismatch"] == {"share": 0.0, "in_loss": 0.0, "share_in_loss": 0.0}
     # the starting gradient on one table equals hint_learned.quantities' grad (both slots uniform over 2,049 entries)
     N = 40
     codes = torch.as_tensor(rng.choice([0, 1, 2], (N, 49), p=[0.3, 0.4, 0.3]), dtype=torch.int8)
@@ -7896,6 +7912,13 @@ def test_hint_stoch_runs():
             assert torch.equal(torch.where(P["g_ext"] == hs.WRONG, torch.zeros_like(P["g_ext"]), P["g_ext"]),
                                P["codes"].to(P["g_ext"].dtype))
             assert bool((P["f_ext"] != P["g_ext"]).any())
+            # the post-hoc check on the pool run: greedy has a common best pair everywhere; written and read back
+            oc = hs.optimum_check([sp], "0.90,0.99")[sp]
+            assert oc["cutoffs"] == [0.0, 0.9, 0.99] and oc["seed"] == 0
+            assert all(oc["sets"][k][0][c]["share"] == 0.0 for k in ("score", "pool") for c in ("match", "mismatch"))
+            assert oc["sets"]["score"][1] == hs.no_common_optimum(S["score"], 0.9)
+            assert oc["sets"]["pool"][2] == hs.no_common_optimum(P, 0.99)
+            assert hs.optimum_check([sp], "0.90,0.99")[sp] == oc
             kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
                       probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
                       walker_step=5, eval_bs=4)
