@@ -8066,7 +8066,7 @@ on even trees and scored on odd). `hint_assign --heads` reads it. Output, as pro
   - in its output, A 0.368–0.435 (oracle) and 0.371–0.471 (C1) on matched failures, 0.986–0.995 and 0.934–0.944 on
     mismatched ones; A₁ 0.933–0.983 matched, 0.109–0.226 mismatched.
 
-## Hintable walker, step 5: the stochastic walker
+## Hintable walker, step 5: the stochastic walker (J_new learns the favorite at H in 3 of 4 cells on both walkers, at L only with the independent oracle; J_old in no cell; predictions 1, 2, 3, 5 met, 4 missed)
 
 The reference is `docs/Stochastic_walker_proposal.md` (draft 3). Code: `hint_stoch.py`; the partial teacher in
 `frozen.handoff_vector`; `hint_walker.greedy_walks` with `top2_at` and `teacher`. This section records the design and
@@ -8333,6 +8333,157 @@ python -m looped_lm.extrap.hint_stoch --report checkpoints/extrap/blrS_s?_r?
 L40S), plus the evaluation under three rules, the swap test and the probes: about 1.5–2 hours on L40S. The limit is 4
 hours, because another GPU type may be slower; a preempted job resumes from its checkpoint when resubmitted. In all,
 about 10–12 GPU-hours.
+
+### Result (J_new learns the favorite at H in 3 of 4 cells on both walkers, at L only with the independent oracle; J_old in no cell; predictions 1, 2, 3, 5 met, 4 missed)
+
+Six jobs: blrS_s0_r0, s0_r2, s1_r0 and s1_r2 on L40S; blrS_s0_r1 on A100-PCIE-40GB, blrS_s1_r1 on A100 80GB PCIe (the
+device recorded in each run; the pool on L40S). About 58–86 minutes each, from the files' times; the median step
+311–509 ms. Output of `hint_stoch --report`, as produced; the table below is from the six result.json files.
+
+**The score trees** (identical in the three replicates of each walker, the A100 runs included):
+
+| walker | greedy: G / collision cost | L: G / S / collision cost | H: G / S / collision cost |
+|---|---|---|---|
+| long s0 | +0.0236 / +0.0050 | +0.1008 / 0.2005 / +0.0103 | +0.2128 / 0.4241 / +0.0214 |
+| long s1 | +0.0423 / +0.0407 | +0.1333 / 0.2671 / +0.0551 | +0.2764 / 0.5543 / +0.1016 |
+
+**The criterion** (expected overall ≥ 0.70 and the favorite-off drop on matched retries ≥ G/2 in the same seed, in at
+least 2 of 3 seeds per walker, at the cell's own cutoff); seeds meeting it, of 3:
+
+| cell | long s0, L | long s0, H | long s1, L | long s1, H |
+|---|---|---|---|---|
+| oracle, independent, J_new | 3: learned | 3: learned | 3: learned | 3: learned |
+| oracle, shared, J_new | 0 | 3: learned | 0 | 2: learned |
+| C1, independent, J_new | 0 | 2: learned | 1 | 3: learned |
+| C1, shared, J_new | 0 | 0 | 0 | 0 |
+| each J_old cell (8 per walker) | 0 | 0 | 0 | 0 |
+
+The J_new main head sets at their own cutoff, per seed:
+
+| cell (J_new) | walker | cutoff | seed | expected overall | drop on matched retries (G/2) | meets | retries: match / mismatch | favorite on A: match / mismatch | swap fraction: match / mismatch | clipped |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oracle independent | long s0 | L | r0 | 0.7293 | 0.077 (0.050) | yes | 0.945 / 0.488 | 0.77 / 0.39 | 0.36 / 0.43 | 0.71 |
+| oracle independent | long s0 | L | r1 | 0.7286 | 0.077 (0.050) | yes | 0.938 / 0.491 | 0.79 / 0.41 | 0.37 / 0.48 | 0.72 |
+| oracle independent | long s0 | L | r2 | 0.7276 | 0.077 (0.050) | yes | 0.936 / 0.489 | 0.77 / 0.39 | 0.36 / 0.43 | 0.71 |
+| oracle independent | long s1 | L | r0 | 0.7228 | 0.103 (0.067) | yes | 0.932 / 0.487 | 0.80 / 0.19 | 0.59 / 0.63 | 0.71 |
+| oracle independent | long s1 | L | r1 | 0.7228 | 0.100 (0.067) | yes | 0.934 / 0.486 | 0.78 / 0.18 | 0.57 / 0.60 | 0.69 |
+| oracle independent | long s1 | L | r2 | 0.7241 | 0.096 (0.067) | yes | 0.937 / 0.487 | 0.74 / 0.15 | 0.58 / 0.61 | 0.71 |
+| oracle independent | long s0 | H | r0 | 0.7293 | 0.183 (0.106) | yes | 0.949 / 0.486 | 0.88 / 0.26 | 0.59 / 0.74 | 0.69 |
+| oracle independent | long s0 | H | r1 | 0.7274 | 0.185 (0.106) | yes | 0.946 / 0.484 | 0.89 / 0.27 | 0.60 / 0.78 | 0.70 |
+| oracle independent | long s0 | H | r2 | 0.7293 | 0.186 (0.106) | yes | 0.948 / 0.487 | 0.90 / 0.30 | 0.58 / 0.73 | 0.69 |
+| oracle independent | long s1 | H | r0 | 0.7236 | 0.244 (0.138) | yes | 0.942 / 0.484 | 0.91 / 0.09 | 0.79 / 0.84 | 0.68 |
+| oracle independent | long s1 | H | r1 | 0.7210 | 0.239 (0.138) | yes | 0.929 / 0.485 | 0.89 / 0.08 | 0.79 / 0.83 | 0.67 |
+| oracle independent | long s1 | H | r2 | 0.7201 | 0.230 (0.138) | yes | 0.928 / 0.484 | 0.86 / 0.06 | 0.77 / 0.82 | 0.68 |
+| oracle shared | long s0 | L | r0 | 0.7113 | 0.008 (0.050) | no | 0.866 / 0.492 | 0.09 / 0.09 | -0.01 / 0.01 | 0.69 |
+| oracle shared | long s0 | L | r1 | 0.7089 | 0.008 (0.050) | no | 0.861 / 0.489 | 0.09 / 0.08 | 0.01 / 0.01 | 0.69 |
+| oracle shared | long s0 | L | r2 | 0.7113 | 0.008 (0.050) | no | 0.867 / 0.491 | 0.10 / 0.09 | -0.00 / 0.03 | 0.69 |
+| oracle shared | long s1 | L | r0 | 0.7014 | 0.016 (0.067) | no | 0.838 / 0.491 | 0.14 / 0.03 | 0.09 / 0.11 | 0.71 |
+| oracle shared | long s1 | L | r1 | 0.7038 | 0.015 (0.067) | no | 0.850 / 0.490 | 0.14 / 0.03 | 0.09 / 0.11 | 0.70 |
+| oracle shared | long s1 | L | r2 | 0.6999 | 0.016 (0.067) | no | 0.834 / 0.490 | 0.15 / 0.03 | 0.09 / 0.12 | 0.70 |
+| oracle shared | long s0 | H | r0 | 0.7095 | 0.115 (0.106) | yes | 0.863 / 0.490 | 0.59 / 0.04 | 0.50 / 0.60 | 0.75 |
+| oracle shared | long s0 | H | r1 | 0.7089 | 0.117 (0.106) | yes | 0.862 / 0.489 | 0.58 / 0.05 | 0.51 / 0.60 | 0.76 |
+| oracle shared | long s0 | H | r2 | 0.7093 | 0.121 (0.106) | yes | 0.861 / 0.490 | 0.61 / 0.04 | 0.54 / 0.60 | 0.77 |
+| oracle shared | long s1 | H | r0 | 0.6999 | 0.159 (0.138) | no | 0.836 / 0.489 | 0.62 / 0.02 | 0.56 / 0.61 | 0.87 |
+| oracle shared | long s1 | H | r1 | 0.7072 | 0.199 (0.138) | yes | 0.869 / 0.487 | 0.77 / 0.02 | 0.70 / 0.77 | 0.86 |
+| oracle shared | long s1 | H | r2 | 0.7044 | 0.180 (0.138) | yes | 0.857 / 0.487 | 0.68 / 0.02 | 0.63 / 0.66 | 0.87 |
+| C1 independent | long s0 | L | r0 | 0.6992 | 0.043 (0.050) | no | 0.863 / 0.469 | 0.46 / 0.41 | 0.05 / 0.09 | 0.94 |
+| C1 independent | long s0 | L | r1 | 0.7015 | 0.045 (0.050) | no | 0.878 / 0.466 | 0.46 / 0.40 | 0.06 / 0.09 | 0.94 |
+| C1 independent | long s0 | L | r2 | 0.6981 | 0.044 (0.050) | no | 0.860 / 0.468 | 0.47 / 0.42 | 0.05 / 0.08 | 0.94 |
+| C1 independent | long s1 | L | r0 | 0.7011 | 0.082 (0.067) | yes | 0.879 / 0.470 | 0.67 / 0.18 | 0.45 / 0.50 | 0.93 |
+| C1 independent | long s1 | L | r1 | 0.6971 | 0.070 (0.067) | no | 0.871 / 0.466 | 0.56 / 0.21 | 0.33 / 0.34 | 0.93 |
+| C1 independent | long s1 | L | r2 | 0.6962 | 0.069 (0.067) | no | 0.862 / 0.468 | 0.55 / 0.19 | 0.34 / 0.36 | 0.92 |
+| C1 independent | long s0 | H | r0 | 0.7015 | 0.150 (0.106) | yes | 0.886 / 0.462 | 0.74 / 0.27 | 0.45 / 0.77 | 0.93 |
+| C1 independent | long s0 | H | r1 | 0.7013 | 0.155 (0.106) | yes | 0.882 / 0.464 | 0.78 / 0.34 | 0.42 / 0.66 | 0.94 |
+| C1 independent | long s0 | H | r2 | 0.6983 | 0.145 (0.106) | no | 0.866 / 0.465 | 0.73 / 0.29 | 0.42 / 0.66 | 0.94 |
+| C1 independent | long s1 | H | r0 | 0.7018 | 0.224 (0.138) | yes | 0.888 / 0.466 | 0.87 / 0.10 | 0.71 / 0.82 | 0.93 |
+| C1 independent | long s1 | H | r1 | 0.7033 | 0.219 (0.138) | yes | 0.899 / 0.464 | 0.83 / 0.08 | 0.71 / 0.82 | 0.92 |
+| C1 independent | long s1 | H | r2 | 0.7000 | 0.210 (0.138) | yes | 0.874 / 0.470 | 0.81 / 0.08 | 0.69 / 0.77 | 0.92 |
+| C1 shared | long s0 | L | r0 | 0.6917 | 0.002 (0.050) | no | 0.832 / 0.469 | 0.03 / 0.07 | -0.04 / -0.04 | 0.93 |
+| C1 shared | long s0 | L | r1 | 0.6915 | 0.003 (0.050) | no | 0.826 / 0.472 | 0.04 / 0.08 | -0.05 / -0.04 | 0.93 |
+| C1 shared | long s0 | L | r2 | 0.6897 | 0.003 (0.050) | no | 0.813 / 0.475 | 0.05 / 0.08 | -0.04 / -0.04 | 0.94 |
+| C1 shared | long s1 | L | r0 | 0.6844 | 0.003 (0.067) | no | 0.798 / 0.477 | 0.05 / 0.04 | -0.01 / 0.02 | 0.93 |
+| C1 shared | long s1 | L | r1 | 0.6819 | 0.003 (0.067) | no | 0.800 / 0.471 | 0.05 / 0.04 | -0.00 / 0.01 | 0.92 |
+| C1 shared | long s1 | L | r2 | 0.6832 | 0.002 (0.067) | no | 0.792 / 0.477 | 0.05 / 0.03 | -0.01 / 0.01 | 0.93 |
+| C1 shared | long s0 | H | r0 | 0.6836 | 0.095 (0.106) | no | 0.791 / 0.474 | 0.51 / 0.07 | 0.38 / 0.52 | 0.96 |
+| C1 shared | long s0 | H | r1 | 0.6853 | 0.096 (0.106) | no | 0.800 / 0.473 | 0.50 / 0.08 | 0.37 / 0.54 | 0.96 |
+| C1 shared | long s0 | H | r2 | 0.6854 | 0.101 (0.106) | no | 0.798 / 0.474 | 0.54 / 0.08 | 0.40 / 0.57 | 0.96 |
+| C1 shared | long s1 | H | r0 | 0.6806 | 0.126 (0.138) | no | 0.786 / 0.475 | 0.49 / 0.04 | 0.42 / 0.46 | 0.97 |
+| C1 shared | long s1 | H | r1 | 0.6782 | 0.123 (0.138) | no | 0.776 / 0.475 | 0.50 / 0.04 | 0.41 / 0.47 | 0.96 |
+| C1 shared | long s1 | H | r2 | 0.6771 | 0.129 (0.138) | no | 0.768 / 0.477 | 0.52 / 0.04 | 0.43 / 0.48 | 0.97 |
+
+The masses are mean class probabilities under the full softmax on the visited score trees; the swap fractions are the
+swap test's losses over their references at the cell's own cutoff; the clipped column is the fraction of steps on which
+the clip at 1.0 bound. The J_old head sets: expected overall 0.681–0.710 at L and 0.648–0.683 at H, the favorite-off
+drop on matched retries −0.003 to +0.002. The greedy baselines under greedy execution: expected overall 0.700–0.729.
+
+**Predictions:**
+1. **Met** (recorded with the pre-check): 0.90, 0.95 and 0.99 eligible.
+2. **Met.** Under J_new at H, independent oracle, independent C1 and shared oracle are each learned on both walkers.
+   Shared C1, reported, not predicted: learned on neither (its drop 0.095–0.101 against 0.106 on long s0, 0.123–0.129
+   against 0.138 on long s1; overall 0.677–0.685).
+3. **Met.** J_old learns the favorite in no cell, at either cutoff.
+4. **Missed, on the favorite-off condition.** Under greedy execution, the independent J_new heads trained at H against
+   the paired greedy baseline; per seed, the matched gain / the favorite-off difference / the overall gain:
+
+   | walker, source | r0 | r1 | r2 | held |
+   |---|---|---|---|---|
+   | long s0, oracle | +0.0299 / +0.0121 / +0.0073 | +0.0244 / +0.0056 / +0.0044 | +0.0267 / +0.0105 / +0.0062 | no |
+   | long s0, C1 | +0.0280 / +0.0101 / +0.0042 | +0.0336 / +0.0157 / +0.0050 | +0.0092 / −0.0072 / +0.0031 | no |
+   | long s1, oracle | +0.0325 / +0.0002 / +0.0092 | +0.0342 / +0.0024 / +0.0083 | +0.0248 / −0.0054 / +0.0053 | yes |
+   | long s1, C1 | +0.0185 / −0.0153 / +0.0041 | +0.0446 / +0.0114 / +0.0086 | +0.0230 / −0.0114 / +0.0063 | no |
+
+5. **Met.** The shared J_new oracle at H, executed at H on long s1: the swap loss on mismatched retries +0.0623,
+   +0.0785, +0.0675 against the reference +0.1016 (fractions 0.61, 0.77, 0.66).
+
+**The readings, by the rule recorded beforehand:**
+- **At H,** only J_new passes for oracle independent, oracle shared and C1 independent, on both walkers: rewarding
+  success on each tie outcome separately is what makes the favorite learnable with a learned walker. C1 shared:
+  neither passes.
+- **At L,** only J_new passes for oracle independent, on both walkers; every other (source, merge): neither passes.
+- **L against H:** oracle shared J_new and C1 independent J_new pass at H but not at L, on both walkers: by the
+  recorded reading, learnability depends on the size of the signal between those values of G and S (not a
+  threshold). Oracle independent J_new passes at both; every J_old cell and C1 shared J_new at neither.
+
+**The controls:** expected overall 0.490–0.498 in all 72 (12 per job); the favorite-off drop on matched retries −0.001
+to +0.051 at their own cutoffs; clipped 0.00–0.30. The largest drop is blrS_s1_r1's (long s1, head seed 101, A100)
+`oracle_req_off_indep_new_H`: the oracle source, the requirement withheld, J_new, trained and executed at H. Drop
+0.0505 (G/2 there is 0.138), expected overall 0.4908. Its favorite's mass on A is 0.1825 on matched failures and 0.1825
+on mismatched ones (per condition 0.1829 / 0.1821 / 0.1829 / 0.1821; the rest on empty, 0.81); it cannot see the
+requirement, so it cannot condition on the match. **Recorded as a favorite that pays without the match** (favoring A
+everywhere), not as leakage. The next two are of the same kind, on blrS_s1_r0 at H: oracle 0.025, C1 0.044, overall
+0.491–0.492.
+
+**Reported, not read:**
+- **The 0.70 line is harder at H.** The tie rule lowers the attainable overall success: the J_old heads reach
+  0.648–0.683 at H against 0.681–0.710 at L. Three cell verdicts would change with the line moved by 0.004, all on
+  seeds whose drop clears G/2: C1 independent J_new at H on long s0 (0.7015, 0.7013, 0.6983: learned), at H on long s1
+  (0.7018, 0.7033, 0.7000: learned), at L on long s1 (0.7011, 0.6971, 0.6962: not learned). Oracle shared J_new at H
+  on long s1, r0, fails at 0.6999 with its drop clearing; the cell is learned on the other two seeds.
+- **The L-against-H reading rests on different grounds by cell:**
+  - shared oracle J_new fails at L on the favorite: drop 0.008 (long s0) and 0.015–0.016 (long s1) against G/2 0.050
+    and 0.067;
+  - independent C1 J_new on long s1 fails at L on the overall line (0.6962–0.7011), with its drop clearing G/2 in
+    every seed (0.069–0.082 against 0.067);
+  - independent C1 J_new on long s0 fails at L on both, narrowly: drop 0.043–0.045 against 0.050, overall
+    0.6981–0.7015.
+
+  So "learnability depends on the size of the signal" holds cleanly for shared oracle only.
+- **Prediction 4, missed on the favorite-off condition.** The matched gain under greedy execution is real (+0.009 to
+  +0.045, ≥ 0.01 in 11 of 12), but with the favorite disabled in both, the heads still differ by up to ±0.016. So
+  stochastic training changed more of the head than the favorite.
+- **The independent favorites' mismatched mass on A tracks the collision cost across walkers:** at H, 0.26–0.34 on
+  long s0 (oracle 0.26–0.30, C1 0.27–0.34; collision cost 0.021) against 0.06–0.10 on long s1 (0.10); at L,
+  0.39–0.42 on long s0 (0.010) against 0.15–0.21 on long s1 (0.055).
+- **The J_new favorites condition on the match.** Shared oracle at H puts 0.58–0.77 on A on matched failures and
+  0.02–0.05 on mismatched ones. The mismatched swap fractions at H: 0.66–0.84 in the independent cells, 0.60–0.77 for
+  the shared oracle.
+- **Shared oracle at L barely uses the favorite:** drop 0.008–0.016 and mass on A 0.09–0.15 on matched failures,
+  against 0.077–0.103 and 0.74–0.80 for the independent oracle at L.
+- **The tables are GPU-independent:** G, S and the collision cost are identical across the three replicates of each
+  walker, the A100 runs included. The head training differs by device, as expected.
+- **The clip fractions:** J_new main cells 0.67–0.97 (oracle independent 0.67–0.72, oracle shared 0.69–0.87, C1
+  independent 0.92–0.94, C1 shared 0.92–0.97); J_old 0.62–0.91; the greedy baselines 0.67–0.92; the controls
+  0.00–0.30.
 
 ## Open directions
 
