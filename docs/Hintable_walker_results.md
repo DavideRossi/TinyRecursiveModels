@@ -143,7 +143,20 @@ log(mean_i R_i); the new objective is mean_i log R_i.
 [pre-check][stochpre], [result][stoch]). This is the README's step 5. The
 learned walker's retry is randomized at X only: when the leader's share of
 its top two outputs is below a cutoff, a coin decides between them. A rule
-set before training chose two cutoffs, L = 0.90 and H = 0.99.
+set before training chose two cutoffs, L = 0.90 and H = 0.99. Which cells
+learned the favorite, by the criterion, on both walkers:
+
+| Training | Independent oracle | Shared oracle | Independent C1 | Shared C1 |
+|---|---|---|---|---|
+| Greedy | – | – | – | – |
+| L, J_old | – | – | – | – |
+| H, J_old | – | – | – | – |
+| L, J_new | learned | – | – | – |
+| H, J_new | learned | learned | learned | – |
+
+Making the walker less predictable did very little by itself. Rewarding the
+head for hints that overcome the unpredictability changed what it learned.
+
 - **How decisive the favorite becomes.** On the score trees, adding "favor
   A" to "avoid A₁" gains 0.10 and 0.13 of matched retries at L, and 0.21 and
   0.28 at H (long s0 and long s1). Under greedy execution it gained 0.02 and
@@ -168,10 +181,25 @@ set before training chose two cutoffs, L = 0.90 and H = 0.99.
   The independent favorites' mass on A on mismatches tracks the collision
   cost: 0.26–0.34 on long s0 against 0.06–0.10 on long s1, where a collision
   costs five times more.
-- **Under greedy execution, the gain partly transfers.** Heads trained at H
-  beat greedy-trained baselines on matched retries by 0.009–0.045. But with
-  the favorite disabled in both, they still differ by up to ±0.016, so
-  training under the coin changed more of the head than the favorite.
+- **Under greedy execution, the favorite's usefulness survives** (a post hoc
+  measurement). The independent J_new heads trained at H beat their
+  greedy-trained baselines on matched retries by 0.009–0.045. With the
+  favorite disabled in both, they still differ by up to ±0.016, which is why
+  prediction 4 missed: training under the coin changed more of the head than
+  the favorite. Subtracting the second difference from the first isolates
+  the favorite's own added contribution:
+  - it is positive in all 12 runs: 1.6–1.9 points of matched retries on long
+    s0, 3.0–3.4 on long s1;
+  - that is about three quarters of what an ideal favorite adds under greedy
+    execution (0.024 and 0.042): 74% and 77%;
+  - overall success rises by 0.3–0.9 points, 0.60 on average, positive in
+    every run.
+- **Shared C1 acquired the favorite without the criterion's reliability.**
+  At H, disabling its favorite costs 0.095–0.129 of matched retries, just
+  under the G/2 line (0.106–0.138), and its swap fractions are 0.37–0.57.
+  The mechanism emerged; what it lacks is reliability. Its overall success
+  (0.677–0.685) sits furthest below the 0.70 line, with the lowest matched
+  retries of any J_new cell at H (0.77–0.80).
 - **A control that cannot see the requirement learned to favor A
   everywhere** (0.18 of its mass on A on both kinds). It pays at H without
   the match, and it is not leakage.
@@ -186,7 +214,13 @@ gradient.**
   negative on average.
 - **Log inside the walker's randomness:** the same hint gets a gradient of
   order 1 wherever it decides the outcome.
-- **The best policy is the same under both;** only the path to it differs.
+- **With the procedural walker, the best policy is the same under both;**
+  only the path to it differs. With the learned walker and its two tables,
+  this holds only where one hint pair is best under both tie outcomes.
+  Otherwise J_new prefers hints that are safe under both, and its optimum
+  can differ. The forcing pair keeps the walker confident (the coin fires on
+  at most 0.1% of trees under it), so equivalence is expected on nearly all
+  failures. It has not been checked.
 - **It generalizes:** any walker whose randomness can be held fixed for an
   episode allows it, by evaluating every hint under the same noise. A
   language model's sampling noise is the obvious case.
@@ -233,10 +267,13 @@ slot, so conditioning was free to skip. With the learned walker and its
 coin, collisions cost 0.02–0.10 of revisions at H. The favorites conditioned
 (swap fractions 0.60–0.84), and more where the cost was higher.
 
-**6. Training under a walker that samples changes more than the hint it
-targets.** Under greedy execution, heads trained with the coin kept part of
-their gain on matched retries. But they also differed from greedy-trained
-heads with the favorite disabled, so the rest of the head changed too.
+**6. A favorite trained under a walker that samples stays useful when the
+walker decodes greedily, though training changes more than the favorite.**
+Under greedy execution, the favorite's own contribution, against
+greedy-trained heads, grew in every run, by about three quarters of what an
+ideal favorite adds there (a post hoc measurement). With the favorite
+disabled, the heads still differed from their baselines, so the rest of the
+head changed too.
 
 ## Predictions that missed
 
@@ -257,7 +294,8 @@ heads with the favorite disabled, so the rest of the head changed too.
 - **Step 5's prediction 4, transfer to greedy execution:** the gain on
   matched retries was real, but the heads also differed with the favorite
   disabled (up to ±0.016 against 0.005 allowed), so the gain isn't carried
-  by the favorite alone.
+  by the favorite alone. A post hoc measurement (step 8) shows the
+  favorite's own contribution grew in all 12 runs.
 
 Each of these is recorded in the README as produced, with its correction.
 
@@ -270,19 +308,30 @@ Each of these is recorded in the README as produced, with its correction.
 - **The subtraction reading.** Removing each head's contribution to o″ and
   checking the favorite's mass on A would test it, for the uniform walker
   and for the shared oracle under the coin.
-- **C1 with the shared merge.** It falls short with the uniform walker (by
-  0.012 on the overall line) and with the coin at both cutoffs (its drop
-  0.095–0.129 against G/2 of 0.106–0.138). It is the most-clipped cell in
-  both (0.92–0.98 of steps). The cause is not established.
+- **C1 with the shared merge: capability without reliability.** It falls
+  short with the uniform walker (by 0.012 on the overall line) and with the
+  coin at both cutoffs. At H its favorite works and conditions (a drop of
+  0.095–0.129 against G/2 of 0.106–0.138; swap fractions 0.37–0.57), but
+  its overall success stays at 0.677–0.685. It is the most-clipped cell in
+  both experiments (0.92–0.98 of steps). What limits its reliability is not
+  established.
+- **Whether the two objectives share an optimum with the learned walker.**
+  This holds wherever one hint pair is best under both tie outcomes. The
+  share of failures where no pair is, counted from the pools per walker and
+  cutoff, would settle it.
 - **The signal needed.** Between the greedy walker's 2.5–4.3% and the coin's
   10–28%, where learning starts, and how much sharing moves that point, is
   bracketed, not measured.
 - **For retrofitting:** a frozen language model is a walker with
   randomness. A feedback head trained on the log of success averaged over
   its samples would meet the same flat start. Holding the sampling noise
-  fixed and taking the log per noise draw is the direct translation. A head
-  trained under sampling also keeps part of its gain when the model decodes
-  greedily, but the change is not confined to the hint it targets.
+  fixed and taking the log per noise draw is the direct translation. But
+  the toy enumerates its 49 hint pairs and computes the expectation over the
+  head's hints exactly. With unrestricted latent feedback, that inner
+  expectation has to be estimated, and the log of an estimate is biased:
+  carrying the objective over is a research problem in its own right. A head
+  trained under sampling also kept part of its gain when the walker decoded
+  greedily, but the change was not confined to the hint it targets.
 
 [proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/docs/Hintable_walker_proposal.md
 [pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6008
