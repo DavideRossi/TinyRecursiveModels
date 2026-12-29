@@ -458,31 +458,37 @@ def no_common_optimum(S: dict, cutoff: float) -> dict:
     table i, keep on matched failures, revise on mismatched ones): the share of failures where no single pair of the
     49 reaches both max R_0 and max R_1 (a table with no successful pair has every pair at its max). Where it is 0,
     J_old and J_new share their optimum per failure. Also the share of failures in the loss (both tables with a
-    successful pair) and the first share among those."""
+    successful pair) and the first share among those. And the share of failures where the rule policy reaches the
+    per-failure maximum in both tables (rule, with the failures where it doesn't: rule_misses): (A, A1) on a match,
+    (empty, A) on a mismatch, from names in the record and conditioned only on the match."""
     v = S["valid"]
     C = [c[v] for c, _ in rule_codes(S, cutoff)]
     out = {"cutoff": cutoff, "n": int(v.sum())}
-    for kind, want in (("match", KEEP), ("mismatch", REVISE)):
+    for kind, want, j in (("match", KEEP, pid(hd.A, hd.A1)), ("mismatch", REVISE, pid(hd.EMPTY, hd.A))):
         R = [c == want for c in C]
         mx = [r.any(1, keepdim=True) for r in R]
         common = ((R[0] == mx[0]) & (R[1] == mx[1])).any(1)
         both = mx[0][:, 0] & mx[1][:, 0]
+        rule = (R[0][:, j] == mx[0][:, 0]) & (R[1][:, j] == mx[1][:, 0])
         out[kind] = {"share": float((~common).double().mean()), "in_loss": float(both.double().mean()),
-                     "share_in_loss": float((~common & both).double().sum() / both.double().sum().clamp_min(1))}
+                     "share_in_loss": float((~common & both).double().sum() / both.double().sum().clamp_min(1)),
+                     "rule": float(rule.double().mean()), "rule_misses": int((~rule).sum())}
     return out
 
 
 def optimum_check(dirs: list, cutoffs: str) -> dict:
     """The check per pool run, from pool.pt and sets.pt: greedy, then each cutoff, on the score trees and on the pool;
-    written to optimum.json in the run (read back when present) and printed. No training, no walker."""
+    written to optimum.json in the run (read back when present and complete) and printed. No training, no walker."""
     cuts = [0.0] + [float(x) for x in cutoffs.split(",")]
     res = {}
     for d in dirs:
         op = os.path.join(d, "optimum.json")
         if os.path.exists(op):
             with open(op) as f:
-                res[d] = json.load(f)
-            continue
+                r = json.load(f)
+            if all("rule" in x[k] for xs in r["sets"].values() for x in xs for k in ("match", "mismatch")):
+                res[d] = r
+                continue                                 # else written before the rule policy's count: recomputed
         P = torch.load(os.path.join(d, "pool.pt"), map_location="cpu", weights_only=False)
         S = torch.load(os.path.join(d, "sets.pt"), map_location="cpu", weights_only=False)
         r = {"run": os.path.basename(d.rstrip("/")), "seed": P["meta"]["seed"], "cutoffs": cuts,
@@ -492,15 +498,18 @@ def optimum_check(dirs: list, cutoffs: str) -> dict:
             json.dump(r, f, indent=1)
         os.replace(op + ".tmp", op)
         res[d] = r
-    print("| walker | trees | rule | valid | matched: no common best pair / in the loss / of those | mismatched: the same |")
-    print("|---|---|---|---|---|---|")
+    print("| walker | trees | rule | valid | matched: no common best pair / in the loss / of those | mismatched: the same "
+          "| the rule policy at the maximum of both tables: matched (misses) | mismatched (misses) |")
+    print("|---|---|---|---|---|---|---|---|")
     for r in res.values():
         for key, name in (("score", "score"), ("pool", "pool")):
             for x in r["sets"][key]:
                 rule = "greedy" if x["cutoff"] == 0 else f"{x['cutoff']:.2f}"
                 print(f"| long s{r['seed']} | {name} | {rule} | {x['n']:,} | "
                       + " | ".join(f"{x[k]['share']:.4f} / {x[k]['in_loss']:.4f} / {x[k]['share_in_loss']:.4f}"
-                                   for k in ("match", "mismatch")) + " |")
+                                   for k in ("match", "mismatch")) + " | "
+                      + " | ".join(f"{x[k]['rule']:.4f} ({x[k]['rule_misses']:,})" for k in ("match", "mismatch"))
+                      + " |")
     return res
 
 

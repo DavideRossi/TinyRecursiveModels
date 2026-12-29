@@ -205,7 +205,7 @@ extrap/hint_merge.py    does the shared merge keep A from the favorite: the stag
 extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head; --diagnose: the favorite's class probabilities and the class-argmax decode on the final weights; --precheck: the favorite replaced, the learned disfavorite kept, expected scores: python -m looped_lm.extrap.hint_learned
 extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json; --fixed_mass: the best fixed mass on A on the final weights, the disfavorite kept: python -m looped_lm.extrap.hint_indep
 extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report; the feedback heads of the shared new-objective cells from result.json (--heads): python -m looped_lm.extrap.hint_assign
-extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X randomized below a cutoff (the two most probable outputs, the runner-up handed over by a partial teacher); one pool job for the walkers (step 4's trees with the greedy and the forced walks, the leader's share, the check, score and calibration trees' tables, the reproduction check against step 4's pools, the pre-check and the choice of L and H: --mode pool, --precheck); one training job per walker and head seed, L and H together (J_old and J_new over the two tie tables, shared and independent merges, the controls, the greedy baselines); the cross-evaluation under greedy, L and H execution, the swap test, the criterion, the predictions, the readings, the report; a post-hoc check from the pools, no training (a best pair common to both tie outcomes: --optimum): python -m looped_lm.extrap.hint_stoch
+extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X randomized below a cutoff (the two most probable outputs, the runner-up handed over by a partial teacher); one pool job for the walkers (step 4's trees with the greedy and the forced walks, the leader's share, the check, score and calibration trees' tables, the reproduction check against step 4's pools, the pre-check and the choice of L and H: --mode pool, --precheck); one training job per walker and head seed, L and H together (J_old and J_new over the two tie tables, shared and independent merges, the controls, the greedy baselines); the cross-evaluation under greedy, L and H execution, the swap test, the criterion, the predictions, the readings, the report; a post-hoc check from the pools, no training (a best pair common to both tie outcomes, the rule policy at both maxima: --optimum): python -m looped_lm.extrap.hint_stoch
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -8523,16 +8523,49 @@ on the valid first walks. Beside it:
 Under greedy execution the two tables are one, so the share there is 0 by construction.
 
 The pools' tensors (pool.pt, sets.pt) stay on the cluster, so the check runs as one short job (`hint_stoch
---optimum`: no walker, no training), any GPU. It writes optimum.json in each pool run and prints the table:
+--optimum`: no walker, no training), any GPU. It writes optimum.json in each pool run and prints the table.
+
+**Result** (job 78930, as produced; the counts from optimum.json). The share is 0 in every cell on the score trees.
+On the pool it is at most 16 failures of about 261,000:
+
+| walker | trees | rule | failures with no common best pair: matched / mismatched | not in the loss: matched / mismatched |
+|---|---|---|---|---|
+| long s0 | score (1,997 valid) | greedy | 0 / 0 | 0 / 0 |
+| long s0 | score | L (0.90) | 0 / 0 | 0 / 0 |
+| long s0 | score | H (0.99) | 0 / 0 | 1 / 0 |
+| long s0 | pool (261,490 valid) | greedy | 0 / 0 | 14 / 8 |
+| long s0 | pool | L | 0 / 0 | 37 / 20 |
+| long s0 | pool | H | 3 / 16 | 64 / 50 |
+| long s1 | score (1,990 valid) | greedy | 0 / 0 | 0 / 0 |
+| long s1 | score | L | 0 / 0 | 1 / 0 |
+| long s1 | score | H | 0 / 0 | 1 / 1 |
+| long s1 | pool (261,122 valid) | greedy | 0 / 0 | 90 / 45 |
+| long s1 | pool | L | 1 / 1 | 217 / 61 |
+| long s1 | pool | H | 1 / 14 | 368 / 135 |
+
+By the check's definition, J_old and J_new share their optimum on every failure of the score trees. On the pool they
+share it on all but at most 16 failures (0.006%), at H on mismatched failures.
+
+**The limit.** The check lets each failure take its own best pair. The head cannot: its favorite and its disfavorite
+are factorized and shared across failures. So a common optimum per failure does not show that the two objectives have
+the same optimum over the head's parameters.
+
+**The rule policy's count** (post hoc, from the same tables), against that limit. The rule policy is (A, A₁) on a
+match and (empty, A) on a mismatch: names in the record, conditioned only on the match, so the head can express it.
+The count is the share of failures where the rule policy reaches the per-failure maximum in both tables, per walker,
+rule, tree set and kind. Where that share is 1, the rule policy maximizes every term of both objectives: it is a
+common optimum the head can express, which answers the limit for those failures. Where it is below 1, the shares are
+listed and the limit stands. `hint_stoch --optimum` computes it beside the check, recomputing an optimum.json written
+before it:
 
 ```bash
-sbatch -p "${PART:-l40s}" -J extrap_blrSopt --time=00:30:00 slurm/extrap.sbatch hint_stoch \
+sbatch -p "${PART:-l40s}" -J extrap_blrSopt2 --time=00:30:00 slurm/extrap.sbatch hint_stoch \
     --optimum checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1 --cutoffs 0.90,0.99
 # after the fetch (CPU; reads optimum.json)
 python -m looped_lm.extrap.hint_stoch --optimum checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
 
-The result is recorded after the fetch.
+The count is recorded after the fetch.
 
 ## Open directions
 
@@ -9240,11 +9273,12 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     equal tables; G, S, rescues and reversals (and those decided at X), the collision cost and the invalid walks on
     hand-built cases; the starting gradient against `hint_learned.quantities`; the swap test on hand-set heads (an
     unconditional favorite loses 0, the ideal conditional head loses each reference); the choice of L and H (a pair, the
-    tie-break, the limitation, one cutoff, none); the post-hoc check (no best pair common to both tables) on a
-    hand-built case. The partial teacher on the tiny walker (all −1 and forcing the own
+    tie-break, the limitation, one cutoff, none); the post-hoc check (no best pair common to both tables, the
+    rule policy's count) on a hand-built case. The partial teacher on the tiny walker (all −1 and forcing the own
     choice equal greedy; top two's first is the argmax). Tiny runs with an oracle walker: the pool's step-4 fields equal
     step 4's pool (the reproduction check exact); the set tables equal the live ones; the pre-check's rows; the
-    post-hoc check on the pool run (0 under greedy; written and read back); one training
+    post-hoc check on the pool run (0 under greedy; written and read back; a file without the rule policy's count
+    recomputed); one training
     job (32 head sets; the greedy shared cells equal step 4's head sets trained on the same pool; the cells of an arm
     equal at step 0; the evaluation under three rules; the probes); an interrupted run resumed equals an uninterrupted
     one; refusals; the reports; compare on hand-set results (the criterion, predictions 1–5, the readings, L against H).
