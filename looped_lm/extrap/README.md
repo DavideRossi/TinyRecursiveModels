@@ -8139,6 +8139,67 @@ sbatch -p "${PART:-l40s}" -J extrap_blrSpool --time=02:00:00 slurm/extrap.sbatch
 python -m looped_lm.extrap.hint_stoch --precheck checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
 
+### The pool job and the pre-check (L = 0.90, H = 0.99; recorded before any training)
+
+One job on L40S, 38 minutes: the pools took 18.1 and 18.3 minutes. First walks valid: 0.9975 (long s0) and 0.9961
+(long s1), as in step 4.
+
+**The reproduction check is exact on both walkers.** No tree differs from step 4's pools in its trees, first walks,
+nodes, codes (the 49 and the 15 outside pairs) or outside names. Both step 4's pools and these ran on L40S.
+
+**The pre-check,** as produced (`hint_stoch --precheck`; the 2,000 calibration trees per walker, rows over the valid
+ones, both tie outcomes averaged; the gradients with both slots uniform over the 2,049 entries):
+**long s0** (checkpoints/extrap/blrW_long_s0; pool on NVIDIA L40S; first walks valid 0.9975; the calibration trees: 1999 valid, 1 invalid first walks). Reproduction against step 4's pool: 0 trees differ ({'x': 0, 'valid': 0, 'nodes': 0, 'codes': 0, 'extra': 0, 'outside': 0}; codes differing 0; step 4's pool on NVIDIA L40S)
+| cutoff | (empty, A1) / (A, A1) / (empty, A) / (A, A) | invalid per row (rise) | G | rescues (at X) | reversals (at X) | S | collision | coin fires per row | gradient favor A, J_old: match / mismatch / mix | J_new | eligible |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| greedy | 0.9765 / 0.9975 / 0.9970 / 0.9925 | 0.0020 (+0.0000) / 0.0020 (+0.0000) / 0.0025 (+0.0000) / 0.0025 (+0.0000) | +0.0210 | 0.0220 (0.0215) | 0.0010 (0.0000) | 0.0000 | +0.0045 | 0.000 / 0.000 / 0.000 / 0.000 | +0.00756 / -0.00025 / +0.00235 | +0.00756 / -0.00025 / +0.00235 | – |
+| 0.60 | 0.9712 / 0.9975 / 0.9970 / 0.9917 | 0.0020 (+0.0000) / 0.0020 (+0.0000) / 0.0025 (+0.0000) / 0.0028 (+0.0003) | +0.0263 | 0.0273 (0.0268) | 0.0010 (0.0000) | 0.0365 | +0.0053 | 0.037 / 0.000 / 0.000 / 0.005 | +0.00445 / -0.00026 / +0.00131 | +0.00877 / -0.00026 / +0.00275 | no |
+| 0.70 | 0.9567 / 0.9975 / 0.9970 / 0.9912 | 0.0018 (-0.0003) / 0.0020 (+0.0000) / 0.0025 (+0.0000) / 0.0025 (+0.0000) | +0.0408 | 0.0418 (0.0413) | 0.0010 (0.0000) | 0.0765 | +0.0058 | 0.077 / 0.000 / 0.000 / 0.007 | +0.00391 / -0.00027 / +0.00112 | +0.01379 / -0.00026 / +0.00442 | no |
+| 0.75 | 0.9420 / 0.9975 / 0.9970 / 0.9905 | 0.0020 (+0.0000) / 0.0020 (+0.0000) / 0.0025 (+0.0000) / 0.0025 (+0.0000) | +0.0555 | 0.0563 (0.0558) | 0.0008 (0.0000) | 0.1086 | +0.0065 | 0.109 / 0.000 / 0.001 / 0.008 | +0.00378 / -0.00028 / +0.00108 | +0.01861 / -0.00026 / +0.00603 | no |
+| 0.80 | 0.9252 / 0.9975 / 0.9965 / 0.9902 | 0.0023 (+0.0003) / 0.0020 (+0.0000) / 0.0028 (+0.0003) / 0.0025 (+0.0000) | +0.0723 | 0.0730 (0.0725) | 0.0008 (0.0000) | 0.1441 | +0.0063 | 0.145 / 0.000 / 0.002 / 0.010 | +0.00375 / -0.00029 / +0.00106 | +0.02607 / -0.00023 / +0.00854 | no |
+| 0.90 | 0.8909 / 0.9972 / 0.9962 / 0.9872 | 0.0023 (+0.0003) / 0.0020 (+0.0000) / 0.0028 (+0.0003) / 0.0035 (+0.0010) | +0.1063 | 0.1071 (0.1066) | 0.0008 (0.0000) | 0.2131 | +0.0090 | 0.214 / 0.001 / 0.005 / 0.018 | +0.00372 / -0.00031 / +0.00104 | +0.04256 / -0.00028 / +0.01400 | yes |
+| 0.95 | 0.8534 / 0.9972 / 0.9952 / 0.9847 | 0.0025 (+0.0005) / 0.0020 (+0.0000) / 0.0035 (+0.0010) / 0.0053 (+0.0028) | +0.1438 | 0.1446 (0.1441) | 0.0008 (0.0000) | 0.2881 | +0.0105 | 0.289 / 0.001 / 0.007 / 0.025 | +0.00393 / -0.00032 / +0.00110 | +0.06054 / -0.00028 / +0.01999 | yes |
+| 0.99 | 0.7774 / 0.9972 / 0.9902 / 0.9730 | 0.0043 (+0.0023) / 0.0020 (+0.0000) / 0.0060 (+0.0035) / 0.0095 (+0.0070) | +0.2199 | 0.2206 (0.2201) | 0.0008 (0.0000) | 0.4402 | +0.0173 | 0.441 / 0.001 / 0.017 / 0.050 | +0.00431 / -0.00035 / +0.00120 | +0.09877 / -0.00030 / +0.03272 | yes |
+
+**long s1** (checkpoints/extrap/blrW_long_s1; pool on NVIDIA L40S; first walks valid 0.9961; the calibration trees: 1995 valid, 5 invalid first walks). Reproduction against step 4's pool: 0 trees differ ({'x': 0, 'valid': 0, 'nodes': 0, 'codes': 0, 'extra': 0, 'outside': 0}; codes differing 0; step 4's pool on NVIDIA L40S)
+| cutoff | (empty, A1) / (A, A1) / (empty, A) / (A, A) | invalid per row (rise) | G | rescues (at X) | reversals (at X) | S | collision | coin fires per row | gradient favor A, J_old: match / mismatch / mix | J_new | eligible |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| greedy | 0.9544 / 0.9945 / 0.9935 / 0.9383 | 0.0035 (+0.0000) / 0.0030 (+0.0000) / 0.0030 (+0.0000) / 0.0040 (+0.0000) | +0.0401 | 0.0426 (0.0411) | 0.0025 (0.0000) | 0.0000 | +0.0551 | 0.000 / 0.000 / 0.000 / 0.000 | +0.01411 / -0.00027 / +0.00452 | +0.01411 / -0.00027 / +0.00452 | – |
+| 0.60 | 0.9514 / 0.9945 / 0.9940 / 0.9396 | 0.0038 (+0.0003) / 0.0030 (+0.0000) / 0.0030 (+0.0000) / 0.0038 (-0.0003) | +0.0431 | 0.0454 (0.0439) | 0.0023 (0.0000) | 0.0586 | +0.0544 | 0.059 / 0.000 / 0.001 / 0.018 | +0.00988 / -0.00028 / +0.00310 | +0.01742 / -0.00028 / +0.00562 | no |
+| 0.70 | 0.9353 / 0.9945 / 0.9937 / 0.9381 | 0.0038 (+0.0003) / 0.0030 (+0.0000) / 0.0030 (+0.0000) / 0.0038 (-0.0003) | +0.0591 | 0.0614 (0.0599) | 0.0023 (0.0000) | 0.1048 | +0.0556 | 0.105 / 0.000 / 0.003 / 0.035 | +0.00881 / -0.00029 / +0.00274 | +0.02312 / -0.00028 / +0.00752 | no |
+| 0.75 | 0.9221 / 0.9945 / 0.9935 / 0.9371 | 0.0040 (+0.0005) / 0.0030 (+0.0000) / 0.0030 (+0.0000) / 0.0038 (-0.0003) | +0.0724 | 0.0747 (0.0732) | 0.0023 (0.0000) | 0.1404 | +0.0564 | 0.141 / 0.000 / 0.003 / 0.044 | +0.00831 / -0.00030 / +0.00257 | +0.02925 / -0.00028 / +0.00956 | no |
+| 0.80 | 0.9020 / 0.9945 / 0.9930 / 0.9356 | 0.0043 (+0.0008) / 0.0030 (+0.0000) / 0.0028 (-0.0003) / 0.0038 (-0.0003) | +0.0925 | 0.0947 (0.0932) | 0.0023 (0.0000) | 0.1845 | +0.0574 | 0.185 / 0.000 / 0.005 / 0.061 | +0.00825 / -0.00031 / +0.00254 | +0.03782 / -0.00029 / +0.01241 | no |
+| 0.90 | 0.8574 / 0.9945 / 0.9932 / 0.9268 | 0.0043 (+0.0008) / 0.0030 (+0.0000) / 0.0028 (-0.0003) / 0.0045 (+0.0005) | +0.1371 | 0.1393 (0.1381) | 0.0023 (0.0000) | 0.2757 | +0.0664 | 0.278 / 0.000 / 0.008 / 0.096 | +0.00870 / -0.00034 / +0.00268 | +0.05764 / -0.00030 / +0.01901 | yes |
+| 0.95 | 0.8080 / 0.9945 / 0.9915 / 0.9148 | 0.0050 (+0.0015) / 0.0030 (+0.0000) / 0.0030 (+0.0000) / 0.0048 (+0.0008) | +0.1865 | 0.1887 (0.1875) | 0.0023 (0.0000) | 0.3744 | +0.0767 | 0.377 / 0.000 / 0.011 / 0.131 | +0.00916 / -0.00036 / +0.00282 | +0.08281 / -0.00031 / +0.02740 | yes |
+| 0.99 | 0.7226 / 0.9942 / 0.9850 / 0.8759 | 0.0068 (+0.0033) / 0.0033 (+0.0003) / 0.0040 (+0.0010) / 0.0060 (+0.0020) | +0.2717 | 0.2734 (0.2727) | 0.0018 (0.0000) | 0.5439 | +0.1090 | 0.550 / 0.001 / 0.025 / 0.230 | +0.01007 / -0.00039 / +0.00309 | +0.12978 / -0.00034 / +0.04303 | yes |
+
+**Eligible on every walker:** 0.90, 0.95, 0.99
+- L 0.90, H 0.95: increases G_0 +0.0375, S_0 +0.0750, G_1 +0.0494, S_1 +0.0987; smallest +0.0375, sum +0.2607
+- L 0.90, H 0.99: increases G_0 +0.1136, S_0 +0.2271, G_1 +0.1346, S_1 +0.2682; smallest +0.1136, sum +0.7434
+- L 0.95, H 0.99: increases G_0 +0.0760, S_0 +0.1521, G_1 +0.0852, S_1 +0.1694; smallest +0.0760, sum +0.4828
+**The choice:** L = 0.90, H = 0.99 (smallest increase +0.1136)
+
+**The choice: L = 0.90, H = 0.99.** Three cutoffs are eligible on both walkers: 0.90, 0.95 and 0.99. The pair
+(0.90, 0.99) has the largest smallest increase (+0.1136), above 0.02, so no limitation.
+
+**Also reported, not read:**
+- **At H the coin fires often.** Under (empty, A₁) it fires on 0.441 (long s0) and 0.550 (long s1) of the trees;
+  under (A, A) on 0.050 and 0.230. Under (A, A₁) it fires on at most 0.001: the forcing hint makes the walker
+  confident, as the draft expects.
+- **S is about twice G at every cutoff.** Nearly all rescues are decided at X, and no reversal is.
+- **The starting gradient on matched failures** under J_new against J_old: +0.0426 against +0.0037 (s0) and +0.0576
+  against +0.0087 (s1) at L; +0.0988 against +0.0043 and +0.1298 against +0.0101 at H. At greedy the two are equal
+  (+0.0076, +0.0141). On mismatched failures both are about −0.0003 at every cutoff.
+- **The score trees** (from the same job; all valid trees), G / S / the collision cost: long s0 at greedy
+  0.0235 / 0 / 0.0050, at L 0.1009 / 0.2008 / 0.0103, at H 0.2133 / 0.4251 / 0.0213; long s1 at greedy
+  0.0422 / 0 / 0.0407, at L 0.1332 / 0.2668 / 0.0555, at H 0.2761 / 0.5538 / 0.1020. The criterion and the swap test
+  take G and the collision cost from each training job's own score trees (the visited ones).
+- **A discrepancy with the record.** At greedy, the score trees reproduce the earlier revise rates of (empty, A) and
+  (A, A) on long s0 (0.9955 / 0.9905) and of (empty, A) on long s1 (0.9940). (A, A) on long s1 is 0.9533 here against
+  0.9538 in `pairs_outcomes.json` (`hint_pairs`, another call path): one tree of 1,990.
+- **The calibration trees' collision cost on long s1 at greedy** is 0.0551 against 0.0407 on the score trees: another
+  set of 2,000 trees.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
