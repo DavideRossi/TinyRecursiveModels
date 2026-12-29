@@ -5,8 +5,8 @@
 **In short.** The hintable walker asks a feedback head to turn a failed
 attempt and a retained requirement into two hints for a retry: a node to
 favor and a node to avoid. Over six experiments, the head learned to avoid
-and left the favorite unused. Each architectural explanation we tested was
-partly true, and none was the cause. The cause was the training objective.
+and left the favorite unused. Each architectural explanation that was
+tested proved partly true, and none was the cause. The cause was the training objective.
 It averaged the retry's success over the walker's choices before taking the
 log, and that hid the value of a hint that matters only when the walker
 would otherwise choose wrong. Moving the log inside the walker's randomness
@@ -104,8 +104,8 @@ is 75%; using only the avoid slot, it is 62.5%.
 - **But the favorite put the same small mass on A on both kinds:** 0.13–0.16
   in five runs.
 - **A favorite naming A on true matches would have cleared the line**
-  (0.90–0.92), but this one didn't. My account of the 0.15, an optimal
-  fixed mass, was refuted: the optimum is 0.67 on s0 and 0.35 on s1.
+  (0.90–0.92), but this one didn't. The proposed account of the 0.15, an
+  optimal fixed mass, was refuted: the optimum is 0.67 on s0 and 0.35 on s1.
 - **The objective barely moved with the favorite's mass on A:** on s0, by
   at most 0.004 between 0.15 and the optimum.
 
@@ -135,7 +135,7 @@ log(mean_i R_i); the new objective is mean_i log R_i.
   A on mismatches. The shared oracle favorite names A on 98% of matched
   failures and on 2–6% of mismatched ones.
 
-## What we learned
+## Lessons
 
 **1. Where the log sits decides whether a hint that rarely matters gets a
 gradient.**
@@ -175,19 +175,20 @@ enough, the second was.
 - **Only the expected success under the full softmax** reads what the
   objective trained.
 
-## What we got wrong
+## Predictions that missed
 
 - **The gate on the learned walker:** predicted to pass 3 of 3; it passed 0.
 - **A favorite stuck by an early push** (the "trap"): refuted by the
   pre-check, which found its probability on A intact.
-- **The "sign" account:** refuted. And the balanced mix I added had a fault
-  of its own: it removed the disfavorite's push toward learning the match.
+- **The "sign" account:** refuted. And the balanced mix added to test it
+  had a fault of its own: it removed the disfavorite's push toward learning
+  the match.
 - **The clone's mechanism:** it failed by the criterion, as predicted, but
-  not for my reason.
-- **Step 4 with independent merges:** I predicted that an own merge plus a
-  strong signal would make the favorite commit to A; it didn't.
-- **The fixed-mass account of the 0.15:** built on a collision share I
-  guessed instead of measuring.
+  not for the predicted reason.
+- **Step 4 with independent merges:** it was predicted that an own merge
+  plus a strong signal would make the favorite commit to A; it didn't.
+- **The fixed-mass account of the 0.15:** built on a collision share that
+  was guessed instead of measured.
 - **The last experiment's prediction 4:** it predicted a value for a
   quantity the objective barely constrains.
 
