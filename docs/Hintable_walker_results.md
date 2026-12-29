@@ -13,7 +13,11 @@ would otherwise choose wrong. Moving the log inside the walker's randomness
 asks for hints that work however the walker chooses. With that one change,
 the favorite was learned in 3 of 4 cells, against 0 of 4 with the old
 objective, through a shared merge as well as through independent ones
-([result][objective]).
+([result][objective]). The result carries over to a learned walker that
+tosses a coin on close calls ([step 5][stoch]). There, the new objective
+taught the favorite in 3 of 4 cells and the old one in none, and the
+favorite learned to condition on the match wherever favoring A everywhere
+cost something.
 
 ## The task
 
@@ -135,6 +139,43 @@ log(mean_i R_i); the new objective is mean_i log R_i.
   A on mismatches. The shared oracle favorite names A on 98% of matched
   failures and on 2–6% of mismatched ones.
 
+**8. A learned walker that tosses a coin on close calls** ([proposal][stochdoc],
+[pre-check][stochpre], [result][stoch]). This is the README's step 5. The
+learned walker's retry is randomized at X only: when the leader's share of
+its top two outputs is below a cutoff, a coin decides between them. A rule
+set before training chose two cutoffs, L = 0.90 and H = 0.99.
+- **How decisive the favorite becomes.** On the score trees, adding "favor
+  A" to "avoid A₁" gains 0.10 and 0.13 of matched retries at L, and 0.21 and
+  0.28 at H (long s0 and long s1). Under greedy execution it gained 0.02 and
+  0.04.
+- **The collision cost rises with the coin.** Favoring A on a mismatch costs
+  0.021 and 0.102 of revisions at H, against 0.005 and 0.041 under greedy
+  execution.
+- **The objectives:** the tie preference is fixed per tree and hidden from
+  the head, which gives two tables per tree. J_old is the log of their mean
+  success, J_new the mean of their logs.
+- **At H, J_new teaches the favorite** to the independent oracle, the
+  independent C1 and the shared oracle, on both walkers. J_old teaches it
+  nowhere: disabling its favorite changes matched retries by −0.003 to
+  +0.002.
+- **At L, only the independent oracle learns it.** The shared oracle barely
+  uses its favorite (a drop of 0.008–0.016 against 0.077–0.103 for the
+  independent oracle).
+- **The favorite conditions on the match.** Swapping the favorite's
+  distribution between the match and the mismatch of the same walk costs the
+  shared oracle, at H on long s1, 61–77% of what an ideal conditional head
+  would lose on mismatches. The independent cells' fractions are 0.66–0.84.
+  The independent favorites' mass on A on mismatches tracks the collision
+  cost: 0.26–0.34 on long s0 against 0.06–0.10 on long s1, where a collision
+  costs five times more.
+- **Under greedy execution, the gain partly transfers.** Heads trained at H
+  beat greedy-trained baselines on matched retries by 0.009–0.045. But with
+  the favorite disabled in both, they still differ by up to ±0.016, so
+  training under the coin changed more of the head than the favorite.
+- **A control that cannot see the requirement learned to favor A
+  everywhere** (0.18 of its mass on A on both kinds). It pays at H without
+  the match, and it is not leakage.
+
 ## Lessons
 
 **1. Where the log sits decides whether a hint that rarely matters gets a
@@ -149,11 +190,18 @@ gradient.**
 - **It generalizes:** any walker whose randomness can be held fixed for an
   episode allows it, by evaluating every hint under the same noise. A
   language model's sampling noise is the obvious case.
+- **It holds on a learned walker too:** with the coin at H, J_new taught the
+  favorite in 3 of 4 cells and J_old in none.
 
-**2. The signal grows with how often the hint decides the outcome.** Step 4
-already took a log per tree, but there the favorite decided 2.5–4.3% of
-matched failures; under the new objective, half of them. The first wasn't
-enough, the second was.
+**2. The signal grows with how often the hint decides the outcome.** Three
+levels have now been tried:
+- **Step 4, greedy:** the favorite decided 2.5–4.3% of matched failures.
+  Not learned.
+- **The coin at L:** 10–13%. Learned only by the independent oracle.
+- **The coin at H:** 21–28%. Learned in 3 of 4 cells, as with the uniform
+  walker, where it decided half.
+
+Two cutoffs bracket the signal needed; they don't locate a threshold.
 
 **3. A shared state carries what its readers have an incentive to need.**
 - **Under the old objective,** the merge routed A only where the
@@ -167,6 +215,10 @@ enough, the second was.
 - **If it holds,** a shared state gave the favorite structure it wouldn't
   have built alone: the independent favorite, which had no switch to reuse,
   didn't condition (0.50–0.63 of its mass on A on mismatches).
+- **Sharing raises the signal a reader needs.** With the coin at L, the
+  shared oracle barely used its favorite while the independent one learned
+  it; at H both did. The shared oracle then conditioned sharply (0.02–0.05
+  of its mass on A on mismatches).
 
 **4. The read has to match the objective.**
 - **Over entries,** the argmax turned a small bump on one name into a
@@ -174,6 +226,17 @@ enough, the second was.
 - **Over classes,** it turned thinly spread mass into "empty".
 - **Only the expected success under the full softmax** reads what the
   objective trained.
+
+**5. A favorite conditions on the match when favoring A everywhere costs
+something.** With the uniform walker, a collision always went to the avoid
+slot, so conditioning was free to skip. With the learned walker and its
+coin, collisions cost 0.02–0.10 of revisions at H. The favorites conditioned
+(swap fractions 0.60–0.84), and more where the cost was higher.
+
+**6. Training under a walker that samples changes more than the hint it
+targets.** Under greedy execution, heads trained with the coin kept part of
+their gain on matched retries. But they also differed from greedy-trained
+heads with the favorite disabled, so the rest of the head changed too.
 
 ## Predictions that missed
 
@@ -189,40 +252,53 @@ enough, the second was.
   plus a strong signal would make the favorite commit to A; it didn't.
 - **The fixed-mass account of the 0.15:** built on a collision share that
   was guessed instead of measured.
-- **The last experiment's prediction 4:** it predicted a value for a
-  quantity the objective barely constrains.
+- **The uniform-objective experiment's prediction 4:** it predicted a value
+  for a quantity the objective barely constrains.
+- **Step 5's prediction 4, transfer to greedy execution:** the gain on
+  matched retries was real, but the heads also differed with the favorite
+  disabled (up to ±0.016 against 0.005 allowed), so the gain isn't carried
+  by the favorite alone.
 
 Each of these is recorded in the README as produced, with its correction.
 
 ## Open questions
 
-- **Conditioning under pressure.** Under the procedural rules, favoring A
-  everywhere was optimal: on a mismatch, the avoid slot overrides it. So no
-  experiment here required conditioning on the match. A walker where
-  favoring A unconditionally costs something would test it, such as the
-  learned walker, which mishandles 0.5–4% of collisions.
+- **Conditioning when it costs little.** On long s0 a collision costs 0.021
+  of revisions at H, and the independent favorites still put 0.26–0.34 of
+  their mass on A on mismatches. How small a cost conditioning responds to
+  is not established.
 - **The subtraction reading.** Removing each head's contribution to o″ and
-  checking the favorite's mass on A would test it.
-- **C1 with the shared merge under the new objective.** It falls short by
-  0.012, and it is the most-clipped cell (0.97–0.98 of steps). The cause is
-  not established.
+  checking the favorite's mass on A would test it, for the uniform walker
+  and for the shared oracle under the coin.
+- **C1 with the shared merge.** It falls short with the uniform walker (by
+  0.012 on the overall line) and with the coin at both cutoffs (its drop
+  0.095–0.129 against G/2 of 0.106–0.138). It is the most-clipped cell in
+  both (0.92–0.98 of steps). The cause is not established.
+- **The signal needed.** Between the greedy walker's 2.5–4.3% and the coin's
+  10–28%, where learning starts, and how much sharing moves that point, is
+  bracketed, not measured.
 - **For retrofitting:** a frozen language model is a walker with
   randomness. A feedback head trained on the log of success averaged over
   its samples would meet the same flat start. Holding the sampling noise
-  fixed and taking the log per noise draw is the direct translation.
+  fixed and taking the log per noise draw is the direct translation. A head
+  trained under sampling also keeps part of its gain when the model decodes
+  greedily, but the change is not confined to the hint it targets.
 
-[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/docs/Hintable_walker_proposal.md
-[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L6007
-[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L6227
-[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L6359
-[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L6452
-[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L6744
-[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L6834
-[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L7026
-[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L7312
-[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L7360
-[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L7635
-[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L7727
-[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/docs/Uniform_walker_objective_proposal.md
-[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L7946
-[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/f8691f43a00d1226ae86f192daa5022bec37ee82/looped_lm/extrap/README.md#L8031
+[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/docs/Hintable_walker_proposal.md
+[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6008
+[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6228
+[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6360
+[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6453
+[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6745
+[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6835
+[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7027
+[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7313
+[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7361
+[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7636
+[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7728
+[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/docs/Uniform_walker_objective_proposal.md
+[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7947
+[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L8032
+[stochdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/docs/Stochastic_walker_proposal.md
+[stochpre]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L8142
+[stoch]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L8337
