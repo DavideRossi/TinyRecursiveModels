@@ -8200,6 +8200,140 @@ ones, both tie outcomes averaged; the gradients with both slots uniform over the
 - **The calibration trees' collision cost on long s1 at greedy** is 0.0551 against 0.0407 on the score trees: another
   set of 2,000 trees.
 
+### The training jobs, the criterion, the predictions and the decisions (recorded before any training result)
+
+**The jobs.** There is one job per walker (long s0, long s1) and head seed: step 4's replicates r0–r2, head seed =
+seed + 100·r. That makes 6 jobs, all at L = 0.90 and H = 0.99. Each job:
+- uses step 4's pool permutation for its head seed, with every head set on the same batches;
+- starts from step 4's initialization per arm: `torch.manual_seed(head seed)`, a HintHeads, W_f scaled on the step-0
+  batch with the arm's input. The shared head sets take that head, the independent ones its twin.
+
+It trains 32 head sets:
+- **16 main:** {shared, independent} × {oracle, C1} × {J_old, J_new} × {L, H};
+- **12 controls:** requirement off, observation off, both off, per source; independent merges; J_new; at L and at H;
+- **4 greedy baselines:** {shared, independent} × {oracle, C1}, step 4's objective on the greedy table (where J_old =
+  J_new).
+
+Every comparison the readings make, L against H included, is within one job and one GPU. The rest is as in step 4:
+10,000 steps of 128, AdamW at 1e-3, warmup 200, weight decay 0.1, the clip at 1.0, no hint labels. A failure where
+either table has no successful pair is out of the loss and counted. The device is recorded, and none is refused. The
+greedy shared cells train as step 4's head sets of the same seed and replicate. On a tiny run on one device they are
+bit-for-bit equal; on another GPU type they are this job's baselines, not a reproduction.
+
+**The objectives.** For a failure, R_i is the retry's success under table i, averaged over both hint distributions
+and the compatible targets. J_old = log((R₀ + R₁)/2); J_new = (log R₀ + log R₁)/2.
+
+**The evaluation.** Every head set is scored on its walker's 2,000 score trees (step 4's) under greedy, L and H
+execution. Only the retry's decision at X changes between rules, and the hint distributions are averaged under every
+rule. In each cell:
+- the expected two-attempt success (an invalid first walk counted as a failure) and the retries per kind;
+- the favorite set to empty, the disfavorite's full distribution kept: the drop on matched retries and on overall;
+- rescues and reversals on matched failures: per failure and tie outcome, the mean of max(0, R − R_off) and of
+  max(0, R_off − R);
+- both argmax decodes (over the 2,049 entries, over the seven classes);
+- whether the head set learned the match: matched and mismatched expected retries both ≥ 0.40 (the pilot's units, a
+  mismatched retry at most 0.5);
+- the swap test.
+
+For the main and greedy head sets, also:
+- each slot's class probabilities per condition;
+- the probes for A, A₁ and A₂ per kind on each merge copy, and the attention split.
+
+The clip fraction is reported for every head set. Held-out types are not scored. **Logged, not read:** at steps 0 and
+100 and every 500, on the 1,000 check trees under each head set's own rule: the expected overall, the retries per
+kind, the drop on matched retries, the favorite's mass on A per kind, the clip fraction. Every 2,000 steps, the probes
+on the main and greedy head sets.
+
+**The swap test.** Within one tree, the matched and the mismatched case that share A's type exchange their favorite
+distributions, each keeping its own avoid distribution. The pairs are (r, a) = (0, 0) with (1, 0), and (1, 1) with
+(0, 1). The loss is in acceptance: keep on a matched retry, revise on a mismatched one. It is reported on each kind,
+under each rule, raw and as a fraction of its **reference**, the ideal conditional head's loss on the same trees. That
+head favors A with avoid A₁ on matches and favors empty with avoid A on mismatches, so the reference is G on matched
+retries and the collision cost on mismatched ones. The reference is not a bound: a head can lose more than it, or
+gain.
+
+**The criterion** (the draft's, set before results) applies only where the training and execution cutoffs match. For
+each walker, a cell learns the favorite when at least 2 of 3 head seeds meet both conditions in the same seed:
+- the expected two-attempt success is ≥ 0.70;
+- disabling the favorite lowers matched retry success by ≥ G/2, with G (row 2 − row 1) measured on the job's score
+  trees at that cutoff.
+
+The earlier 0.05 drop in overall success is reported beside it.
+
+**Predictions** (draft 3's, set before the pool job and the results):
+1. **Pre-check:** at least two common cutoffs are eligible, the lowest above 75%. *The pre-check has already run;
+   result: met (0.90, 0.95, 0.99 eligible; the lowest 0.90).*
+2. **Learnability, the primary read:** under J_new at H, independent merges pass for both sources on both walkers,
+   and the shared oracle passes as well. Shared C1 is less reliable and is reported, not predicted. No prediction at
+   L. Met when independent oracle, independent C1 and shared oracle are each learned under J_new at H on both
+   walkers.
+3. **J_old** learns the favorite in no cell, at either cutoff.
+4. **Transfer to greedy execution:** for the independent J_new heads trained at H, under greedy execution:
+   - matched retry success exceeds the paired greedy-trained baseline by ≥ 0.01;
+   - with the favorite disabled in both, the difference is within 0.005;
+   - the gain in overall success is at most 0.01.
+
+   The paired baseline is the same job's independent greedy head set of the same source. For each walker and source,
+   the three conditions must hold in the same seed in at least 2 of 3 seeds; the prediction is met when all four
+   (walker, source) pairs hold.
+5. **Conditioning:** in the shared J_new oracle cells trained at H, under execution at H on long s1, the swap loss on
+   mismatched retries is at least half of its reference (the collision cost), in at least 2 of 3 seeds.
+
+**Readings,** per walker, source, merge and cutoff. Any other pattern is recorded and examined before it is read.
+- **The primary read:**
+  - both objectives pass: the added uncertainty alone suffices;
+  - only J_new passes: rewarding success on each tie outcome separately is what makes the favorite learnable with a
+    learned walker;
+  - neither passes: a favorite that decides about G of the matched retries is not enough, even with the log moved.
+
+  The comparison between the objectives is read together with S: where S is small, the two are expected to agree.
+  On the score trees, S is 0.20 and 0.27 at L, and 0.43 and 0.55 at H.
+- **L against H** (per walker, source, merge and objective): a pass at H but not at L says learnability depends on the
+  size of the signal between those two values of G and S. It does not locate a threshold.
+- **Transfer:** a greedy advantage that vanishes with the favorite disabled is transfer through the favorite. Whether
+  it survives the collision costs overall is reported, not predicted beyond prediction 4.
+- **Conditioning:** swap losses near their references mean useful conditioning; losses near zero mean an
+  unconditional favorite.
+
+Option A (sampling at the walker's own probabilities) is not run.
+
+**Decisions** on points the draft left open:
+1. **The output set** of the tie rule: the node names and ⊥.
+2. **The partial teacher** in `frozen.handoff_vector`, with the full test suite passing and the pool job's
+   reproduction check exact before any training (both hold: above).
+3. **"Decided at X":** the two walks differ in their choice at X.
+4. **What hides the tie outcome:** the objective averages both tables. The head does see the node names.
+5. **The swap test:** raw losses and their fractions of the ideal conditional head's losses, called references, not
+   bounds.
+6. **The tie-break for L and H:** the larger sum of the four increases, then the lower L (not needed: above).
+7. **The starting gradient:** both slots uniform over the 2,049 entries, per kind and on the natural mix.
+8. **"Untouched":** no cutoff choice uses the score trees.
+9. **L and H trained in the same job**, with the greedy baselines inside each job. Training goes to any GPU; only the
+   pool job needed L40S.
+10. **No bench.**
+11. **Also fixed here:** the reading of predictions 2 and 4 as stated above; rescues and reversals as defined in the
+    evaluation; held-out types not scored; the criterion's G taken from each job's own score trees (the visited ones).
+
+**Commands** (the partition left to PART):
+
+```bash
+for s in 0 1; do
+    for r in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrS_s${s}_r${r} --time=04:00:00 slurm/extrap.sbatch hint_stoch \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+            --pool checkpoints/extrap/blrSpool_s$s --seed $s --replicate $r --cutoffs 0.90,0.99 \
+            --run_name blrS_s${s}_r${r}
+    done
+done
+# after the fetch (CPU)
+python -m looped_lm.extrap.hint_stoch --report checkpoints/extrap/blrS_s?_r?
+```
+
+**Cost.** The pool job took 38 minutes on L40S. A training job has 32 head sets against step 4's 10 (28–31 minutes on
+L40S), plus the evaluation under three rules, the swap test and the probes: about 1.5–2 hours on L40S. The limit is 4
+hours, because another GPU type may be slower; a preempted job resumes from its checkpoint when resubmitted. In all,
+about 10–12 GPU-hours.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
