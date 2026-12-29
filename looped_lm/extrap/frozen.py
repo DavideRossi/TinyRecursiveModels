@@ -162,7 +162,7 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1, s
                    weights=None, dead_end: bool = False):
     """v for the iteration after k (module docstring), rescaled to `scale` (the RMS of s_1, [B, Q, 1],
     no gradient). s: the state s_k [B, Q, W]; h: the readout h_k; teacher: the batch's walk [B, Q, P]
-    (hard handoff in training), its frontier [B, Q, P, F] (soft handoff in training, the frontier
+    (hard handoff in training; an entry -1 hands over the iteration's own argmax instead), its frontier [B, Q, P, F] (soft handoff in training, the frontier
     teacher: the mean of the embeddings of F_{k-1}'s nodes, -1 slots left out; with weights [B, Q, P,
     F], from frontier_weights, their weighted sum) or None. snap (soft handoff without a teacher; a
     diagnostic): the even mix of snap_support(h, snap). dead_end (hard handoff): the argmax over
@@ -172,7 +172,11 @@ def handoff_vector(model, handoff: str, s, h, scale, teacher=None, k: int = 1, s
     elif handoff in ("soft", "hard"):
         ids = node_ids(model.config.vocab_size, s.device)
         if handoff == "hard" and teacher is not None:
-            v = model.embed(teacher[:, :, min(k - 1, teacher.shape[-1] - 1)])
+            t = teacher[:, :, min(k - 1, teacher.shape[-1] - 1)]
+            if bool((t < 0).any()):                              # a partial teacher: -1 hands over the own argmax
+                wids = walk_ids(model.config.vocab_size, s.device, dead_end)
+                t = torch.where(t >= 0, t, wids[model.head(h)[..., wids].float().argmax(-1)])
+            v = model.embed(t)
         elif handoff == "soft" and teacher is not None:
             f = teacher[:, :, min(k - 1, teacher.shape[2] - 1)]  # [B, Q, F]
             if weights is None:

@@ -341,19 +341,29 @@ def pilot_gate(model, trees: dict, seed: int, n: int, iso: bool, amp: bool, bs: 
 
 @torch.no_grad()
 def greedy_walks(model, prompt: torch.Tensor, queries: torch.Tensor, n: int, iso: bool, amp: bool, bs: int, dev,
-                 p_at: int = None):
+                 p_at: int = None, top2_at: int = None, teacher: torch.Tensor = None):
     """[N, Q, n] greedy decodes (tokens) of queries [N, Q, 3] on prompts [N, P]; with p_at, also the probabilities
-    over the walk's outputs at iteration p_at (0-based) [N, Q, V]."""
+    over the walk's outputs at iteration p_at (0-based) [N, Q, V]; with top2_at (and no p_at), also the two most
+    probable outputs at that iteration, (tokens [N, Q, 2], probabilities [N, Q, 2]). teacher [N, Q, n - 1]: the hard
+    handoffs (-1: the iteration's own argmax); the decodes stay each iteration's own argmax."""
     out, ps = [], []
     wids = walk_ids(model.config.vocab_size, dev, True)
     for i0 in range(0, len(prompt), bs):
         tok, qpos = hf.with_queries(prompt[i0:i0 + bs], queries[i0:i0 + bs])
-        lp = run_queries(model, tok.to(dev), qpos, n, iso, amp)
+        lp = run_queries(model, tok.to(dev), qpos, n, iso, amp,
+                         None if teacher is None else teacher[i0:i0 + bs].to(dev).long())
         out.append(wids[lp.argmax(-1)].cpu())
         if p_at is not None:
             ps.append(lp[:, :, p_at].exp().cpu())
+        elif top2_at is not None:
+            v, ix = lp[:, :, top2_at].topk(2, -1)
+            ps.append((wids[ix].cpu(), v.exp().cpu()))
     dec = torch.cat(out).numpy()
-    return dec if p_at is None else (dec, torch.cat(ps).numpy())
+    if p_at is not None:
+        return dec, torch.cat(ps).numpy()
+    if top2_at is not None:
+        return dec, (torch.cat([t for t, _ in ps]).numpy(), torch.cat([p for _, p in ps]).numpy())
+    return dec
 
 
 def first_attempt(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev, p_at: int = None) -> tuple:

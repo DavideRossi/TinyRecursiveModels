@@ -7620,6 +7620,397 @@ def hd_batch(P):
                             failure_only=True)
 
 
+def _stoch_S(g, f, share, lead_low, g_atx=None, f_atx=None):
+    """A hand-set table source for hint_stoch (per tree and pair: codes, choices at X, shares, the leader's ID side)."""
+    g, f = torch.as_tensor(g, dtype=torch.int8), torch.as_tensor(f, dtype=torch.int8)
+    z = lambda x, c: torch.as_tensor(x, dtype=torch.int8) if x is not None else torch.full_like(c, 1)  # noqa: E731
+    return {"g_ext": g, "f_ext": f, "share": torch.as_tensor(share, dtype=torch.float32),
+            "lead_low": torch.as_tensor(lead_low, dtype=torch.bool), "g_atx": z(g_atx, g), "f_atx": z(f_atx, f)}
+
+
+def test_hint_stoch_parts():
+    """The stochastic walker's parts (hint_stoch.py): the path codes against hint_walker.walk_check; the two tables
+    average to the tie rule's expected success, and at cutoff 0 both equal step 4's table; J_new = J_old (and step 4's
+    J) when the two tables are equal; G, S, rescues and reversals (and those decided at X), the collision cost and the
+    invalid walks on hand-built cases; the starting gradient equals hint_learned.quantities' on one table; the swap test
+    on hand-set heads (an unconditional favorite loses 0, the ideal conditional one loses each reference); the choice
+    of L and H (a pair, the tie-break, the limitation, one cutoff, none)."""
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    # the codes against walk_check on oracle and corrupted decodes
+    trees = hd.episode_set(6, 12, 160, 8, "deterministic")
+    rng = np.random.default_rng(0)
+    from looped_lm.extrap import hint_forest as hf
+    for i in range(12):
+        st = hf.structure(hf.pilot_prompt(trees["tok"][i:i + 1])[0].tolist())
+        x = int(trees["x"][i])
+        A, B, A1, A2, B1, B2 = trees["nodes"][i].tolist()
+        lab = {"X": x, "A": A, "B": B, "A1": A1, "A2": A2, "B1": B1, "B2": B2, "Bs": {B1, B2}}
+        cands = [[x, A, A2, A2, A2], [x, A, A1, A1, A1], [x, B, B2, B2, B2], [x, B, B1, B1, B1], [x, A, A2, A1, A1],
+                 [x, B, A1, A1, A1], [A, A, A2, A2, A2], [x, x, A, A2, A2]]
+        pool = [x, A, B, A1, A2, B1, B2]
+        cands += [[x] + [int(rng.choice(pool)) for _ in range(4)] for _ in range(20)]
+        code, atx = hs.ext_codes(np.array([cands]), trees["x"][i:i + 1], trees["nodes"][i:i + 1])
+        for j, c in enumerate(cands):
+            w = hw.walk_check(c, x, st)
+            cl = hw.classify(c, lab, st)
+            want = {"keep": hs.KEEP, "revise": hs.REVISE}.get(cl, hs.WRONG if w["valid"] and w["path"] == [x, A, A1]
+                                                             else hs.INVALID)
+            assert int(code[0, j]) == want, (c, cl, w)
+            assert int(atx[0, j]) == (hs.AT_A if c[0] == x and c[1] == A else hs.AT_B if c[0] == x and c[1] == B
+                                      else hs.AT_OTHER)
+    # the two tables average to the tie rule's expected success; cutoff 0: both greedy (step 4's table)
+    N = 50
+    g = torch.as_tensor(rng.integers(0, 4, (N, 49)), dtype=torch.int8)
+    f = torch.as_tensor(rng.integers(0, 4, (N, 49)), dtype=torch.int8)
+    S = _stoch_S(g, f, rng.uniform(0.5, 1.0, (N, 49)), rng.integers(0, 2, (N, 49)).astype(bool))
+    step4 = hl.tables7(torch.where(g == hs.WRONG, torch.zeros_like(g), g))
+    for c in (0.0,) + hs.CUTOFFS:
+        T0, T1 = hs.rule_tables(S, c)
+        fires = (S["share"] < c)[..., None].float()
+        coin = (1 - fires) * hl._onehot(g) + fires * (hl._onehot(g) + hl._onehot(f)) / 2
+        assert torch.allclose((T0 + T1) / 2, coin.reshape(N, 7, 7, 4))
+        if c == 0.0:
+            assert torch.equal(T0, step4) and torch.equal(T1, step4)
+    # J_new = J_old = step 4's J with equal tables
+    lp = torch.randn(N, 2, 7).log_softmax(-1)
+    tm = hp.target_mask("main", torch.rand(N) < 0.5)
+    J4, ok4 = hl.objective(lp, step4, tm)
+    for o in ("old", "new"):
+        J, ok = hs.objective_two(lp, step4, step4, tm, o)
+        assert torch.equal(ok, ok4) and torch.allclose(J[ok], J4[ok], atol=1e-5)
+    T0, T1 = hs.rule_tables(S, 0.9)
+    Jo, oko = hs.objective_two(lp, T0, T1, tm, "old")
+    Jn, _ = hs.objective_two(lp, T0, T1, tm, "new")
+    assert bool((Jn[oko] <= Jo[oko] + 1e-6).all())
+    # G, S, rescues, reversals, at X, the collision cost, the invalid walks on hand cases (4 trees, cutoff 0.8)
+    e1, a1, ea, aa = hs.pid(hd.EMPTY, hd.A1), hs.pid(hd.A, hd.A1), hs.pid(hd.EMPTY, hd.A), hs.pid(hd.A, hd.A)
+    g = torch.zeros(4, 49, dtype=torch.int8)
+    f = torch.zeros(4, 49, dtype=torch.int8)
+    share = torch.ones(4, 49)
+    low = torch.ones(4, 49, dtype=torch.bool)
+    gx = torch.full((4, 49), hs.AT_A, dtype=torch.int8)
+    fx = torch.full((4, 49), hs.AT_B, dtype=torch.int8)
+    # tree 0: avoid-only keeps under one outcome (the leader, the lower ID), favor A keeps under both: in S, a rescue
+    g[0, e1], f[0, e1], share[0, e1] = hs.KEEP, hs.REVISE, 0.6
+    g[0, a1] = hs.KEEP
+    # tree 1: avoid-only fails under both (greedy chose B), favor A keeps: two rescues, decided at X
+    g[1, e1], gx[1, e1] = hs.REVISE, hs.AT_B
+    g[1, a1] = hs.KEEP
+    # tree 2: both keep, no coin; tree 3: avoid-only keeps, favor A goes invalid under the forced outcome (a reversal,
+    # at X: the forced walk left at X), and the coin fires
+    g[2, e1], g[2, a1] = hs.KEEP, hs.KEEP
+    g[3, e1], g[3, a1], f[3, a1], share[3, a1], low[3, a1] = hs.KEEP, hs.KEEP, hs.INVALID, 0.7, False
+    fx[3, a1] = hs.AT_OTHER
+    for t in range(4):
+        g[t, ea], g[t, aa] = hs.REVISE, hs.REVISE
+    g[3, aa], f[3, aa], share[3, aa], low[3, aa] = hs.REVISE, hs.WRONG, 0.75, True
+    S = {**_stoch_S(g, f, share, low, gx, fx), "valid": torch.ones(4, dtype=torch.bool), "nodes": trees["nodes"][:4]}
+    p0 = hs.precheck_at(S, 0.0)
+    p = hs.precheck_at(S, 0.8, p0["invalid"])
+    # rows: (empty, A1) keeps on trees 0, 2, 3 under both outcomes at greedy; at 0.8 tree 0's high table (the runner-up)
+    # revises: 2.5 / 4; (A, A1): trees 0, 1, 2 keep, tree 3 keeps in one table: 3.5 / 4
+    assert abs(p0["rows"]["empty_A1"] - 0.75) < 1e-9 and abs(p["rows"]["empty_A1"] - 2.5 / 4) < 1e-9
+    assert abs(p["rows"]["A_A1"] - 3.5 / 4) < 1e-9 and abs(p["G"] - 1.0 / 4) < 1e-9
+    # rescues: tree 0 high (1), tree 1 both (2) = 3 of 8; reversals: tree 3, one table = 1 of 8
+    assert abs(p["rescues"] - 3 / 8) < 1e-9 and abs(p["reversals"] - 1 / 8) < 1e-9
+    # at X: tree 1's two rescues (AT_B against AT_A), tree 0's (the runner-up's AT_B), tree 3's reversal (AT_OTHER)
+    assert abs(p["rescues_at_X"] - 3 / 8) < 1e-9 and abs(p["reversals_at_X"] - 1 / 8) < 1e-9
+    assert abs(p["S"] - 1 / 4) < 1e-9 and p0["S"] == 0.0
+    # the collision cost: (A, A) on tree 3 goes WRONG under the high table (the leader is the lower ID): 1 - 1/8
+    assert abs(p["collision"] - 1 / 8) < 1e-9 and abs(p0["collision"]) < 1e-12
+    assert abs(p["invalid"]["A_A1"] - 1 / 8) < 1e-9 and abs(p["rise"]["A_A1"] - 1 / 8) < 1e-9
+    assert p["fires"]["empty_A1"] == 0.25 and p["fires"]["A_A1"] == 0.25
+    # the starting gradient on one table equals hint_learned.quantities' grad (both slots uniform over 2,049 entries)
+    N = 40
+    codes = torch.as_tensor(rng.choice([0, 1, 2], (N, 49), p=[0.3, 0.4, 0.3]), dtype=torch.int8)
+    codes[:, hs.pid(hd.A, hd.A1)] = hs.KEEP
+    codes[:, hs.pid(hd.EMPTY, hd.A)] = hs.REVISE
+    nodes = trees["nodes"][:12].repeat(4, 1)[:N]
+    T = hl.tables7(codes)
+    gr = hs.gradients(nodes, [T, T])
+    logits = torch.zeros(N, 2, 2049, dtype=torch.float64)
+    lp = hp.collapse(logits, nodes)
+    q = hl.quantities(lp[:, None].expand(-1, 4, -1, -1), T)
+    m = torch.tensor([r == a for r, a in hp.CONDS])
+    assert abs(gr["old"]["match"] - float(q["grad"][:, m].mean())) < 1e-9
+    assert abs(gr["old"]["mismatch"] - float(q["grad"][:, ~m].mean())) < 1e-9
+    assert all(abs(gr["old"][k] - gr["new"][k]) < 1e-12 for k in ("match", "mismatch", "mix"))
+    # the swap test: an unconditional favorite loses 0; the ideal conditional head loses each reference
+    S = {**_stoch_S(torch.as_tensor(rng.integers(0, 4, (N, 49))), torch.as_tensor(rng.integers(0, 4, (N, 49))),
+                    rng.uniform(0.5, 1.0, (N, 49)), rng.integers(0, 2, (N, 49)).astype(bool))}
+    Ts = [t.double() for t in hs.rule_tables(S, 0.9)]
+    vis = torch.ones(N, dtype=torch.bool)
+    oh = lambda c: torch.nn.functional.one_hot(torch.tensor(c), 7).double()  # noqa: E731
+    P = torch.zeros(N, 4, 2, 7, dtype=torch.float64)
+    for c, mt in enumerate(hfv_match()):
+        P[:, c, 0] = oh(hd.A) if mt else oh(hd.EMPTY)
+        P[:, c, 1] = oh(hd.A1) if mt else oh(hd.A)
+    sw = hs.swap_test(P, Ts, vis)
+    assert abs(sw["loss"]["match"] - sw["reference"]["match"]) < 1e-12
+    assert abs(sw["loss"]["mismatch"] - sw["reference"]["mismatch"]) < 1e-12
+    rw = hs.rows_of(Ts, vis)
+    assert sw["reference"] == {"match": rw["G"], "mismatch": rw["collision"]}
+    P2 = P.clone()
+    P2[:, :, 0] = torch.softmax(torch.randn(N, 1, 7, dtype=torch.float64), -1)
+    sw2 = hs.swap_test(P2, Ts, vis)
+    assert abs(sw2["loss"]["match"]) < 1e-12 and abs(sw2["loss"]["mismatch"]) < 1e-12
+    # rule_scores on the ideal head: the drop on matched retries is G under the rule (the disfavorite on A1 there)
+    sc = hs.rule_scores(P, P.argmax(-1), P.argmax(-1), Ts, vis, 0)
+    assert abs(sc["drop_match"] - rw["G"]) < 1e-12 and abs(sc["rescues"] - sc["reversals"] - rw["G"]) < 1e-12
+    # the choice of L and H
+    def pc(vals):
+        return {"rows": [{"cutoff": 0.0}] + [{"cutoff": c, "eligible": c in vals, "G": vals.get(c, (0, 0))[0],
+                                              "S": vals.get(c, (0, 0))[1]} for c in hs.CUTOFFS]}
+    a = pc({0.8: (0.10, 0.02), 0.9: (0.14, 0.06), 0.95: (0.16, 0.07)})
+    b = pc({0.8: (0.11, 0.03), 0.9: (0.15, 0.08), 0.95: (0.17, 0.09)})
+    ch = hs.choose({0: a, 1: b})
+    assert ch["case"] == "pair" and (ch["L"], ch["H"]) == (0.8, 0.95) and not ch["limitation"]
+    assert abs(ch["smallest"] - 0.05) < 1e-9
+    # a tie on the smallest increase: the larger sum
+    a = pc({0.8: (0.10, 0.00), 0.9: (0.13, 0.03), 0.95: (0.16, 0.03)})
+    b = pc({0.8: (0.10, 0.00), 0.9: (0.13, 0.03), 0.95: (0.13, 0.03)})
+    ch = hs.choose({0: a, 1: b})
+    assert (ch["L"], ch["H"]) == (0.8, 0.95) and ch["limitation"] is False
+    a = pc({0.9: (0.11, 0.01), 0.95: (0.12, 0.015)})
+    ch = hs.choose({0: a, 1: a})
+    assert ch["case"] == "pair" and ch["limitation"]
+    assert hs.choose({0: pc({0.9: (0.1, 0)}), 1: pc({0.9: (0.1, 0), 0.95: (0.1, 0)})})["case"] == "single"
+    assert hs.choose({0: pc({0.9: (0.1, 0)}), 1: pc({0.95: (0.1, 0)})})["case"] == "stop"
+
+
+def hfv_match():
+    from looped_lm.extrap import hint_favorite as hfv
+    return hfv.MATCH
+
+
+def _oracle_stoch(share_of):
+    """hint_walker.greedy_walks replaced by the oracle walk with the stochastic walker's options: the two most probable
+    outputs at X (the oracle's choice and X's other child, the leader's share share_of(x, f, d)) and the partial teacher
+    (the walk continues from the forced node by the oracle; the decode at X stays the own choice)."""
+    from looped_lm.extrap import hint_forest as hf
+
+    def go(model, prompt, queries, n, iso, amp, bs, dev, p_at=None, top2_at=None, teacher=None):
+        N, Q = queries.shape[:2]
+        dec = np.zeros((N, Q, n), dtype=np.int64)
+        tk = np.zeros((N, Q, 2), dtype=np.int64)
+        pr = np.zeros((N, Q, 2), dtype=np.float32)
+        for i in range(N):
+            st = hf.structure(prompt[i].tolist())
+            for q in range(Q):
+                s, f, d = (int(v) for v in queries[i, q])
+                w = _oracle_walk(st, s, f, d, n)
+                if teacher is not None and int(teacher[i, q, 1]) >= 0:
+                    c = int(teacher[i, q, 1])
+                    rest = _oracle_walk(st, c, f, d, n - 1) if (c in st["kids"] or c in st["leaves"]) else [c] * (n - 1)
+                    w = w[:2] + rest[1:]
+                dec[i, q] = w
+                other = [c for c in st["kids"].get(s, []) if c != w[1]]
+                tk[i, q] = (w[1], other[0] if other else w[1] + 1)
+                sh = share_of(s, f, d)
+                pr[i, q] = (sh * 0.9, (1 - sh) * 0.9)
+        if p_at is not None:
+            return dec, np.zeros((N, Q, 2049))
+        return (dec, (tk, pr)) if top2_at is not None else dec
+    return go
+
+
+def _share(s, f, d):
+    return 0.55 + 0.4 * (((s * 31 + f * 17 + d * 7) % 11) / 10)
+
+
+def test_hint_stoch_runs():
+    """Tiny runs of the stochastic walker (hint_stoch.py) with the oracle walker: the partial teacher on the real tiny
+    walker (all -1 is greedy, forcing the own choice is greedy, top2's first is the argmax); the pool's step-4 fields
+    equal step 4's pool (the reproduction check exact) and the set tables the live ones; the pre-check's rows; one
+    training job (32 head sets: names, the cutoffs, the greedy shared cells equal step 4's head sets trained on the same
+    pool, the cells of an arm equal at step 0, the evaluation under three rules, the probes); an interrupted run resumed
+    equals an uninterrupted one; refusals; the reports; compare on hand-set results (the criterion, predictions 1-5,
+    the readings, L against H)."""
+    import contextlib
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention_data import collate
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        # the partial teacher on the real tiny walker
+        wm, n, iso, t, data, _ = hl.load_hint_walker(hwd, "cpu")
+        tr = hd.episode_set(6, 4, t["edges"], data.num_targets, "deterministic")
+        prompt = hf.pilot_prompt(tr["tok"])
+        qs = torch.stack([torch.stack([tr["x"], torch.full_like(tr["x"], hf.HINT_EMPTY), tr["nodes"][:, c]], -1)
+                          for c in range(3)], 1)
+        dec = hw.greedy_walks(wm, prompt, qs, n, iso, False, 2, "cpu")
+        dec2, (tk, pr) = hw.greedy_walks(wm, prompt, qs, n, iso, False, 2, "cpu", top2_at=1)
+        assert np.array_equal(dec, dec2) and np.array_equal(tk[..., 0], dec[..., 1]) and (pr[..., 0] >= pr[..., 1]).all()
+        none = torch.full((*qs.shape[:2], n - 1), -1)
+        assert np.array_equal(hw.greedy_walks(wm, prompt, qs, n, iso, False, 2, "cpu", teacher=none), dec)
+        own = none.clone()
+        own[..., 1] = torch.as_tensor(dec[..., 1])
+        assert np.array_equal(hw.greedy_walks(wm, prompt, qs, n, iso, False, 2, "cpu", teacher=own), dec)
+        full = torch.as_tensor(dec[..., 1:])
+        assert np.array_equal(hw.greedy_walks(wm, prompt, qs, n, iso, False, 2, "cpu", teacher=full), dec)
+        fake = _oracle_stoch(_share)
+        with um.patch.object(hw, "greedy_walks", fake), um.patch.object(hpr, "greedy_walks", fake), \
+                contextlib.redirect_stdout(out):
+            hl.build_pool(hl.LearnedConfig(mode="pool", hint_walker=hwd, seed=0, out_dir=d, run_name="pool",
+                                           pool_size=32, pool_bs=8, num_workers=0, device="cpu", require_gpu="",
+                                           walker_bs=4))
+            pk = dict(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "pool"),
+                      run_fmt="spool_s{s}", out_dir=d, pool_size=32, pool_bs=8, check_trees=8, score_trees=8,
+                      calib_trees=8, num_workers=0, device="cpu", walker_bs=4)
+            res = hs.build_pools(hs.PoolConfig(**pk))[0]
+            assert hs.build_pools(hs.PoolConfig(**pk))[0] == res
+            sp = os.path.join(d, "spool_s0")
+            rep = res["reproduction"]
+            assert rep["available"] and rep["exact"] and rep["differences"] == 0
+            assert len(res["precheck"]["rows"]) == 1 + len(hs.CUTOFFS) and res["precheck"]["rows"][0]["cutoff"] == 0.0
+            assert all(isinstance(r["eligible"], bool) for r in res["precheck"]["rows"][1:])
+            # the set tables equal the live ones; the shares the fake's
+            S = torch.load(os.path.join(sp, "sets.pt"), weights_only=False)
+            st = hd.episode_set(hp.SCORE_SEED, 8, t["edges"], data.num_targets, "deterministic")
+            live = hs.stoch_tables(wm, st, n, iso, False, 4, "cpu")
+            assert all(torch.equal(S["score"][k], live[k]) for k in hs.SET_KEYS)
+            assert torch.equal(S["score"]["x"], st["x"].long()) and S["calib"]["seed"] == hs.CALIB_SEED
+            v = live["valid"]
+            assert bool(v.any()) and ((live["share"][v] >= 0.55 - 1e-6) & (live["share"][v] <= 0.95 + 1e-6)).all()
+            P = torch.load(os.path.join(sp, "pool.pt"), weights_only=False)
+            assert torch.equal(torch.where(P["g_ext"] == hs.WRONG, torch.zeros_like(P["g_ext"]), P["g_ext"]),
+                               P["codes"].to(P["g_ext"].dtype))
+            assert bool((P["f_ext"] != P["g_ext"]).any())
+            kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
+                      probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                      walker_step=5, eval_bs=4)
+            s4 = hl.train(hl.LearnedConfig(run_name="s4", hint_walker=hwd, pool=os.path.join(d, "pool"), check_trees=8,
+                                           score_trees=8, require_gpu="", walker_bs=4, **kw))
+            sk = dict(pool=sp, cutoffs="0.7,0.9", **kw)
+            r = hs.train(hs.StochConfig(run_name="s", **sk))
+            assert hs.train(hs.StochConfig(run_name="cut", **sk), stop_after=2) == {"interrupted_at": 2}
+            again = hs.train(hs.StochConfig(run_name="cut", **sk))
+            # the cells of an arm are equal at step 0
+            model, tt, dt, nn_, _ = load_walker(wd, "cpu", 5)
+            c1 = hp.load_c1(c1p, model, wd, "cpu", hp.C1_STEPS)
+            E = hp.name_embeddings(model)
+            idx = hl.pool_indices(0, 32, 8, 0)
+            b0 = collate([hd.episode("train", 0, int(i), tt["edges"], dt.num_targets, policy="deterministic",
+                                     failure_only=True) for i in idx])
+            b0 = hl.relabel(b0, P["nodes"][idx], P["valid"][idx])
+            f0 = hp.frozen_features(model, c1, b0, nn_, isolation(tt), dt.num_targets, False, E, conds=False)
+            HS = hs.headsets(("L", "H"))
+            from looped_lm.extrap import hint_merge as hm
+            heads = {k: (hp.HintHeads(model.config.width) if k[2] == "shared" else hm.TwinHintHeads(model.config.width))
+                     for k in HS}
+            hs.initialize(heads, 0, model.config.width, f0, "cpu")
+            for k in HS:
+                ref = next(j for j in HS if j[:3] == k[:3])
+                o1, hs_ = hp.headset_input(f0, k[0], k[1], "r", "a")
+                assert torch.allclose(hl.class_lp(heads[k], o1, hs_, E, b0, False)[1],
+                                      hl.class_lp(heads[ref], o1, hs_, E, b0, False)[1], atol=1e-6)
+            hs.report([os.path.join(d, "s")])
+            hs.precheck_report([sp])
+        a = torch.load(os.path.join(d, "s", "ckpt_latest.pt"), weights_only=False)
+        b = torch.load(os.path.join(d, "s4", "ckpt_latest.pt"), weights_only=False)
+        # the greedy shared cells are step 4's head sets trained on the same pool
+        for v in ("oracle", "c1"):
+            x, y = a["heads"][f"{v}_main_shared_greedy"], b["heads"][f"{v}_main"]
+            assert set(x) == set(y) and all(torch.equal(x[p], y[p]) for p in y), v
+            assert not torch.equal(a["heads"][f"{v}_main_shared_new_H"]["w_f.weight"], x["w_f.weight"])
+        assert abs(r["eval"]["oracle_main_shared_greedy"]["greedy"]["expected"]["overall"]
+                   - s4["score"]["oracle_main"]["expected_all"]["overall"]) < 1e-9
+        # resume equals uninterrupted
+        c = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)
+        assert all(torch.allclose(c["heads"][k][p], a["heads"][k][p]) for k in a["heads"] for p in a["heads"][k])
+        assert again["eval"]["c1_main_indep_new_L"] == r["eval"]["c1_main_indep_new_L"]
+        # the run's content
+        names = [hs.hs_name(k) for k in hs.headsets(("L", "H"))]
+        assert len(names) == 32 and set(r["eval"]) == set(names) and r["cutoffs"] == {"L": 0.7, "H": 0.9}
+        assert all(set(x) == {"greedy", "L", "H"} for x in r["eval"].values())
+        assert set(r["probes_final"]) == {nm for nm in names if "_main_" in nm} and len(r["probes_final"]) == 20
+        assert set(r["probes_final"]["oracle_main_indep_new_H"]) == {"favorite", "disfavorite"}
+        assert [x["step"] for x in r["checks"]] == [0, 1, 2, 4] and [x["step"] for x in r["probe_checks"]] == [0, 2, 4]
+        assert set(r["rows"]) == {"greedy", "L", "H"} and r["rows"]["greedy"]["S"] == 0.0
+        conf = json.load(open(os.path.join(d, "s", "config.json")))
+        assert conf["device"] == "cpu" and len(conf["wf_scale"]) == 8 and conf["cutoffs"] == {"L": 0.7, "H": 0.9}
+        txt = out.getvalue()
+        assert "Reproduction against step 4's pool: 0 trees differ" in txt and "The criterion" in txt
+        # refusals
+        for bad in (dict(cutoffs=""), dict(cutoffs="0.9,0.7"), dict(cutoffs="0.4"), dict(cutoffs="0.7,0.8,0.9"),
+                    dict(replicate=3), dict(pool="")):
+            try:
+                hs.StochConfig(run_name="x", **{**sk, **bad}).validate()
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        try:
+            hs.PoolConfig(**{**pk, "calib_seed": hp.SCORE_SEED}).validate()
+            raise AssertionError("calib seed")
+        except ValueError:
+            pass
+    # compare on hand-set results
+    def fake(seed, rep, learned=(), match=None, swap=None):
+        G = {"greedy": 0.02, "L": 0.10, "H": 0.14}
+        ev = {}
+        for k in hs.headsets(("L", "H")):
+            nm = hs.hs_name(k)
+            ev[nm] = {}
+            for q in ("greedy", "L", "H"):
+                ok = nm in learned and q == k[4]
+                mt = (match or {}).get((nm, q), (0.60, 0.55))
+                ev[nm][q] = {"expected": {"overall": 0.72 if ok else 0.65, "match": mt[0]}, "fav_off": {"match": mt[1]},
+                             "drop_match": G[q] if ok else 0.0,
+                             "swap": {"loss": {"match": 0.0, "mismatch": (swap or {}).get((nm, q), 0.0)},
+                                      "reference": {"match": G[q], "mismatch": 0.04}}}
+        return {"run": f"s{seed}r{rep}", "seed": seed, "replicate": rep, "device": "cpu", "cutoffs": {"L": 0.8, "H": 0.95},
+                "eval": ev, "rows": {q: {"G": x} for q, x in G.items()}}
+    good = [f"{v}_main_{k}_new_H" for v, k in (("oracle", "indep"), ("c1", "indep"), ("oracle", "shared"))]
+    tr = {}
+    for v in ("oracle", "c1"):
+        tr[(f"{v}_main_indep_new_H", "greedy")] = (0.62, 0.55)
+    sw = {("oracle_main_shared_new_H", "H"): 0.03}
+    runs = [fake(w, i, learned=good if i < 2 else (), match=tr, swap=sw) for w in (0, 1) for i in range(3)]
+    pre = {w: {"rows": [{"cutoff": 0.0}] + [{"cutoff": c, "eligible": c in (0.8, 0.95), "G": 0.1, "S": 0.0}
+                                            for c in hs.CUTOFFS]} for w in (0, 1)}
+    cm = hs.compare(runs, pre)
+    P = cm["predictions"]
+    assert P["1_precheck"]["met"] and P["2_learnable_new_H"]["met"] and P["3_old_never"]["met"]
+    assert P["4_transfer"]["met"] and P["5_conditioning"]["met"]
+    assert cm["criterion"]["s0 oracle_main_indep_new_H"]["count"] == 2 and cm["criterion"]["s0 oracle_main_indep_new_H"]["learned"]
+    assert not cm["criterion"]["s1 c1_main_shared_new_H"]["learned"]
+    assert cm["readings"]["s0 oracle indep H"] == hs.READINGS[(False, True)]
+    assert cm["readings"]["s1 c1 shared H"] == hs.READINGS[(False, False)]
+    assert cm["L_against_H"]["s0 oracle indep new"] == hs.L_AGAINST_H[(False, True)]
+    # each prediction missing
+    runs = [fake(w, i, learned=(good + ["c1_main_shared_old_L"]) if i < 2 else (), match=None,
+                 swap={("oracle_main_shared_new_H", "H"): 0.01}) for w in (0, 1) for i in range(3)]
+    pre[1]["rows"][4]["eligible"] = False
+    cm = hs.compare(runs, pre)
+    P = cm["predictions"]
+    assert P["1_precheck"]["met"] is False and P["3_old_never"]["met"] is False
+    assert P["4_transfer"]["met"] is False and P["5_conditioning"]["met"] is False
+    assert cm["readings"]["s0 c1 shared L"] == hs.READINGS[(True, False)]
+    runs = [fake(w, i, learned=good[:2] if i < 2 else ()) for w in (0, 1) for i in range(3)]
+    assert hs.compare(runs)["predictions"]["2_learnable_new_H"]["met"] is False
+    assert hs.compare(runs)["predictions"]["1_precheck"]["met"] is None
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

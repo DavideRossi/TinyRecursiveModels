@@ -205,6 +205,7 @@ extrap/hint_merge.py    does the shared merge keep A from the favorite: the stag
 extrap/hint_learned.py  step 4, learned named hints with the learned walker: the walker's first attempt relabels the pilot's trees; P_W per failure from its greedy retry under the 49 pairs (the harness mapping; 64 with an outside class, the two head sets without the mapping); a pool of the training stream's trees per walker (--mode pool); three replicates per walker; the checks with the plateau, check 1's quantities and the staged probes with A2; the criterion by the revised rule, the predictions, the report; --ceilings: the walker's ceilings with a perfect head; --diagnose: the favorite's class probabilities and the class-argmax decode on the final weights; --precheck: the favorite replaced, the learned disfavorite kept, expected scores: python -m looped_lm.extrap.hint_learned
 extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json; --fixed_mass: the best fixed mass on A on the final weights, the disfavorite kept: python -m looped_lm.extrap.hint_indep
 extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report; the feedback heads of the shared new-objective cells from result.json (--heads): python -m looped_lm.extrap.hint_assign
+extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X randomized below a cutoff (the two most probable outputs, the runner-up handed over by a partial teacher); one pool job for the walkers (step 4's trees with the greedy and the forced walks, the leader's share, the check, score and calibration trees' tables, the reproduction check against step 4's pools, the pre-check and the choice of L and H: --mode pool, --precheck); one training job per walker and head seed, L and H together (J_old and J_new over the two tie tables, shared and independent merges, the controls, the greedy baselines); the cross-evaluation under greedy, L and H execution, the swap test, the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_stoch
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -8065,6 +8066,79 @@ on even trees and scored on odd). `hint_assign --heads` reads it. Output, as pro
   - in its output, A 0.368–0.435 (oracle) and 0.371–0.471 (C1) on matched failures, 0.986–0.995 and 0.934–0.944 on
     mismatched ones; A₁ 0.933–0.983 matched, 0.109–0.226 mismatched.
 
+## Hintable walker, step 5: the stochastic walker
+
+The reference is `docs/Stochastic_walker_proposal.md` (draft 3). Code: `hint_stoch.py`; the partial teacher in
+`frozen.handoff_vector`; `hint_walker.greedy_walks` with `top2_at` and `teacher`. This section records the design and
+the pool job first. The pre-check's table and the choice of L and H are recorded below after the pool job, before any
+training. The criterion, the predictions and the decisions follow, before any training result.
+
+**The question.** With the uniform walker, moving the logarithm inside the walker's randomness got the favorite
+learned. Can the favorite become useful often enough to learn with a learned walker, one that has to obey the hints
+itself? And does a head trained under a walker that sometimes tosses a coin keep its benefit when the walker stops?
+This walker also charges for collisions, so the experiment can test whether the favorite learns to condition on the
+match when that pays.
+
+**The tie rule.** Step 4's long s0 and s1 walkers stay frozen, and the first walk stays greedy. Only the retry's
+choice at X is randomized (the walker's second output; the first copies X):
+- the two most probable of the walker's outputs (the node names and ⊥, the set the greedy decode argmaxes over);
+- if the leader's share of their combined probability is below the cutoff, each with probability 1/2; otherwise the
+  greedy choice;
+- the rule never checks the graph or whether a hint applies;
+- the chosen node is handed to the next iteration (a partial teacher: −1 hands over the iteration's own argmax), and
+  the walk finishes greedily; a walk that is not a complete, correctly halted path is a failure.
+
+**The two tables.** Per tree and hint pair, the pool stores:
+- the greedy walk and the walk with the runner-up forced at X: the path (keep, revise, X > A > A₁, or invalid) and
+  the choice at X (A, B or other);
+- the leader's share, and whether the leader has the lower token ID.
+
+At a cutoff, one table breaks ties toward the lower token ID and the other toward the higher. The preference is fixed
+across hint pairs, so each tree carries a hidden coin, the same for all 49 pairs. Where the coin doesn't fire both
+tables are greedy; at a cutoff of 0 both are step 4's table. The pool doesn't depend on the cutoff.
+
+**The pool job** (one job, both walkers, the l40s partition). Per walker:
+- **the pool:** step 4's 262,144 trees in the same order. The greedy pass is step 4's call (the same 64 queries in
+  the same chunks, the same batch sizes), then the forced pass over the 49 pairs;
+- **the score trees** (step 4's 2,000), **the check trees** (1,000 at the checks' seed) and **the calibration trees**
+  (2,000, `episode_set` with seed 67891, apart from the pools, the check and the score trees): the same tables;
+- **the reproduction check, the only part that needs L40S:** the pool's greedy codes, valid first walks, nodes,
+  outside names and trees against step 4's `blrLpool_s{0,1}/pool.pt`, the count of differing trees. It must be 0 before
+  any training;
+- **the pre-check** on the calibration trees (no training), in the pool run's result.json.
+
+The training jobs read every table from the pool directory and never load the hint walker. The tie decisions are fixed
+once, and the training jobs can run on any GPU (recorded, never refused).
+
+**The pre-check.** At greedy (cutoff 0) and at cutoffs of 60, 70, 75, 80, 90, 95 and 99%, on the valid calibration
+trees, both tie outcomes averaged:
+- the four rows: keep under (empty, A₁) and under (A, A₁); revise under (empty, A) and under (A, A);
+- the invalid walks per row and their rise over greedy;
+- G = row 2 − row 1, with rescues and reversals separately, and those decided at X (the two walks differ in their
+  choice at X);
+- S: the share of trees where (empty, A₁) keeps under exactly one tie outcome and (A, A₁) keeps under both;
+- the collision cost, row 3 − row 4;
+- the starting gradient on the favorite's logit for A under J_old and J_new, both slots uniform over the 2,049
+  entries, per kind and on the natural mix (a third matched);
+- the share of trees where the coin fires, per row.
+
+**Eligible cutoffs** meet these on both walkers: G ≥ 0.10; rows 2 and 3 ≥ 0.95; the invalid walks rise by at most one
+percentage point over greedy on each row.
+
+**Choosing L and H.** Among pairs of eligible cutoffs (L < H), the four increases from L to H (G and S on each
+walker); the pair whose smallest increase is largest; ties to the larger sum of the four increases, then the lower L.
+A smallest increase below 0.02 is reported as a limitation. One eligible cutoff: the single-cutoff experiment, training
+at that cutoff only. None: the trade-off reported, no training.
+
+**Commands** (the pool job; no bench, the limit from step 4's pools, about 11 minutes per walker for the greedy pass):
+
+```bash
+PART=l40s
+sbatch -p "${PART:-l40s}" -J extrap_blrSpool --time=02:00:00 slurm/extrap.sbatch hint_stoch --mode pool --walker_seeds 0,1
+# after the fetch (CPU): the pre-check's table and the choice of L and H
+python -m looped_lm.extrap.hint_stoch --precheck checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -8766,3 +8840,14 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     the checks and probes where set; an interrupted run resumed equals an uninterrupted one; the bench (nothing
     written); refusals; the report; compare on hand-set results (the criterion in 1 of 3 seeds, the four readings,
     prediction 4 not read, each prediction missing, the controls' check, a run on another GPU, favorites on A2); the feedback heads: both, the one on h1 first, the attention summing to 1, A at S1 from the head's own output).
+  - the stochastic walker (`hint_stoch.py`): the path codes against `hint_walker.walk_check`; the two tables average to
+    the tie rule's expected success, and at a cutoff of 0 both equal step 4's table; J_new = J_old = step 4's J with
+    equal tables; G, S, rescues and reversals (and those decided at X), the collision cost and the invalid walks on
+    hand-built cases; the starting gradient against `hint_learned.quantities`; the swap test on hand-set heads (an
+    unconditional favorite loses 0, the ideal conditional head loses each reference); the choice of L and H (a pair, the
+    tie-break, the limitation, one cutoff, none). The partial teacher on the tiny walker (all −1 and forcing the own
+    choice equal greedy; top two's first is the argmax). Tiny runs with an oracle walker: the pool's step-4 fields equal
+    step 4's pool (the reproduction check exact); the set tables equal the live ones; the pre-check's rows; one training
+    job (32 head sets; the greedy shared cells equal step 4's head sets trained on the same pool; the cells of an arm
+    equal at step 0; the evaluation under three rules; the probes); an interrupted run resumed equals an uninterrupted
+    one; refusals; the reports; compare on hand-set results (the criterion, predictions 1–5, the readings, L against H).
