@@ -8845,6 +8845,28 @@ training.
 - raw, stage A embeddings: long s0 only (0.9089; long s1 0.8774);
 - raw, own embeddings: both walkers (0.9464, 0.9161).
 
+### A at h₂, and the decision (recorded before computing)
+
+**The reason.** Every gate so far asked whether A is readable from h₁. But the record also carries A at h₂, whose input
+is E(A), and the type isn't added there. The question the gate was meant to answer is whether the record makes A
+readable to the head.
+
+**The decision, fixed now:**
+- **(a)** If A reads ≥ 0.9 from the own h₂ on both walkers, train the draft as written, with the original head
+  unchanged. The probe is the head's exact setting: h₂ as the head sees it (no type added), scored against the stage A
+  name embeddings, the head-form probe fit on the pool and scored on the score trees.
+- **(b)** Otherwise, revise the draft before training:
+  - A's type goes into h₁'s attention key but not into its value.
+  - Names are scored against the embeddings of the walker that produced the record: the hintable walker's own for the
+    own record, stage A's for the stage A record.
+  - Both record sources use the revised head, so the stage A cells no longer replicate step 5.
+  - The revised head's content path is the raw h₁, which the diagnostic already reads at 0.9464 / 0.9161 against the
+    own embeddings. Its gate is met by that measurement, and is recorded as such.
+
+**The job** (one short job, no training): the head-form probe for A at the own h₂ and at the stage A h₂, pool fit as in
+the diagnostic, scored on the score trees, against the stage A embeddings (the decision) and, reported only, against
+the own embeddings. Each probe's error is split by whether the coin fires.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
