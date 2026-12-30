@@ -8565,7 +8565,28 @@ sbatch -p "${PART:-l40s}" -J extrap_blrSopt2 --time=00:30:00 slurm/extrap.sbatch
 python -m looped_lm.extrap.hint_stoch --optimum checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
 
-The count is recorded after the fetch.
+**The count** (jobs 78933 and 78934, the same command submitted twice, identical output; as produced). Per cell, the
+share of failures where the rule policy reaches the maximum of both tables, with the failures where it doesn't:
+
+| walker | trees | rule | matched | mismatched |
+|---|---|---|---|---|
+| long s0 | score (1,997 valid) | greedy | 0.9975 (5) | 0.9955 (9) |
+| long s0 | score | L (0.90) | 0.9975 (5) | 0.9930 (14) |
+| long s0 | score | H (0.99) | 0.9975 (5) | 0.9850 (30) |
+| long s0 | pool (261,490 valid) | greedy | 0.9979 (555) | 0.9967 (860) |
+| long s0 | pool | L | 0.9979 (560) | 0.9938 (1,622) |
+| long s0 | pool | H | 0.9975 (652) | 0.9861 (3,625) |
+| long s1 | score (1,990 valid) | greedy | 0.9960 (8) | 0.9940 (12) |
+| long s1 | score | L | 0.9960 (8) | 0.9869 (26) |
+| long s1 | score | H | 0.9960 (8) | 0.9784 (43) |
+| long s1 | pool (261,122 valid) | greedy | 0.9954 (1,201) | 0.9939 (1,586) |
+| long s1 | pool | L | 0.9953 (1,237) | 0.9884 (3,020) |
+| long s1 | pool | H | 0.9952 (1,264) | 0.9749 (6,557) |
+
+The share is below 1 in every cell, so the limit stands throughout. The shares are 0.9952–0.9979 on matched
+failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from greedy to L to H on both walkers and
+both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
+1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
 ## Open directions
 
