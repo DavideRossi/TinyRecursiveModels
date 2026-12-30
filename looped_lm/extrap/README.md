@@ -8589,7 +8589,7 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
-## Hintable walker, step 6: the walker's own states
+## Hintable walker, step 6: the walker's own states (the gate fails on both walkers: no training)
 
 The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
 `hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
@@ -8628,6 +8628,50 @@ sbatch -p "${PART:-l40s}" -J extrap_blrOrec --time=01:00:00 slurm/extrap.sbatch 
 # after the fetch (CPU): the reproduction counts, the pre-check's table and the gate
 python -m looped_lm.extrap.hint_own --precheck checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
+
+### The record job and the pre-check (the gate fails on both walkers: no training; recorded before any training)
+
+One job on L40S (job 79079), 8 minutes; each walker's pool took 3.6 minutes. Output of `hint_own --precheck`, as
+produced.
+
+**Reproduction.** The own first walks equal step 5's on every tree of every set: no tree's X, validity or labels
+differ. Reported beside it, on the trees valid in both, the choice at X and the leader's share against pair (empty,
+empty) in step 5, the same query computed there among 64:
+
+| walker | trees | n | valid | differ (X / valid / labels) | choice at X differs | share: max / mean difference |
+|---|---|---|---|---|---|---|
+| long s0 | pool | 262,144 | 261,490 | 0 (0 / 0 / 0) | 99 | 6.15e-02 / 3.61e-04 |
+| long s0 | score | 2,000 | 1,997 | 0 (0 / 0 / 0) | 1 | 3.12e-02 / 3.41e-04 |
+| long s0 | check | 1,000 | 996 | 0 (0 / 0 / 0) | 1 | 3.12e-02 / 3.82e-04 |
+| long s1 | pool | 262,144 | 261,122 | 0 (0 / 0 / 0) | 44 | 6.22e-02 / 1.76e-04 |
+| long s1 | score | 2,000 | 1,990 | 0 (0 / 0 / 0) | 0 | 3.12e-02 / 2.01e-04 |
+| long s1 | check | 1,000 | 997 | 0 (0 / 0 / 0) | 0 | 2.78e-02 / 1.03e-04 |
+
+**The pre-check** (the score trees' valid first walks; the staged probe per kind, matched / mismatched, the two kinds
+on the same data; from h₁, the coin under (empty, A₁) at H by AUC, the first walk's leader share at X by R²):
+
+| walker | record | A at h₁ | A₁ at h₂ | A₁ at h₃ | coin AUC | share R² |
+|---|---|---|---|---|---|---|
+| long s0 | stage A | 1.000 / 1.000 | 0.514 / 0.514 | 1.000 / 1.000 | 0.529 | −0.171 |
+| long s0 | own | 0.685 / 0.685 | 0.830 / 0.830 | 1.000 / 1.000 | 0.525 | −0.174 |
+| long s1 | stage A | 1.000 / 1.000 | 0.532 / 0.532 | 1.000 / 1.000 | 0.518 | −0.158 |
+| long s1 | own | 0.655 / 0.655 | 0.699 / 0.699 | 1.000 / 1.000 | 0.507 | −0.165 |
+
+- long s0: 1,997 valid score trees; the coin fires on 853 (0.427), not on 1,144. The leader share's quantiles (0, ¼,
+  ½, ¾, 1): 0.5000, 0.9325, 0.9954, 0.9998, 1.0000.
+- long s1: 1,990 valid score trees; the coin fires on 1,107 (0.556), not on 883. Quantiles: 0.5000, 0.8808, 0.9841,
+  0.9988, 1.0000.
+
+**The gate fails on both walkers:** A from the own h₁ reads 0.685 on long s0 and 0.655 on long s1, below 0.9 on both
+kinds. As set, the probes are reported and nothing is trained.
+
+**The secondary read's condition is not met on either walker:** the own h₁'s AUC is 0.525 and 0.507, below 0.7.
+
+**Prediction 1 missed.** Its parts:
+- A ≥ 0.9 from the own h₁: missed on both walkers (above);
+- A₁ ≥ 0.9 from the own h₂ or h₃: met (h₃, 1.000 on both);
+- the own h₁'s AUC ≥ 0.7: missed (0.525, 0.507);
+- the stage A h₁'s AUC ≤ 0.6: met (0.529, 0.518).
 
 ## Open directions
 
