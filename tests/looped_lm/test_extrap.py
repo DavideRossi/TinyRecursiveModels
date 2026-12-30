@@ -8341,6 +8341,19 @@ def test_hint_own_runs():
         assert all(0 <= x[k] <= 1 for x in dg["readout"].values() for k in ("raw", "typed"))
         assert dg["rule"] == (dg["probes"]["own"]["typed_stageA"]["pool_fit"]["accuracy"] >= 0.9)
         assert set(dr) == {"rule", "own_settings"}
+        # A at h2: the preset (no type added; pool fit only; own_diag_h2.json beside own_diag.json)
+        import dataclasses as _dc
+        with contextlib.redirect_stdout(out):
+            d2 = ho.diagnose(_dc.replace(dk, **ho.H2_PRESET))[0]
+            r2 = ho.diag_report([sp], "own_diag_h2.json")
+        assert os.path.exists(os.path.join(sp, "own_diag.json")) and os.path.exists(os.path.join(sp, "own_diag_h2.json"))
+        assert d2["config"]["entry"] == 1 and d2["readout"] == {} and set(r2["own_settings"]) == {"raw_stageA", "raw_own"}
+        assert all(set(x) == {"raw_stageA", "raw_own"} and all(y["score_fit"] is None for y in x.values())
+                   for x in d2["probes"].values())
+        assert d2["rule"] == (d2["probes"]["own"]["raw_stageA"]["pool_fit"]["accuracy"] >= 0.9)
+        assert d2["probes"]["own"]["raw_own"]["pool_fit"]["rows_fires"] + \
+            d2["probes"]["own"]["raw_own"]["pool_fit"]["rows_calm"] == pc["n"]
+        assert d2["probes"]["own"]["raw_own"] != dg["probes"]["own"]["raw_own"]
         kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
                   probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
                   walker_step=5, eval_bs=4)

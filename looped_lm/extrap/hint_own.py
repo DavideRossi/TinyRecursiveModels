@@ -16,6 +16,10 @@ criterion and the predictions).
         (the diagnostic and the decision rule, README: the walkers' own readouts, the head-form probe in four settings
          fit on the score trees and on 100,000 pool trees, the errors split by the coin; own_diag.json)
     python -m looped_lm.extrap.hint_own --diagnosed checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
+    python -m looped_lm.extrap.hint_own --mode diagnose_h2 --walker_seeds 0,1
+        (A at h2, README: the head-form probe at the own and the stage A h2, pool fit, against the stage A and the own
+         embeddings; the errors split by the coin; own_diag_h2.json)
+    python -m looped_lm.extrap.hint_own --diagnosed_h2 checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
     python -m looped_lm.extrap.hint_own --walker checkpoints/extrap/blrA_s0 --c1 checkpoints/extrap/blrC_c1_main_s0 \
         --pool checkpoints/extrap/blrSpool_s0 --seed 0 --replicate 0 --run_name blrO_s0_r0
     python -m looped_lm.extrap.hint_own --report RUN_DIR [RUN_DIR ...]
@@ -627,9 +631,22 @@ class DiagConfig:
     num_workers: int = 4
     device: str = "cuda"
     eval_bs: int = 256
+    entry: int = 0                                  # the record entry probed: 0 h1, 1 h2, 2 h3
+    settings: str = ",".join(SETTINGS)
+    rule_setting: str = RULE_SETTING
+    score_fit: int = 1                              # also fit on the score trees (even/odd)
+    readout: int = 1                                # also the walkers' own readouts
+    out_name: str = "own_diag.json"
 
     def seeds(self) -> list:
         return [int(s) for s in self.walker_seeds.split(",") if s.strip()]
+
+    def setting_list(self) -> list:
+        return [x for x in self.settings.split(",") if x.strip()]
+
+
+H2_PRESET = dict(entry=1, settings="raw_stageA,raw_own", rule_setting="raw_stageA", score_fit=0, readout=0,
+                 out_name="own_diag_h2.json")                # A at h2 (README, step 6): no type is added at h2
 
 
 def rows_of(h1: torch.Tensor, types: torch.Tensor, nodes: torch.Tensor, x: torch.Tensor, E_type: torch.Tensor,
@@ -735,7 +752,7 @@ def diagnose(cfg: DiagConfig) -> dict:
     out = {}
     for s in cfg.seeds():
         pd = cfg.pool_fmt.format(s=s)
-        rp = os.path.join(pd, "own_diag.json")
+        rp = os.path.join(pd, cfg.out_name)
         if os.path.exists(rp):
             with open(rp) as f:
                 out[s] = json.load(f)
@@ -758,8 +775,8 @@ def diagnose(cfg: DiagConfig) -> dict:
         b = hl.relabel(tr, S["nodes"], v)
         b = {k: x[v] for k, x in b.items()}
         sc = {"types": b["types"].to(dev), "nodes": b["nodes"].to(dev), "x": b["x"].to(dev),
-              "h1": {"stageA": stage_a_record(model, b, iso_a, amp, cfg.eval_bs, dev)[:, 0].float(),
-                     "own": R["hs"][v][:, 0].to(dev).float()},
+              "h1": {"stageA": stage_a_record(model, b, iso_a, amp, cfg.eval_bs, dev)[:, cfg.entry].float(),
+                     "own": R["hs"][v][:, cfg.entry].to(dev).float()},
               "coin": (S["share"][v, COIN_PID] < cfg.cutoff).to(dev)}
         # the pool trees: indices 0 ... pool_trees - 1 with a valid first walk
         n = min(cfg.pool_trees, len(Pool["x"]))
@@ -774,9 +791,10 @@ def diagnose(cfg: DiagConfig) -> dict:
             keep = Pool["valid"][idx]
             bb = hl.relabel(bt, Pool["nodes"][idx], Pool["valid"][idx])
             bb = {k: x[keep] for k, x in bb.items()}
-            hA = (hp.forced_record(model, bb["tok"].to(dev), bb["path"].to(dev), iso_a, amp)["hs"][:, 0].float().cpu()
+            hA = (hp.forced_record(model, bb["tok"].to(dev), bb["path"].to(dev), iso_a, amp)["hs"][:, cfg.entry].float().cpu()
                   if bool(keep.any()) else torch.zeros(0, model.config.width))
-            got[int(idx[0])] = (bb["types"], bb["nodes"], bb["x"].long(), hA, OWN["pool"]["hs"][idx][keep][:, 0].float())
+            got[int(idx[0])] = (bb["types"], bb["nodes"], bb["x"].long(), hA,
+                                OWN["pool"]["hs"][idx][keep][:, cfg.entry].float())
         for j in sorted(got):
             for k, x in zip(("types", "nodes", "x", "stageA", "own"), got[j]):
                 parts[k].append(x)
@@ -786,16 +804,19 @@ def diagnose(cfg: DiagConfig) -> dict:
                "n_score": int(v.sum()), "n_pool": npool, "pool_trees": n, "config": dataclasses.asdict(cfg),
                "readout": {}, "probes": {}}
         for rec in RECORDS:
-            res["readout"][rec] = {
-                ("typed" if typed else "raw"): readout_rows(heads[rec], sc["h1"][rec], sc["types"], sc["nodes"], sc["x"],
-                                                            E["stageA"], typed) for typed in (True, False)}
+            if cfg.readout:
+                res["readout"][rec] = {
+                    ("typed" if typed else "raw"): readout_rows(heads[rec], sc["h1"][rec], sc["types"], sc["nodes"],
+                                                                sc["x"], E["stageA"], typed) for typed in (True, False)}
             res["probes"][rec] = {}
-            for st in SETTINGS:
+            for st in cfg.setting_list():
                 typed, emb = st.startswith("typed"), st.split("_")[1]
                 X, C, tree = rows_of(sc["h1"][rec], sc["types"], sc["nodes"], sc["x"], E["stageA"], E[emb], typed)
-                ones = torch.ones(len(X), dtype=torch.long, device=dev)
-                ok, odd = bilinear_rows(X, C, ones, tree, cfg.l2)
-                sfit = split_errors(ok, sc["coin"][tree][odd])
+                sfit = None
+                if cfg.score_fit:
+                    ones = torch.ones(len(X), dtype=torch.long, device=dev)
+                    ok, odd = bilinear_rows(X, C, ones, tree, cfg.l2)
+                    sfit = split_errors(ok, sc["coin"][tree][odd])
 
                 def make(ix, rec=rec, typed=typed, emb=emb):
                     ix = ix.to(dev)
@@ -805,9 +826,9 @@ def diagnose(cfg: DiagConfig) -> dict:
                     loss_s, scs = ce_of(P, X, C, cfg.l2)
                 pfit = {**split_errors(scs.argmax(-1) == 1, sc["coin"][tree]), **info, "loss_score": float(loss_s)}
                 res["probes"][rec][st] = {"score_fit": sfit, "pool_fit": pfit}
-                print(f"long s{s} {rec} {st}: score fit {sfit['accuracy']:.4f}; pool fit {pfit['accuracy']:.4f} "
+                print(f"long s{s} {rec} {st}: score fit {_f(sfit and sfit['accuracy'], 4)}; pool fit {pfit['accuracy']:.4f} "
                       f"({info['epochs']} epochs, loss {info['loss_fit']:.4f})", flush=True)
-        res["rule"] = res["probes"]["own"][RULE_SETTING]["pool_fit"]["accuracy"] >= GATE_A - EPS
+        res["rule"] = res["probes"]["own"][cfg.rule_setting]["pool_fit"]["accuracy"] >= GATE_A - EPS
         res["minutes"] = (time.time() - t0) / 60
         with open(rp + ".tmp", "w") as f:
             json.dump(res, f, indent=1)
@@ -819,42 +840,47 @@ def diagnose(cfg: DiagConfig) -> dict:
 
 
 def print_diag(results: dict) -> dict:
-    """The readouts, the probes' tables, the rule ({walker seed: own_diag.json})."""
-    print("\n**The walkers' own readouts** (the tied head on h1, the argmax among the seven names; the score trees' valid "
-          "first walks): raw / type-added")
-    for s, r in sorted(results.items()):
-        print(f"- long s{s}: " + "; ".join(f"{rec} h1 {_f(x['raw'], 4)} / {_f(x['typed'], 4)}"
-                                           for rec, x in r["readout"].items()))
-    print("\n**The head-form probe** (A among the seven; the score-tree fit scored on odd trees, the pool fit on all the "
-          "score trees; error where the coin fires / where it doesn't):")
-    print("| walker | h1 | setting | score fit | its errors | pool fit | its errors | epochs (stop) | loss: fit / score |")
+    """The readouts, the probes' tables, the rule ({walker seed: own_diag.json or own_diag_h2.json})."""
+    conf = next(iter(results.values()))["config"]
+    hk = f"h{conf.get('entry', 0) + 1}"
+    rule_st = conf.get("rule_setting", RULE_SETTING)
+    sts = [x for x in conf.get("settings", ",".join(SETTINGS)).split(",") if x]
+    if any(r["readout"] for r in results.values()):
+        print(f"\n**The walkers' own readouts** (the tied head on {hk}, the argmax among the seven names; the score trees' "
+              "valid first walks): raw / type-added")
+        for s, r in sorted(results.items()):
+            print(f"- long s{s}: " + "; ".join(f"{rec} {hk} {_f(x['raw'], 4)} / {_f(x['typed'], 4)}"
+                                               for rec, x in r["readout"].items()))
+    print(f"\n**The head-form probe** (A among the seven, at {hk}; the score-tree fit scored on odd trees, the pool fit "
+          "on all the score trees; error where the coin fires / where it doesn't):")
+    print(f"| walker | {hk} | setting | score fit | its errors | pool fit | its errors | epochs (stop) | loss: fit / score |")
     print("|---|---|---|---|---|---|---|---|---|")
     for s, r in sorted(results.items()):
         for rec, ps in r["probes"].items():
             for st, x in ps.items():
                 a, b = x["score_fit"], x["pool_fit"]
-                print(f"| long s{s} | {rec} | {st} | {_f(a['accuracy'], 4)} | {_f(a['error_fires'], 3)} / "
-                      f"{_f(a['error_calm'], 3)} | {_f(b['accuracy'], 4)} | {_f(b['error_fires'], 3)} / "
+                sa = "– | –" if a is None else f"{_f(a['accuracy'], 4)} | {_f(a['error_fires'], 3)} / {_f(a['error_calm'], 3)}"
+                print(f"| long s{s} | {rec} | {st} | {sa} | {_f(b['accuracy'], 4)} | {_f(b['error_fires'], 3)} / "
                       f"{_f(b['error_calm'], 3)} | {b['epochs']} ({'stop' if b['stopped'] else 'cap'}) | "
                       f"{b['loss_fit']:.4f} / {b['loss_score']:.4f} |")
     for s, r in sorted(results.items()):
         print(f"- long s{s}: {r['n_pool']:,} pool trees of {r['pool_trees']:,}, {r['n_score']:,} score trees; "
               f"{r['minutes']:.1f} min on {r['device']}")
     passes = bool(results) and all(r["rule"] for r in results.values())
-    print(f"\n**The rule** (the own h1, type-added, stage A embeddings, fit on pool trees: >= {GATE_A} on both walkers): "
+    print(f"\n**The rule** (the own {hk}, {rule_st}, fit on pool trees: >= {GATE_A} on both walkers): "
           + "; ".join(f"long s{s} {'passes' if r['rule'] else 'fails'}" for s, r in sorted(results.items()))
-          + f" — {'training proceeds' if passes else 'the draft is revised before any training'}")
+          + f" — {'passes' if passes else 'fails'}")
     own_pass = {st: all(r["probes"]["own"][st]["pool_fit"]["accuracy"] >= GATE_A - EPS for r in results.values())
-                for st in SETTINGS}
-    print("**Own h1 settings at >= 0.9 on both walkers (pool fit):** "
+                for st in sts}
+    print(f"**Own {hk} settings at >= 0.9 on both walkers (pool fit):** "
           + ", ".join(f"{st} {'yes' if x else 'no'}" for st, x in own_pass.items()))
     return {"rule": passes, "own_settings": own_pass}
 
 
-def diag_report(dirs: list) -> dict:
+def diag_report(dirs: list, name: str = "own_diag.json") -> dict:
     res = {}
     for d in dirs:
-        with open(os.path.join(d, "own_diag.json")) as f:
+        with open(os.path.join(d, name)) as f:
             r = json.load(f)
         res[r["seed"]] = r
     return print_diag(res)
@@ -1461,6 +1487,7 @@ def parse_args(argv=None):
     p.add_argument("--precheck", nargs="+", default=None)
     p.add_argument("--revised", nargs="+", default=None)
     p.add_argument("--diagnosed", nargs="+", default=None)
+    p.add_argument("--diagnosed_h2", nargs="+", default=None)
     seen = set()
     for C in (OwnConfig, RecordConfig, DiagConfig):
         for f in dataclasses.fields(C):
@@ -1490,8 +1517,14 @@ def main(argv=None):
     if a.diagnosed:
         diag_report(a.diagnosed)
         return
+    if a.diagnosed_h2:
+        diag_report(a.diagnosed_h2, H2_PRESET["out_name"])
+        return
     if a.mode == "diagnose":
         diagnose(_cfg(DiagConfig, a))
+        return
+    if a.mode == "diagnose_h2":
+        diagnose(dataclasses.replace(_cfg(DiagConfig, a), **H2_PRESET))
         return
     if a.mode == "record":
         build_records(_cfg(RecordConfig, a))
