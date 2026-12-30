@@ -8589,7 +8589,7 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
-## Hintable walker, step 6: the walker's own states (the gate fails on both walkers, also as revised: no training; the revised condition met)
+## Hintable walker, step 6: the walker's own states (the gate fails on both walkers, also as revised, and the decision rule fails: no training, the draft to be revised; the revised condition met)
 
 The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
 `hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
@@ -8796,6 +8796,54 @@ sbatch -p "${PART:-l40s}" -J extrap_blrOdiag --time=01:30:00 slurm/extrap.sbatch
 # after the fetch (CPU)
 python -m looped_lm.extrap.hint_own --diagnosed checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
+
+### Result of the diagnostic (the rule fails on both walkers: the draft is revised before any training)
+
+One job on an A100-PCIE-40GB (job 79200), 1.4 minutes per walker. Output of `hint_own --diagnosed`, as produced. The
+pool fits used 99,767 (long s0) and 99,603 (long s1) of the first 100,000 pool trees, those with a valid first walk;
+the score trees are 1,997 and 1,990.
+
+**The walkers' own readouts** (the tied head on h₁, the argmax among the seven names), raw / type-added:
+
+| walker | stage A walker on its h₁ | hintable walker on its own h₁ |
+|---|---|---|
+| long s0 | 1.0000 / 0.9997 | 0.9975 / 0.7977 |
+| long s1 | 1.0000 / 1.0000 | 0.9965 / 0.7633 |
+
+**The head-form probe** (A among the seven). The score-tree fit is scored on the odd trees, the pool fit on all the
+score trees. The errors are where the coin fires / where it doesn't. Every pool fit ended by the stop rule:
+
+| walker | h₁ | setting | score fit | its errors | pool fit | its errors | epochs | loss: fit / score |
+|---|---|---|---|---|---|---|---|---|
+| long s0 | stage A | type-added, stage A emb. | 1.0000 | 0.000 / 0.000 | 1.0000 | 0.000 / 0.000 | 16 | 0.0440 / 0.0448 |
+| long s0 | stage A | type-added, own emb. | 0.9995 | 0.000 / 0.001 | 1.0000 | 0.000 / 0.000 | 16 | 0.0327 / 0.0335 |
+| long s0 | stage A | raw, stage A emb. | 1.0000 | 0.000 / 0.000 | 1.0000 | 0.000 / 0.000 | 15 | 0.0234 / 0.0236 |
+| long s0 | stage A | raw, own emb. | 1.0000 | 0.000 / 0.000 | 1.0000 | 0.000 / 0.000 | 13 | 0.0165 / 0.0166 |
+| long s0 | own | type-added, stage A emb. | 0.6829 | 0.439 / 0.223 | 0.8297 | 0.317 / 0.061 | 14 | 0.4275 / 0.5108 |
+| long s0 | own | type-added, own emb. | 0.7445 | 0.379 / 0.160 | 0.8635 | 0.271 / 0.036 | 13 | 0.3165 / 0.3943 |
+| long s0 | own | raw, stage A emb. | 0.7234 | 0.417 / 0.168 | 0.9089 | 0.208 / 0.004 | 14 | 0.2646 / 0.3122 |
+| long s0 | own | raw, own emb. | 0.7956 | 0.355 / 0.089 | 0.9464 | 0.125 / 0.000 | 15 | 0.1721 / 0.2008 |
+| long s1 | stage A | type-added, stage A emb. | 1.0000 | 0.000 / 0.000 | 1.0000 | 0.000 / 0.000 | 16 | 0.0394 / 0.0397 |
+| long s1 | stage A | type-added, own emb. | 1.0000 | 0.000 / 0.000 | 1.0000 | 0.000 / 0.000 | 15 | 0.0316 / 0.0324 |
+| long s1 | stage A | raw, stage A emb. | 1.0000 | 0.000 / 0.000 | 1.0000 | 0.000 / 0.000 | 14 | 0.0212 / 0.0213 |
+| long s1 | stage A | raw, own emb. | 1.0000 | 0.000 / 0.000 | 1.0000 | 0.000 / 0.000 | 13 | 0.0161 / 0.0163 |
+| long s1 | own | type-added, stage A emb. | 0.6608 | 0.429 / 0.226 | 0.7882 | 0.326 / 0.069 | 12 | 0.4600 / 0.5683 |
+| long s1 | own | type-added, own emb. | 0.7131 | 0.381 / 0.168 | 0.8249 | 0.286 / 0.036 | 9 | 0.3672 / 0.4669 |
+| long s1 | own | raw, stage A emb. | 0.7095 | 0.387 / 0.168 | 0.8774 | 0.217 / 0.005 | 14 | 0.3019 / 0.3795 |
+| long s1 | own | raw, own emb. | 0.7518 | 0.348 / 0.123 | 0.9161 | 0.151 / 0.000 | 15 | 0.2073 / 0.2690 |
+
+The check holds: the score-tree fit in the head's exact setting on the own h₁ gives 0.6829 and 0.6608, the revised
+gate's 0.683 and 0.661.
+
+**The rule fails on both walkers.** The probe in the head's exact setting (type-added, stage A embeddings), fit on pool
+trees, reads A from the own h₁ at 0.8297 on long s0 and 0.7882 on long s1, below 0.9. The draft is revised before any
+training.
+
+**The four settings on the own h₁, pool fit, ≥ 0.9:**
+- type-added, stage A embeddings: neither walker;
+- type-added, own embeddings: neither walker (0.8635, 0.8249);
+- raw, stage A embeddings: long s0 only (0.9089; long s1 0.8774);
+- raw, own embeddings: both walkers (0.9464, 0.9161).
 
 ## Open directions
 
