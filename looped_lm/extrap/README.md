@@ -8589,7 +8589,7 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
-## Hintable walker, step 6: the walker's own states (the gate fails on both walkers, also as revised, and the decision rule fails: no training, the draft to be revised; the revised condition met)
+## Hintable walker, step 6: the walker's own states (A reads from the own h₂ at 0.9995–1.0000: the draft trained as written; the gates on h₁ failed; the revised condition met)
 
 The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
 `hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
@@ -8874,6 +8874,26 @@ sbatch -p "${PART:-l40s}" -J extrap_blrOh2 --time=01:00:00 slurm/extrap.sbatch h
 # after the fetch (CPU)
 python -m looped_lm.extrap.hint_own --diagnosed_h2 checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
+
+### Result: A at h₂ (A reads ≥ 0.9 from the own h₂ on both walkers: branch (a), the draft trained as written)
+
+One job on L40S (job 79223), 1.3 and 1.0 minutes. Output of `hint_own --diagnosed_h2`, as produced. The pool fits are
+as in the diagnostic, on 99,767 and 99,603 pool trees, scored on 1,997 and 1,990 score trees. The errors are where the
+coin fires / where it doesn't. Every fit ended by the stop rule:
+
+| walker | h₂ | embeddings | pool fit | its errors | epochs | loss: fit / score |
+|---|---|---|---|---|---|---|
+| long s0 | stage A | stage A (the decision) | 0.9995 | 0.001 / 0.000 | 10 | 0.1307 / 0.1367 |
+| long s0 | stage A | own (reported) | 0.9960 | 0.005 / 0.003 | 11 | 0.1876 / 0.1935 |
+| long s0 | own | stage A (the decision) | 1.0000 | 0.000 / 0.000 | 10 | 0.1746 / 0.1810 |
+| long s0 | own | own (reported) | 1.0000 | 0.000 / 0.000 | 9 | 0.0837 / 0.0867 |
+| long s1 | stage A | stage A (the decision) | 0.9995 | 0.001 / 0.000 | 9 | 0.1192 / 0.1240 |
+| long s1 | stage A | own (reported) | 0.9975 | 0.002 / 0.003 | 11 | 0.1595 / 0.1659 |
+| long s1 | own | stage A (the decision) | 0.9995 | 0.000 / 0.001 | 10 | 0.1416 / 0.1453 |
+| long s1 | own | own (reported) | 1.0000 | 0.000 / 0.000 | 9 | 0.0758 / 0.0769 |
+
+**Branch (a).** A reads from the own h₂ in the head's exact setting at 1.0000 on long s0 and 0.9995 on long s1, ≥ 0.9
+on both walkers. The draft is trained as written, with the original head unchanged.
 
 ## Open directions
 
