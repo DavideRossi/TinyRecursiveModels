@@ -182,7 +182,7 @@ head for hints that overcome the unpredictability changed what it learned.
   cost: 0.26–0.34 on long s0 against 0.06–0.10 on long s1, where a collision
   costs five times more.
 - **Under greedy execution, the favorite's usefulness survives** (a post hoc
-  measurement). The independent J_new heads trained at H beat their
+  measurement, [table][posthoc]). The independent J_new heads trained at H beat their
   greedy-trained baselines on matched retries by 0.009–0.045. With the
   favorite disabled in both, they still differ by up to ±0.016, which is why
   prediction 4 missed: training under the coin changed more of the head than
@@ -190,8 +190,8 @@ head for hints that overcome the unpredictability changed what it learned.
   the favorite's own added contribution:
   - it is positive in all 12 runs: 1.6–1.9 points of matched retries on long
     s0, 3.0–3.4 on long s1;
-  - that is about three quarters of what an ideal favorite adds under greedy
-    execution (0.024 and 0.042): 74% and 77%;
+  - that is 0.69–0.81 of what an ideal favorite adds under greedy execution
+    (0.024 and 0.042), about three quarters on average;
   - overall success rises by 0.3–0.9 points, 0.60 on average, positive in
     every run.
 - **Shared C1 acquired the favorite without the criterion's reliability.**
@@ -218,9 +218,14 @@ gradient.**
   only the path to it differs. With the learned walker and its two tables,
   this holds only where one hint pair is best under both tie outcomes.
   Otherwise J_new prefers hints that are safe under both, and its optimum
-  can differ. The forcing pair keeps the walker confident (the coin fires on
-  at most 0.1% of trees under it), so equivalence is expected on nearly all
-  failures. It has not been checked.
+  can differ. A post hoc check from the tables ([check][optimum]) found such
+  a pair on every failure of the score trees, and on all but at most 16 of
+  about 261,000 pool failures. The policy the head can express, (A, A₁) on
+  a match and (empty, A) on a mismatch, reaches that best in both tables on
+  99.5–99.8% of matched failures and 97.5–99.7% of mismatched ones. So the
+  two objectives share an optimum the head can reach on nearly every
+  failure. On the remaining 0.2–2.5%, mostly mismatches at H, they could
+  trade failures off differently.
 - **It generalizes:** any walker whose randomness can be held fixed for an
   episode allows it, by evaluating every hint under the same noise. A
   language model's sampling noise is the obvious case.
@@ -315,10 +320,6 @@ Each of these is recorded in the README as produced, with its correction.
   its overall success stays at 0.677–0.685. It is the most-clipped cell in
   both experiments (0.92–0.98 of steps). What limits its reliability is not
   established.
-- **Whether the two objectives share an optimum with the learned walker.**
-  This holds wherever one hint pair is best under both tie outcomes. The
-  share of failures where no pair is, counted from the pools per walker and
-  cutoff, would settle it.
 - **The signal needed.** Between the greedy walker's 2.5–4.3% and the coin's
   10–28%, where learning starts, and how much sharing moves that point, is
   bracketed, not measured.
@@ -333,21 +334,23 @@ Each of these is recorded in the README as produced, with its correction.
   trained under sampling also kept part of its gain when the walker decoded
   greedily, but the change was not confined to the hint it targets.
 
-[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/docs/Hintable_walker_proposal.md
-[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6008
-[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6228
-[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6360
-[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6453
-[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6745
-[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L6835
-[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7027
-[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7313
-[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7361
-[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7636
-[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7728
-[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/docs/Uniform_walker_objective_proposal.md
-[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L7947
-[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L8032
-[stochdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/docs/Stochastic_walker_proposal.md
-[stochpre]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L8142
-[stoch]: https://github.com/DavideRossi/TinyRecursiveModels/blob/b7868fbec0266ae1855e00371a831b072201926e/looped_lm/extrap/README.md#L8337
+[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/docs/Hintable_walker_proposal.md
+[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L6008
+[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L6228
+[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L6360
+[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L6453
+[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L6745
+[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L6835
+[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L7027
+[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L7313
+[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L7361
+[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L7636
+[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L7728
+[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/docs/Uniform_walker_objective_proposal.md
+[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L7947
+[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L8032
+[stochdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/docs/Stochastic_walker_proposal.md
+[stochpre]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L8142
+[stoch]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L8337
+[posthoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L8435
+[optimum]: https://github.com/DavideRossi/TinyRecursiveModels/blob/1432e5864beccf89fde6fbb51cd8f09d19335bd1/looped_lm/extrap/README.md#L8512
