@@ -8175,6 +8175,27 @@ def test_hint_own_parts():
     assert cm["readings"]["s0 secondary"].startswith("not read") and cm["readings"]["s1 secondary"] == "not met"
     cm = ho.compare(runs)
     assert cm["predictions"]["1_precheck"]["met"] is None and cm["predictions"]["3_step5"]["met"] is None
+    # the revised condition for the secondary read replaces the first where recorded
+    rec[0]["revised"] = {"secondary": True}
+    cm = ho.compare(runs, rec, step5)
+    assert cm["predictions"]["4_secondary"]["cells"]["s0 oracle indep"]["read"] is True
+    assert cm["predictions"]["1_precheck"]["met"] is False
+    # the revision's instruments: the bilinear probe learns a rotated readout; the ridge errors equal ridge_probe's;
+    # the leader's share of the two most probable outputs
+    Wd, NN = 16, 400
+    g = torch.Generator().manual_seed(0)
+    En = torch.randn(60, Wd, generator=g)
+    M = torch.linalg.qr(torch.randn(Wd, Wd, generator=g))[0]
+    idx = torch.stack([torch.randperm(60, generator=g)[:7] for _ in range(NN)])
+    cand = En[idx]
+    Xr = (cand[:, 1] @ M) * 3 + 0.05 * torch.randn(NN, Wd, generator=g)
+    grp = torch.arange(NN)
+    assert ho.bilinear_probe(Xr, cand, torch.ones(NN, dtype=torch.long), grp) == 1.0
+    ok_, odd = ho.ridge_correct(Xr, cand[:, 1], cand, torch.ones(NN, dtype=torch.long), grp)
+    assert abs(float(ok_.double().mean()) - hp.ridge_probe(Xr, cand[:, 1], cand, torch.ones(NN, dtype=torch.long), grp)) < 1e-12
+    assert int(odd.sum()) == NN // 2
+    sh = ho.top2_share(torch.log(torch.tensor([[0.6, 0.2, 0.2], [0.1, 0.1, 0.8]])))
+    assert torch.allclose(sh, torch.tensor([0.75, 0.8 / 0.9]))
 
 
 def _fake_own_walks(width):
@@ -8271,6 +8292,18 @@ def test_hint_own_runs():
         P = torch.load(os.path.join(sp, "pool.pt"), weights_only=False)
         assert set(O) == {"pool", "score", "check", "meta"} and O["pool"]["hs"].dtype == torch.float32
         assert torch.equal(O["pool"]["valid"], P["valid"]) and torch.equal(O["pool"]["nodes"], P["nodes"].long())
+        # the revision's job: the ridge probe's accuracy equals the pre-check's; written and read back
+        with contextlib.redirect_stdout(out):
+            rv = ho.revise(rc)[0]
+            assert ho.revise(rc)[0] == rv
+            ho.revised_report([sp])
+        assert rv["n"] == pc["n"] and set(rv["gate"]) == {"own", "stageA", "own_readout"}
+        assert all(abs(rv["ridge_errors"][k]["accuracy"] - pc["sources"]["own"]["A_h1"][k]) < 1e-12
+                   for k in ("match", "mismatch"))
+        e = rv["ridge_errors"]["match"]
+        assert e["rows_fires"] + e["rows_calm"] == 2 * (pc["n"] // 2)
+        assert 0 <= rv["gate"]["own_readout"] <= 1 and rv["condition"]["n_fires"] == pc["coin"]["n_fires"]
+        assert rv["passes"] == all(rv["gate"]["own"][k] >= 0.9 for k in ("match", "mismatch"))
         kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
                   probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
                   walker_step=5, eval_bs=4)

@@ -8,6 +8,10 @@ criterion and the predictions).
          5's first walks and paths; the pre-check on the score trees for both records; own_record.json)
     python -m looped_lm.extrap.hint_own --precheck checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
         (the reproduction counts, the pre-check's table, the gate, from own_record.json)
+    python -m looped_lm.extrap.hint_own --mode revise --walker_seeds 0,1
+        (the revision, README: on the score trees, the revised gate and the revised condition for the secondary read,
+         the ridge probe's errors split by the coin; own_revised.json in each pool run)
+    python -m looped_lm.extrap.hint_own --revised checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
     python -m looped_lm.extrap.hint_own --walker checkpoints/extrap/blrA_s0 --c1 checkpoints/extrap/blrC_c1_main_s0 \
         --pool checkpoints/extrap/blrSpool_s0 --seed 0 --replicate 0 --run_name blrO_s0_r0
     python -m looped_lm.extrap.hint_own --report RUN_DIR [RUN_DIR ...]
@@ -397,6 +401,195 @@ def records_report(dirs: list) -> dict:
             r = json.load(f)
         res[r["seed"]] = r
     return print_records(res)
+
+
+# ---------------------------------------------------------------- the revision: the gate and the condition
+
+def bilinear_probe(X: torch.Tensor, cand: torch.Tensor, true: torch.Tensor, groups: torch.Tensor, l2: float = 1e-3,
+                   steps: int = 100):
+    """A probe in the head's form: candidate c of row i scored (P RMSNorm(X_i)) . cand_ic, P [W, W] from zero (RMSNorm
+    without a gain), fit by cross-entropy on even groups (L2 l2 on the sum of squares, LBFGS, hint_pilot.
+    logistic_probe's settings) and scored on odd: the fraction whose argmax is true. X [R, W], cand [R, C, W]."""
+    fit = groups % 2 == 0
+    if int(fit.sum()) < 2 or int((~fit).sum()) < 1:
+        return None
+    with torch.enable_grad():
+        x = X.double()
+        x = x / x.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-12)
+        c = cand.double()
+        P = torch.zeros(x.shape[1], x.shape[1], dtype=torch.float64, device=x.device, requires_grad=True)
+        opt = torch.optim.LBFGS([P], max_iter=steps, line_search_fn="strong_wolfe")
+        score = lambda m: torch.einsum("rw,rcw->rc", x[m] @ P.T, c[m])  # noqa: E731
+
+        def closure():
+            opt.zero_grad()
+            loss = torch.nn.functional.cross_entropy(score(fit), true[fit]) + l2 * P.square().sum()
+            loss.backward()
+            return loss
+        opt.step(closure)
+    with torch.no_grad():
+        return float((score(~fit).argmax(-1) == true[~fit]).double().mean())
+
+
+def ridge_correct(x: torch.Tensor, y: torch.Tensor, cand: torch.Tensor, true: torch.Tensor, groups: torch.Tensor,
+                  lam: float = 1.0) -> tuple:
+    """hint_pilot.ridge_probe (cand [R, C, W]) with the odd rows' correctness: (correct [odd rows], the odd mask)."""
+    fit = groups % 2 == 0
+    x, y, cand = x.double(), y.double(), cand.double()
+    mu = x[fit].mean(0)
+    xf = x[fit] - mu
+    Wm = torch.linalg.solve(xf.T @ xf + lam * torch.eye(x.shape[1], dtype=x.dtype, device=x.device), xf.T @ y[fit])
+    pred = torch.nn.functional.normalize((x[~fit] - mu) @ Wm, dim=-1)
+    sc = (torch.nn.functional.normalize(cand[~fit], dim=-1) @ pred[..., None])[..., 0]
+    return sc.argmax(-1) == true[~fit], ~fit
+
+
+def top2_share(lg: torch.Tensor) -> torch.Tensor:
+    """The leader's share of the two most probable outputs, from logits [N, V] over the walk's outputs."""
+    p = lg.double().softmax(-1).topk(2, -1).values
+    return (p[:, 0] / (p[:, 0] + p[:, 1]).clamp_min(1e-300)).float()
+
+
+def revised_probes(keyed1: torch.Tensor, nodes: torch.Tensor, x: torch.Tensor, E: torch.Tensor) -> dict:
+    """The revised gate's probe per kind on h1 as the head sees it (keyed1 [N, 4, W]): the tree's seven names, A the
+    true one."""
+    N = len(keyed1)
+    seven = E[torch.cat([x[:, None], nodes], 1) - FIRST_NODE]                                 # [N, 7, W]
+    out = {}
+    for kind, sel in (("match", MATCH), ("mismatch", ~MATCH)):
+        k = int(sel.sum())
+        Xk = keyed1[:, sel.to(keyed1.device)].reshape(N * k, -1)
+        g = torch.arange(N, device=keyed1.device).repeat_interleave(k)
+        out[kind] = bilinear_probe(Xk, seven.repeat_interleave(k, 0), torch.ones(N * k, dtype=torch.long,
+                                                                                 device=keyed1.device), g)
+    return out
+
+
+def ridge_errors(keyed1: torch.Tensor, nodes: torch.Tensor, x: torch.Tensor, E: torch.Tensor, coin: torch.Tensor) -> dict:
+    """Post hoc: the staged ridge probe for A on h1 (as recorded) per kind, its accuracy and its error rate on the odd
+    trees split by whether the coin fires."""
+    N = len(keyed1)
+    seven = E[torch.cat([x[:, None], nodes], 1) - FIRST_NODE]
+    tgt = E[nodes[:, 0] - FIRST_NODE]
+    out = {}
+    for kind, sel in (("match", MATCH), ("mismatch", ~MATCH)):
+        k = int(sel.sum())
+        Xk = keyed1[:, sel.to(keyed1.device)].reshape(N * k, -1)
+        g = torch.arange(N, device=keyed1.device).repeat_interleave(k)
+        ok, odd = ridge_correct(Xk, tgt.repeat_interleave(k, 0), seven.repeat_interleave(k, 0),
+                                torch.ones(N * k, dtype=torch.long, device=keyed1.device), g)
+        c = coin.to(keyed1.device).repeat_interleave(k)[odd]
+        err = ~ok
+        out[kind] = {"accuracy": float(ok.double().mean()),
+                     "error_fires": float(err[c].double().mean()) if bool(c.any()) else None,
+                     "error_calm": float(err[~c].double().mean()) if bool((~c).any()) else None,
+                     "rows_fires": int(c.sum()), "rows_calm": int((~c).sum())}
+    return out
+
+
+def revise(cfg: RecordConfig) -> dict:
+    """The revision's job per walker (README, step 6): on the score trees' valid first walks, the revised gate (the
+    bilinear probe on the own and the stage A h1, the walker's own readout), the revised condition (the AUC of
+    1 - the first walk's own leader share for the coin; the stage A walker's share at its h1 beside it), the ridge
+    probe's errors split by the coin; own_revised.json in the pool run."""
+    dev = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
+    gpu = torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu"
+    amp = dev.type == "cuda"
+    out = {}
+    for s in cfg.seeds():
+        pd = cfg.pool_fmt.format(s=s)
+        rp = os.path.join(pd, "own_revised.json")
+        if os.path.exists(rp):
+            with open(rp) as f:
+                out[s] = json.load(f)
+            continue
+        SETS = torch.load(os.path.join(pd, "sets.pt"), map_location="cpu", weights_only=False)
+        OWN = torch.load(os.path.join(pd, "own.pt"), map_location="cpu", weights_only=False)
+        S, R = SETS["score"], OWN["score"]
+        if not torch.equal(R["x"], S["x"]) or not torch.equal(R["valid"], S["valid"]):
+            raise ValueError(f"{pd}: the own record's score trees differ from step 5's")
+        hwd = cfg.hint_walker_fmt.format(s=s)
+        wm, _, _, t, data, _ = hl.load_hint_walker(hwd, dev)
+        model, ta, _, _, wstep = load_walker(cfg.walker_fmt.format(s=s), dev, cfg.walker_step)
+        E = hp.name_embeddings(model)
+        v = S["valid"]
+        tr = hd.episode_set(S["seed"], S["size"], t["edges"], data.num_targets, "deterministic")
+        b = hl.relabel(tr, S["nodes"], v)
+        b = {k: x[v] for k, x in b.items()}
+        coin = S["share"][v, COIN_PID] < cfg.cutoff
+        types, nodes, x = b["types"].to(dev), b["nodes"].to(dev), b["x"].to(dev)
+        hsA = stage_a_record(model, b, isolation(ta), amp, cfg.eval_bs, dev)
+        hsO = R["hs"][v].to(dev)
+        kt = E[types - FIRST_NODE]
+        key1 = lambda h: torch.stack([hp.key_entry1(h.float(), kt[:, a])[:, 0] for _, a in hp.CONDS], 1)  # noqa: E731
+        wids = walk_ids(model.config.vocab_size, dev, True)
+        with torch.no_grad():
+            seven = torch.cat([x[:, None], nodes], 1)
+            own_read = float((wm.head(hsO[:, 0])[torch.arange(len(seven), device=dev)[:, None], seven].argmax(-1)
+                              == 1).double().mean())
+            shareA = top2_share(model.head(hsA[:, 0])[..., wids].float()).cpu()
+        shareO = R["share"][v]
+        res = {"run": os.path.basename(pd.rstrip("/")), "seed": s, "device": gpu, "n": int(v.sum()),
+               "cutoff": cfg.cutoff, "hint_walker": hwd, "stage_a_walker": cfg.walker_fmt.format(s=s),
+               "walker_step": wstep,
+               "gate": {"own": revised_probes(key1(hsO), nodes, x, E), "stageA": revised_probes(key1(hsA), nodes, x, E),
+                        "own_readout": own_read},
+               "condition": {"own": auc(1 - shareO, coin), "stageA": auc(1 - shareA, coin),
+                             "n_fires": int(coin.sum()), "n_calm": int((~coin).sum())},
+               "ridge_errors": ridge_errors(key1(hsO), nodes, x, E, coin)}
+        res["passes"] = all(res["gate"]["own"][q] is not None and res["gate"]["own"][q] >= GATE_A - EPS
+                            for q in ("match", "mismatch"))
+        res["secondary"] = res["condition"]["own"] is not None and res["condition"]["own"] >= AUC_LINE - EPS
+        with open(rp + ".tmp", "w") as f:
+            json.dump(res, f, indent=1)
+        os.replace(rp + ".tmp", rp)
+        out[s] = res
+        del wm, model
+    print_revised(out)
+    return out
+
+
+def print_revised(results: dict) -> dict:
+    """The revised gate, the revised condition and the ridge probe's errors ({walker seed: own_revised.json})."""
+    pk = lambda d: f"{_f(d['match'], 3)} / {_f(d['mismatch'], 3)}"  # noqa: E731
+    print("\n**The revised gate** (the score trees' valid first walks; the bilinear probe in the head's form, fit on even "
+          "trees and scored on odd, per kind: matched / mismatched, the two kinds on the same data):")
+    print("| walker | trees | own h1 | stage A h1 | the walker's own readout on its h1 |")
+    print("|---|---|---|---|---|")
+    for s, r in sorted(results.items()):
+        g = r["gate"]
+        print(f"| long s{s} | {r['n']:,} | {pk(g['own'])} | {pk(g['stageA'])} | {_f(g['own_readout'], 4)} |")
+    print("\n**The revised condition** (the AUC of 1 - the leader share at X, one row per tree, for whether the coin fires "
+          "under (empty, A1) at H):")
+    print("| walker | coin fires / not | own first walk's share | stage A walker's share at its h1 |")
+    print("|---|---|---|---|")
+    for s, r in sorted(results.items()):
+        c = r["condition"]
+        print(f"| long s{s} | {c['n_fires']:,} / {c['n_calm']:,} | {_f(c['own'], 3)} | {_f(c['stageA'], 3)} |")
+    print("\n**Post hoc: the staged ridge probe on the own h1** (accuracy; error rate on the odd trees' rows where the "
+          "coin fires / where it doesn't):")
+    print("| walker | kind | accuracy | error: fires (rows) | error: not (rows) |")
+    print("|---|---|---|---|---|")
+    for s, r in sorted(results.items()):
+        for k, x in r["ridge_errors"].items():
+            print(f"| long s{s} | {k} | {_f(x['accuracy'], 3)} | {_f(x['error_fires'], 3)} ({x['rows_fires']:,}) | "
+                  f"{_f(x['error_calm'], 3)} ({x['rows_calm']:,}) |")
+    passes = bool(results) and all(r["passes"] for r in results.values())
+    print(f"\n**The revised gate** (>= {GATE_A} from the own h1 on both kinds, on every walker): "
+          + "; ".join(f"long s{s} {'passes' if r['passes'] else 'fails'}" for s, r in sorted(results.items()))
+          + f" — {'training goes ahead' if passes else 'no training'}")
+    print(f"**The revised condition** (>= {AUC_LINE}): "
+          + "; ".join(f"long s{s} {'met' if r['secondary'] else 'not met'}" for s, r in sorted(results.items())))
+    return {"gate": passes, "secondary": {s: r["secondary"] for s, r in results.items()}}
+
+
+def revised_report(dirs: list) -> dict:
+    res = {}
+    for d in dirs:
+        with open(os.path.join(d, "own_revised.json")) as f:
+            r = json.load(f)
+        res[r["seed"]] = r
+    return print_revised(res)
 
 
 # ---------------------------------------------------------------- the head sets
@@ -840,6 +1033,8 @@ def compare(runs: list, records: dict = None, step5: dict = None) -> dict:
                              "margins": [margins(r, nm) for r in rs], "replicates": [r["replicate"] for r in rs]}
     L = lambda w, rec, v, kind: crit[(w, hs_name((rec, v, "main", kind)))]["learned"]  # noqa: E731
     P = {}
+    sec = {w: (records[w]["revised"]["secondary"] if "revised" in records[w] else records[w]["precheck"]["gate"]["secondary"])
+           for w in walkers if records and w in records}
     if records and all(w in records for w in walkers):
         g = {w: records[w]["precheck"]["gate"] for w in walkers}
         P["1_precheck"] = {"walkers": g, "met": all(x["passes"] and x["p1_A1"] and x["secondary"] and x["p1_auc_stageA"]
@@ -873,7 +1068,7 @@ def compare(runs: list, records: dict = None, step5: dict = None) -> dict:
             ho = sum(d is not None and d >= COIN_DIFF - EPS for d in od) >= hs.SEEDS_NEEDED
             hsA = sum(d is not None and abs(d) < COIN_STAGEA for d in sd) >= hs.SEEDS_NEEDED
             p4[f"s{w} {v} {kind}"] = {"own": od, "stageA": sd, "own_holds": ho, "stageA_holds": hsA,
-                                      "read": g.get(w, {}).get("secondary")}
+                                      "read": sec.get(w)}
     read = [x for x in p4.values() if x["read"]]
     P["4_secondary"] = {"cells": p4, "met": (all(x["own_holds"] and x["stageA_holds"] for x in read) if read else None)}
     readings = {}
@@ -881,8 +1076,8 @@ def compare(runs: list, records: dict = None, step5: dict = None) -> dict:
         for v, kind in EXPECTED:
             readings[f"s{w} {v} {kind}"] = READ_PARITY[(L(w, "own", v, kind), L(w, "stageA", v, kind))]
         cs = [x for k, x in p4.items() if k.startswith(f"s{w} ")]
-        if not g.get(w, {}).get("secondary"):
-            readings[f"s{w} secondary"] = "not read (the own h1's AUC below the line, or the pre-check missing)"
+        if not sec.get(w):
+            readings[f"s{w} secondary"] = "not read (the secondary read's condition not met, or the pre-check missing)"
         elif cs and all(x["own_holds"] and x["stageA_holds"] for x in cs):
             readings[f"s{w} secondary"] = "met: the head uses the walker's confidence, which the reconstruction could " \
                                           "not give it"
@@ -940,6 +1135,10 @@ def report(dirs: list) -> dict:
         if os.path.exists(rp) and r["seed"] not in records:
             with open(rp) as f:
                 records[r["seed"]] = json.load(f)
+        vp = os.path.join(r["pool"], "own_revised.json")
+        if r["seed"] in records and os.path.exists(vp):
+            with open(vp) as f:
+                records[r["seed"]]["revised"] = json.load(f)
         sp = os.path.join(r["step5_run"], "result.json")
         if os.path.exists(sp):
             with open(sp) as f:
@@ -992,6 +1191,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs="+", default=None)
     p.add_argument("--precheck", nargs="+", default=None)
+    p.add_argument("--revised", nargs="+", default=None)
     seen = set()
     for C in (OwnConfig, RecordConfig):
         for f in dataclasses.fields(C):
@@ -1015,8 +1215,14 @@ def main(argv=None):
     if a.precheck:
         records_report(a.precheck)
         return
+    if a.revised:
+        revised_report(a.revised)
+        return
     if a.mode == "record":
         build_records(_cfg(RecordConfig, a))
+        return
+    if a.mode == "revise":
+        revise(_cfg(RecordConfig, a))
         return
     train(_cfg(OwnConfig, a))
 
