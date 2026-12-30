@@ -8673,6 +8673,38 @@ kinds. As set, the probes are reported and nothing is trained.
 - the own h₁'s AUC ≥ 0.7: missed (0.525, 0.507);
 - the stage A h₁'s AUC ≤ 0.6: met (0.529, 0.518).
 
+### A revision of the gate and of the secondary read's condition (recorded before computing them)
+
+The gate fired as set; its result and prediction 1's miss stand as recorded above. Both instruments were wrong for the
+walker's own states:
+- **The gate's probe.** The ridge probe onto A's embedding is pulled toward the runner-up on close calls, while the
+  walker's own readout (bilinear, tied to the embeddings, the form the head's projections use) decodes A on every tree.
+- **The condition's probe.** The coin depends on the gap between two tree-specific logits, which no fixed linear map
+  from h₁ can express.
+
+The thresholds stay: 0.9 for the gate, 0.7 for the secondary read's condition. One short job, no training, on the score
+trees' valid first walks, per walker:
+1. **The revised gate.** A probe in the head's form: each of the tree's seven names (X, A, B, A₁, A₂, B₁, B₂) scored
+   as (P · RMSNorm(h₁)) · E(name). P is a learned W × W matrix, from zero. RMSNorm divides by the RMS, without a gain.
+   E holds the stage A walker's name embeddings (the head's). h₁ is as the head sees it: A's type added, one row per
+   condition, grouped by tree. P is fit by cross-entropy over the seven on even trees, with L2 1e-3 on the sum of
+   squares, LBFGS with up to 100 iterations (`hint_pilot.logistic_probe`'s settings), and scored on odd trees: the
+   argmax is A. Per kind, the two kinds on the same data. **Gate:** ≥ 0.9 from the own h₁ on both kinds, on both
+   walkers. Reported beside it:
+   - the walker's own readout: its tied head on its own h₁, the argmax among the seven (1.0 by construction);
+   - the same probe on the stage A h₁.
+2. **The revised condition for the secondary read.** The AUC of the first walk's own leader share at X (stored by the
+   record job) used directly as the score, one row per tree, for whether the coin fires on the retry under (empty, A₁)
+   at H. The score is oriented as 1 − share, since a lower share predicts a firing coin; the AUC of the share itself is
+   1 minus this. **Condition:** ≥ 0.7 per walker. Reported beside it: the same AUC from the stage A walker's share at
+   its h₁, read through its own head (the leader's share of its two most probable outputs, by the same formula).
+3. **Reported, post hoc:** the staged ridge probe's error rate on the own h₁ (as recorded above), split by whether the
+   coin fires, per kind.
+
+If the revised gate passes, the criterion, the four predictions (prediction 1 missed, as recorded) and the decisions
+are recorded before any training result. Training doesn't depend on either instrument. Prediction 4's secondary read is
+read where the revised condition holds.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
