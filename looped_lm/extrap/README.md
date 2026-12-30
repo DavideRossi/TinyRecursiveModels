@@ -8589,7 +8589,7 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
-## Hintable walker, step 6: the walker's own states (the gate fails on both walkers: no training)
+## Hintable walker, step 6: the walker's own states (the gate fails on both walkers, also as revised: no training; the revised condition met)
 
 The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
 `hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
@@ -8712,6 +8712,49 @@ sbatch -p "${PART:-l40s}" -J extrap_blrOrev --time=00:30:00 slurm/extrap.sbatch 
 # after the fetch (CPU)
 python -m looped_lm.extrap.hint_own --revised checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
+
+### Result of the revision (the revised gate fails on both walkers: no training; the revised condition met on both)
+
+One job on L40S (job 79196), under a minute. Output of `hint_own --revised`, as produced.
+
+**The revised gate** (the score trees' valid first walks; the bilinear probe in the head's form, fit on even trees and
+scored on odd, per kind, matched / mismatched, the two kinds on the same data):
+
+| walker | trees | own h₁ | stage A h₁ | the walker's own readout on its h₁ |
+|---|---|---|---|---|
+| long s0 | 1,997 | 0.683 / 0.683 | 1.000 / 1.000 | 0.9975 |
+| long s1 | 1,990 | 0.661 / 0.661 | 1.000 / 1.000 | 0.9965 |
+
+**The revised condition** (the AUC of 1 − the leader share at X, one row per tree, for whether the coin fires under
+(empty, A₁) at H):
+
+| walker | coin fires / not | own first walk's share | stage A walker's share at its h₁ |
+|---|---|---|---|
+| long s0 | 853 / 1,144 | 0.993 | 0.517 |
+| long s1 | 1,107 / 883 | 0.985 | 0.511 |
+
+**Post hoc: the staged ridge probe on the own h₁** (its accuracy as recorded above; the error rate on the odd trees'
+rows where the coin fires, and where it doesn't):
+
+| walker | accuracy | error where the coin fires (rows) | error where it doesn't (rows) |
+|---|---|---|---|
+| long s0 | 0.685 | 0.441 (868) | 0.218 (1,128) |
+| long s1 | 0.655 | 0.425 (1,110) | 0.243 (880) |
+
+The two kinds give the same values (the same data).
+
+**The revised gate fails on both walkers:** the bilinear probe reads A from the own h₁ at 0.683 on long s0 and 0.661 on
+long s1, below 0.9. Nothing is trained.
+
+**The revised condition is met on both walkers:** 0.993 and 0.985, against 0.517 and 0.511 from the stage A walker's
+share at its h₁.
+
+**Reported, not read:**
+- The walker's own readout is 0.9975 and 0.9965, not 1.0 as stated in the revision. It is computed in fp32 on the stored
+  states; the walk computed it under bf16 autocast. That difference is the likely cause; it has not been checked.
+- The probe and the readout differ in two ways: the probe reads h₁ with A's type added at h₁'s RMS, and scores against
+  the stage A walker's name embeddings; the readout reads the raw h₁ against the walker's own embeddings. This job
+  doesn't separate those from the fit itself.
 
 ## Open directions
 
