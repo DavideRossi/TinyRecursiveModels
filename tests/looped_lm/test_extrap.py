@@ -8047,6 +8047,317 @@ def test_hint_stoch_runs():
     assert hs.compare(runs)["predictions"]["1_precheck"]["met"] is None
 
 
+
+def test_hint_own_parts():
+    """The own-states step's parts (hint_own.py): the AUC (ties a half) and the binary probe on separable data; the
+    ridge R^2 on a linear target and on noise; the own record keyed as frozen_features keys the stage A one; the
+    coin split and the mass against the leader share on hand-set heads; the gate; compare on hand-set results (the
+    criterion with the margins, predictions 1-4, the readings)."""
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_own as ho
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    # the AUC: ties count a half; a separable probe scores 1, a reversed score 0
+    assert ho.auc(torch.tensor([1.0, 1.0, 0.0]), torch.tensor([1, 0, 0])) == 0.75
+    assert ho.auc(torch.tensor([0.0, 1.0]), torch.tensor([1, 0])) == 0.0
+    assert ho.auc(torch.tensor([0.0, 1.0]), torch.tensor([1, 1])) is None
+    g = torch.Generator().manual_seed(0)
+    N = 200
+    y = torch.arange(N) % 3 == 0
+    x = torch.randn(N, 5, generator=g)
+    x[:, 2] += 12 * y.double()
+    groups = torch.arange(N) // 2
+    assert ho.logistic_auc(x, y, groups) == 1.0
+    assert ho.logistic_auc(x, torch.zeros(N, dtype=torch.bool), groups) is None
+    # the R^2: a linear target about 1, noise at most about 0
+    t = x @ torch.tensor([1.0, -2.0, 0.5, 0.0, 3.0]) + 0.7
+    assert ho.ridge_r2(x, t, groups) > 0.999
+    assert ho.ridge_r2(x, torch.randn(N, generator=g), groups) < 0.05
+    # the own record keyed as frozen_features keys: h1 + rms(h1) unit(E(type a)), both types with conds
+    W = 8
+    E = torch.randn(30, W, generator=g)
+    B = 5
+    own = torch.randn(B, 3, W, generator=g)
+    bt = {"types": FIRST_NODE + torch.randint(0, 30, (B, 2), generator=g), "a": torch.randint(0, 2, (B,), generator=g)}
+    fe = {"o1": {"x": 1}, "rec": {None: None}, "visited": torch.ones(B, dtype=torch.bool)}
+    f = ho.own_features(fe, own, bt, E, conds=False)
+    k = E[bt["types"][torch.arange(B), bt["a"]] - FIRST_NODE]
+    assert torch.equal(f["rec"][None], own) and torch.equal(f["rec"]["a"], hp.key_entry1(own, k))
+    assert f["o1"] is fe["o1"] and f["visited"] is fe["visited"] and fe["rec"] == {None: None}
+    fc = ho.own_features(fe, own, bt, E, conds=True)
+    assert set(fc["rec"]) == {None, 0, 1}
+    assert torch.equal(fc["rec"][1], hp.key_entry1(own, E[bt["types"][:, 1] - FIRST_NODE]))
+    assert torch.equal(fc["rec"][0][:, 1:], own[:, 1:])
+    # the coin split: 5 trees, tree 4 not visited; the favorite's mass on A on the matched conditions (0 and 3)
+    P = torch.zeros(5, 4, 2, 7, dtype=torch.float64)
+    mass = [(0.8, 0.6), (0.5, 0.5), (0.1, 0.3), (0.0, 0.2), (1.0, 1.0)]
+    for i, (m0, m3) in enumerate(mass):
+        P[i, 0, 0, hd.A], P[i, 3, 0, hd.A] = m0, m3
+        P[i, 1, 0, hd.A] = P[i, 2, 0, hd.A] = 0.9                 # mismatched conditions: not counted
+    vis = torch.tensor([True, True, True, True, False])
+    coin = torch.tensor([True, True, False, False, True])
+    c = ho.coin_split(P, vis, coin)
+    assert abs(c["fires"] - 0.6) < 1e-12 and abs(c["calm"] - 0.15) < 1e-12 and abs(c["difference"] - 0.45) < 1e-12
+    assert (c["n_fires"], c["n_calm"]) == (2, 2)
+    c = ho.coin_split(P, vis, torch.zeros(5, dtype=torch.bool))
+    assert c["fires"] is None and c["difference"] is None and c["n_calm"] == 4
+    sm = ho.share_mass(P, vis, torch.tensor([0.6, 0.7, 0.8, 0.9, 0.5]))
+    assert [b["n"] for b in sm["bins"]] == [1, 1, 1, 1] and abs(sm["bins"][0]["mass"] - 0.7) < 1e-12
+    assert sm["r"] < -0.9
+    # the gate
+    pk = lambda a, b: {"match": a, "mismatch": b}  # noqa: E731
+    src = lambda a, a1, auc: {"A_h1": pk(*a), "A1_h2": pk(*a1), "A1_h3": pk(0.5, 0.5), "coin_auc": auc}  # noqa: E731
+    g_ = ho.gate_of({"sources": {"own": src((0.95, 0.91), (0.95, 0.92), 0.75), "stageA": src((1, 1), (1, 1), 0.55)}})
+    assert g_ == {"passes": True, "secondary": True, "p1_A1": True, "p1_auc_stageA": True}
+    g_ = ho.gate_of({"sources": {"own": src((0.95, 0.89), (0.95, 0.85), None), "stageA": src((1, 1), (1, 1), 0.65)}})
+    assert g_ == {"passes": False, "secondary": False, "p1_A1": False, "p1_auc_stageA": False}
+
+    # compare on hand-set results
+    def fake(seed, rep, learned=(), near=(), coin=None, dev="L40S"):
+        ev, cn = {}, {}
+        for k in ho.headsets():
+            nm = ho.hs_name(k)
+            ok = nm in learned
+            ov = (0.702 if nm in near else 0.72) if ok else 0.65
+            ev[nm] = {q: {"expected": {"overall": ov, "match": 0.6, "mismatch": 0.6}, "drop_match": 0.07 if ok else 0.0}
+                      for q in ("H", "greedy")}
+            cn[nm] = {"difference": (coin or {}).get(nm, 0.0)}
+        return {"run": f"o{seed}r{rep}", "seed": seed, "replicate": rep, "device": dev, "eval": ev, "coin": cn,
+                "rows": {"H": {"G": 0.12}}, "step5_run": f"x/s5_s{seed}_r{rep}"}
+    cells = [(v, k) for (v, k), w in ho.EXPECTED.items() if w]
+    learned = [ho.hs_name((rec, v, "main", k)) for rec in ho.RECORDS for v, k in cells]
+    coin = {ho.hs_name(("own", v, "main", k)): 0.15 for v, k in cells}
+    runs = [fake(w, i, learned if i < 2 else (), near=["own_c1_main_indep"] if (w, i) == (0, 1) else (), coin=coin)
+            for w in (0, 1) for i in range(3)]
+    gate = {"passes": True, "secondary": True, "p1_A1": True, "p1_auc_stageA": True}
+    rec = {w: {"precheck": {"gate": dict(gate)}} for w in (0, 1)}
+
+    def s5(r, shift=0.0, dev="L40S"):
+        ev = {}
+        for k in ho.headsets():
+            if k[0] == "stageA":
+                e = json.loads(json.dumps(r["eval"][ho.hs_name(k)]))
+                e["H"]["expected"]["overall"] += shift
+                ev[ho.step5_name(k)] = e
+        return {"run": f"s5_s{r['seed']}_r{r['replicate']}", "device": dev, "eval": ev}
+    step5 = {f"s5_s{r['seed']}_r{r['replicate']}": s5(r) for r in runs}
+    cm = ho.compare(runs, rec, step5)
+    P = cm["predictions"]
+    assert P["1_precheck"]["met"] and P["2_parity"]["met"] and P["3_step5"]["met"] and P["4_secondary"]["met"]
+    x = cm["criterion"]["s0 own_c1_main_indep"]
+    assert x["count"] == 2 and x["learned"] and [m["near"] for m in x["margins"]] == [False, True, False]
+    assert P["2_parity"]["cells"]["s0 c1 indep"]["near_replicates"] == [1]
+    assert P["2_parity"]["cells"]["s1 c1 indep"]["near_replicates"] == []
+    assert P["2_parity"]["cells"]["s0 c1 shared"] == {"own": False, "stageA": False, "parity": True, "expected": False,
+                                                       "as_expected": True, "near_replicates": []}
+    assert cm["readings"]["s0 oracle indep"] == ho.READ_PARITY[(True, True)]
+    assert cm["readings"]["s0 c1 shared"] == ho.READ_PARITY[(False, False)]
+    assert cm["readings"]["s1 secondary"].startswith("met")
+    assert all(x["same_device"] and all(y["equal"] for y in x["cells"].values()) for x in P["3_step5"]["runs"])
+    # each prediction missing: own fails on s1 oracle shared; a stage A cell differs from step 5 on the same device
+    # (but within 0.005 on another device holds); the stage A pairs condition on the coin; s0's AUC below the line
+    lr2 = [nm for nm in learned if nm != "own_oracle_main_shared"]
+    coin2 = {**coin, "stageA_oracle_main_indep": -0.06}
+    runs = [fake(w, i, (learned if w == 0 else lr2) if i < 2 else (), coin=coin2) for w in (0, 1) for i in range(3)]
+    step5 = {f"s5_s{r['seed']}_r{r['replicate']}": s5(r, 0.001 if r["seed"] == 0 else 0.004,
+                                                      "L40S" if r["seed"] == 0 else "A100") for r in runs}
+    rec[0]["precheck"]["gate"]["secondary"] = False
+    cm = ho.compare(runs, rec, step5)
+    P = cm["predictions"]
+    assert P["1_precheck"]["met"] is False and P["2_parity"]["met"] is False and P["3_step5"]["met"] is False
+    assert not P["2_parity"]["cells"]["s1 oracle shared"]["parity"]
+    assert cm["readings"]["s1 oracle shared"] == ho.READ_PARITY[(False, True)]
+    p3 = {x["run"]: x for x in P["3_step5"]["runs"]}
+    assert not p3["o0r0"]["holds"] and p3["o1r0"]["holds"] and not p3["o1r0"]["same_device"]
+    assert P["4_secondary"]["cells"]["s0 oracle indep"]["read"] is False
+    assert P["4_secondary"]["cells"]["s1 oracle indep"]["stageA_holds"] is False and P["4_secondary"]["met"] is False
+    assert "s1 oracle shared" not in P["4_secondary"]["cells"]
+    assert cm["readings"]["s0 secondary"].startswith("not read") and cm["readings"]["s1 secondary"] == "not met"
+    cm = ho.compare(runs)
+    assert cm["predictions"]["1_precheck"]["met"] is None and cm["predictions"]["3_step5"]["met"] is None
+
+
+def _fake_own_walks(width):
+    """hint_own.own_walks replaced by the oracle's first walk (_oracle_stoch's, so the pool's first walks and shares)
+    with states drawn per tree from X."""
+    from looped_lm.extrap import hint_forest as hf
+    go = _oracle_stoch(_share)
+
+    def walks(wm, prompt, X, n, iso, amp, bs, dev):
+        q0 = torch.stack([X, torch.full_like(X, hf.HINT_EMPTY), torch.full_like(X, hf.HINT_EMPTY)], -1)[:, None]
+        dec, (tk, pr) = go(wm, prompt, q0, n, iso, amp, bs, dev, top2_at=1)
+        st = torch.stack([torch.randn(3, width, generator=torch.Generator().manual_seed(int(x))) for x in X])
+        return torch.as_tensor(dec[:, 0]), torch.as_tensor(tk[:, 0]), torch.as_tensor(pr[:, 0]), st
+    return walks
+
+
+def test_hint_own_runs():
+    """Tiny runs of the own-states step (hint_own.py): on the real tiny hintable walker, the own first walk equals
+    hint_walker's (decodes, the two outputs at X, labels), each kept state decodes the next output, and the record
+    job's first walks and paths equal step 5's pool and sets exactly; with the oracle walker, the record job (own.pt,
+    own_record.json, read back) and one training job: the stage A cells equal hint_stoch's J_new H head sets trained on
+    the same pool (weights and scores), the own cells start from their pair's weights but W_f, the coin split and the
+    greedy scores reported; an interrupted run resumed equals an uninterrupted one; refusals; the reports."""
+    import contextlib
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_own as ho
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.frozen import walk_ids
+    from looped_lm.extrap.retention_data import collate
+    from looped_lm.extrap import hint_merge as hm
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        wm, n, iso, t, data, _ = hl.load_hint_walker(hwd, "cpu")
+        # the own first walk on the real walker equals hint_walker's; each state decodes the next output
+        tr = hd.episode_set(6, 6, t["edges"], data.num_targets, "deterministic")
+        R = ho.own_record(wm, tr, n, iso, False, 4, "cpu")
+        prompt, _, labels, _ = hw.first_attempt(wm, tr, n, iso, False, 4, "cpu")
+        q0 = torch.stack([tr["x"], torch.full_like(tr["x"], hf.HINT_EMPTY), torch.full_like(tr["x"], hf.HINT_EMPTY)],
+                         -1)[:, None]
+        dec, (tk, pr) = hw.greedy_walks(wm, prompt, q0, n, iso, False, 4, "cpu", top2_at=1)
+        assert np.array_equal(R["dec"].numpy(), dec[:, 0]) and R["hs"].shape == (6, 3, wm.config.width)
+        assert torch.equal(R["valid"], torch.tensor([lab is not None for lab in labels]))
+        assert torch.equal(R["lead"].long(), torch.as_tensor(tk[:, 0, 0]).long())
+        wids = walk_ids(wm.config.vocab_size, "cpu", True)
+        for j in range(3):
+            assert torch.equal(wids[wm.head(R["hs"][:, j])[..., wids].argmax(-1)], torch.as_tensor(dec[:, 0, j + 1]))
+        # the record job on step 5's pool built with the real walker: the first walks and paths equal exactly
+        rk = dict(walker_seeds="0", hint_walker_fmt=hwd, walker_fmt=wd, walker_step=5, num_workers=0, device="cpu",
+                  eval_bs=4)
+        with contextlib.redirect_stdout(out):
+            hs.build_pools(hs.PoolConfig(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                                         run_fmt="rpool_s{s}", out_dir=d, pool_size=16, pool_bs=8, check_trees=8,
+                                         score_trees=8, calib_trees=8, num_workers=0, device="cpu", walker_bs=4))
+            rr = ho.build_records(ho.RecordConfig(pool_fmt=os.path.join(d, "rpool_s{s}"), **rk))[0]
+        assert set(rr["reproduction"]) == {"pool", "score", "check"}
+        assert all(x["exact"] and x["differences"] == 0 for x in rr["reproduction"].values()), rr["reproduction"]
+        assert rr["iterations"] == [2, 3, 4] and rr["walker_bs"] == 4 and rr["pool_bs"] == 8
+        # the oracle walker: step 5's pool, the own record, training
+        fake = _oracle_stoch(_share)
+        with um.patch.object(hw, "greedy_walks", fake), um.patch.object(hpr, "greedy_walks", fake), \
+                um.patch.object(ho, "own_walks", _fake_own_walks(wm.config.width)), contextlib.redirect_stdout(out):
+            pk = dict(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                      run_fmt="spool_s{s}", out_dir=d, pool_size=32, pool_bs=8, check_trees=8, score_trees=8,
+                      calib_trees=8, num_workers=0, device="cpu", walker_bs=4)
+            hs.build_pools(hs.PoolConfig(**pk))
+            sp = os.path.join(d, "spool_s0")
+            rc = ho.RecordConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, **rk)
+            rec = ho.build_records(rc)[0]
+            assert ho.build_records(rc)[0] == rec
+        assert all(x["exact"] for x in rec["reproduction"].values())
+        assert all(x["share_max_diff"] == 0.0 and x["lead_differ"] == 0 for x in rec["reproduction"].values())
+        pc = rec["precheck"]
+        S = torch.load(os.path.join(sp, "sets.pt"), weights_only=False)
+        v = S["score"]["valid"]
+        assert pc["n"] == int(v.sum()) > 0 and pc["coin"]["n_fires"] == int((S["score"]["share"][v, ho.COIN_PID] < 0.9).sum())
+        assert set(pc["sources"]) == {"stageA", "own"} and set(pc["gate"]) == {"passes", "secondary", "p1_A1",
+                                                                                "p1_auc_stageA"}
+        O = torch.load(os.path.join(sp, "own.pt"), weights_only=False)
+        P = torch.load(os.path.join(sp, "pool.pt"), weights_only=False)
+        assert set(O) == {"pool", "score", "check", "meta"} and O["pool"]["hs"].dtype == torch.float32
+        assert torch.equal(O["pool"]["valid"], P["valid"]) and torch.equal(O["pool"]["nodes"], P["nodes"].long())
+        kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
+                  probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=4)
+        with contextlib.redirect_stdout(out):
+            s5 = hs.train(hs.StochConfig(run_name="s5_s0_r0", pool=sp, cutoffs="0.7,0.9", **kw))
+            ok = dict(pool=sp, cutoff=0.9, step5_fmt=os.path.join(d, "s5_s{s}_r{r}"), **kw)
+            r = ho.train(ho.OwnConfig(run_name="o", **ok))
+            assert ho.train(ho.OwnConfig(run_name="cut", **ok), stop_after=2) == {"interrupted_at": 2}
+            again = ho.train(ho.OwnConfig(run_name="cut", **ok))
+            assert ho.train(ho.OwnConfig(run_name="o", **ok)) == r
+        names = [ho.hs_name(k) for k in ho.headsets()]
+        assert len(names) == 14 and set(r["eval"]) == set(names) and r["cutoff"] == 0.9
+        assert sum(nm.startswith("own_") for nm in names) == 10 and "own_c1_both_off_indep" in names
+        # the stage A cells equal hint_stoch's J_new H head sets: weights and scores
+        a = torch.load(os.path.join(d, "o", "ckpt_latest.pt"), weights_only=False)
+        b = torch.load(os.path.join(d, "s5_s0_r0", "ckpt_latest.pt"), weights_only=False)
+        for k in ho.headsets():
+            if k[0] == "stageA":
+                x, y = a["heads"][ho.hs_name(k)], b["heads"][ho.step5_name(k)]
+                assert set(x) == set(y) and all(torch.equal(x[p], y[p]) for p in y), k
+                for q in ("H", "greedy"):
+                    assert r["eval"][ho.hs_name(k)][q] == s5["eval"][ho.step5_name(k)][q], (k, q)
+        c3 = ho.step5_check(r, json.load(open(os.path.join(d, "s5_s0_r0", "result.json"))))
+        assert c3["same_device"] and c3["holds"] and all(x["equal"] for x in c3["cells"].values())
+        # the own cells start from their stage A pair's weights, W_f aside (scaled with their own input)
+        model, tt, dt, nn_, _ = load_walker(wd, "cpu", 5)
+        c1 = hp.load_c1(c1p, model, wd, "cpu", hp.C1_STEPS)
+        E = hp.name_embeddings(model)
+        idx = hl.pool_indices(0, 32, 8, 0)
+        b0 = collate([hd.episode("train", 0, int(i), tt["edges"], dt.num_targets, policy="deterministic",
+                                 failure_only=True) for i in idx])
+        b0 = hl.relabel(b0, P["nodes"][idx], P["valid"][idx])
+        fe = hp.frozen_features(model, c1, b0, nn_, isolation(tt), dt.num_targets, False, E, conds=False)
+        f0 = {"stageA": fe, "own": ho.own_features(fe, O["pool"]["hs"][torch.as_tensor(idx)], b0, E, False)}
+        W = model.config.width
+        heads = {k: (hp.HintHeads(W) if k[3] == "shared" else hm.TwinHintHeads(W)) for k in ho.headsets()}
+        wf = ho.initialize(heads, 0, W, f0, "cpu")
+        assert set(wf) == {f"{rec}_{v}_main" for rec in ho.RECORDS for v in ("oracle", "c1")} | \
+            {f"own_{v}_{a}" for v in ("oracle", "c1") for a in ("req_off", "obs_off", "both_off")}
+        conf = json.load(open(os.path.join(d, "o", "config.json")))
+        assert conf["wf_scale"] == wf and conf["device"] == "cpu"
+        for v in ("oracle", "c1"):
+            for kind in ("shared", "indep"):
+                x, y = heads[("own", v, "main", kind)].state_dict(), heads[("stageA", v, "main", kind)].state_dict()
+                assert all(torch.equal(x[p], y[p]) for p in y if "w_f" not in p)
+                assert not all(torch.equal(x[p], y[p]) for p in y if "w_f" in p)
+        # the content: the coin split, the greedy scores, the share against the mass, the probes
+        assert all(set(x) == {"H", "greedy"} for x in r["eval"].values())
+        cv = r["coin_visited"]
+        assert all(x["n_fires"] == cv["n_fires"] and x["n_calm"] == cv["n_calm"] for x in r["coin"].values())
+        assert cv["n_fires"] + cv["n_calm"] == r["n_score"]
+        assert set(r["probes_final"]) == {nm for nm in names if "_main_" in nm} and len(r["probes_final"]) == 8
+        assert sum(x["n"] for x in r["share_mass"]["own_oracle_main_indep"]["bins"]) == r["n_score"]
+        assert set(r["rows"]) == {"H", "greedy"} and abs(r["rows"]["H"]["G"] - s5["rows"]["H"]["G"]) < 1e-12
+        assert [x["step"] for x in r["checks"]] == [0, 1, 2, 4] and [x["step"] for x in r["probe_checks"]] == [0, 2, 4]
+        # resume equals uninterrupted
+        c = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)
+        assert all(torch.allclose(c["heads"][k][p], a["heads"][k][p]) for k in a["heads"] for p in a["heads"][k])
+        assert again["eval"]["own_c1_main_indep"] == r["eval"]["own_c1_main_indep"]
+        # the reports
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm = ho.report([os.path.join(d, "o")])
+            g = ho.records_report([sp])
+        txt = out.getvalue()
+        assert "The criterion" in txt and "Reproduction" in txt and "The gate" in txt and "Reported, not read" in txt
+        assert cm["predictions"]["3_step5"]["met"] and set(g) == {"gate", "prediction_1"}
+        # refusals: a record that differs from step 5's, a missing one, bad configs
+        rp = os.path.join(sp, "own_record.json")
+        bad = json.load(open(rp))
+        bad["reproduction"]["score"]["exact"] = False
+        json.dump(bad, open(rp, "w"))
+        for fn in (lambda: ho.load_own(sp, 32), lambda: ho.load_own(os.path.join(d, "rpool_s0"), 32),
+                   lambda: ho.load_own(os.path.join(d, "none"), 32)):
+            try:
+                fn()
+                raise AssertionError("refused")
+            except (ValueError, FileNotFoundError):
+                pass
+        for badc in (dict(cutoff=0.4), dict(replicate=3), dict(pool=""), dict(steps=3)):
+            try:
+                ho.OwnConfig(run_name="x", **{**ok, **badc}).validate()
+                raise AssertionError(badc)
+            except ValueError:
+                pass
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

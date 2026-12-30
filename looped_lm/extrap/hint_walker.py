@@ -381,6 +381,13 @@ def first_attempt(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev
         first, p1 = first[:, 0], p1[:, 0]
     else:
         first = greedy_walks(model, prompt, q0, n, iso, amp, bs, dev)[:, 0]
+    sts, labels = first_labels(prompt, X, first)
+    return prompt, sts, labels, p1
+
+
+def first_labels(prompt: torch.Tensor, X: torch.Tensor, first) -> tuple:
+    """(structures, labels) of first walks first [N, n] (tokens) from X on prompts (first_attempt's labels)."""
+    N = len(prompt)
     sts = [hf.structure(prompt[i].tolist()) for i in range(N)]
     labels = []
     for i in range(N):
@@ -394,7 +401,7 @@ def first_attempt(model, trees: dict, n: int, iso: bool, amp: bool, bs: int, dev
                            "Bs": set(st["kids"][b])})
         else:
             labels.append(None)
-    return prompt, sts, labels, p1
+    return sts, labels
 
 
 def classify(dec: list, lab: dict, st: dict) -> str:

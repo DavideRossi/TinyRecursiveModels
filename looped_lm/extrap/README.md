@@ -206,6 +206,7 @@ extrap/hint_learned.py  step 4, learned named hints with the learned walker: the
 extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json; --fixed_mass: the best fixed mass on A on the final weights, the disfavorite kept: python -m looped_lm.extrap.hint_indep
 extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report; the feedback heads of the shared new-objective cells from result.json (--heads): python -m looped_lm.extrap.hint_assign
 extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X randomized below a cutoff (the two most probable outputs, the runner-up handed over by a partial teacher); one pool job for the walkers (step 4's trees with the greedy and the forced walks, the leader's share, the check, score and calibration trees' tables, the reproduction check against step 4's pools, the pre-check and the choice of L and H: --mode pool, --precheck); one training job per walker and head seed, L and H together (J_old and J_new over the two tie tables, shared and independent merges, the controls, the greedy baselines); the cross-evaluation under greedy, L and H execution, the swap test, the criterion, the predictions, the readings, the report; a post-hoc check from the pools, no training (a best pair common to both tie outcomes, the rule policy at both maxima: --optimum): python -m looped_lm.extrap.hint_stoch
+extrap/hint_own.py      step 6, the walker's own states: the record from the hintable walker's own greedy first walk (iterations 2-4 by role: h1 decodes A, h2 has E(A) as input, h3 E(A1)); one record job for the walkers (own.pt beside step 5's pool, the check against step 5's first walks and paths, the pre-check for both records and the gate: --mode record, --precheck); one training job per walker and head seed (14 head sets: {stage A, own} x {shared, independent} x {oracle, C1} under J_new at H, the own record's controls); step 5's scores at H, the favorite's mass on A split by the coin, greedy execution reported; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_own
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -8588,6 +8589,46 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
+## Hintable walker, step 6: the walker's own states
+
+The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
+`hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
+job first. The reproduction count, the pre-check's table and the gate are recorded below after the record job, before
+any training. The criterion, the predictions and the decisions follow, before any training result.
+
+**The own record.** The hintable walker's greedy first walk with empty hints (query X, empty, empty) is the walk that
+defined A and A₁ in step 5. Its iteration 1 decodes X, so by role the entries are iteration 2 (input E(X), decodes A:
+h₁), iteration 3 (input E(A), decodes A₁: h₂) and iteration 4 (input E(A₁): h₃); the stage A record's are its
+iterations 1–3. The states are the final-norm states at the "?", as `forced_record`'s. A's observed type is added to h₁
+by `key_entry1`, with the stage A walker's name embeddings, as for the stage A record. The outcome entry, o′ (the oracle,
+or C1's frozen merge on stage A states) and the rest are step 5's.
+
+**The record job** (one job on L40S, both walkers): the first walk on step 5's pool, score and check trees, computed as
+`hint_walker.greedy_walks` computes it, in step 5's batches (1,024 trees, the walker on 64 at a time), with the states
+kept: `own.pt` beside `pool.pt` and `sets.pt` (fp32, about 0.8 GB per walker), nothing existing overwritten. The check
+against step 5: per tree set, the trees whose X, validity or labels (A, B, A₁, A₂, B₁, B₂) differ; training refuses a
+record that isn't exact. Reported beside it, on the trees valid in both: the choice at X and the leader's share against
+pair (empty, empty) in step 5 (the same query, computed there among 64).
+
+**The pre-check** (the score trees' valid first walks, per walker, both records): the staged probe (`probe_kinds`: ridge
+to the name embedding, the nearest of the tree's seven names, fit on even trees and scored on odd) for A at h₁ and A₁
+at h₂ and h₃, per kind. The record's entries don't depend on the requirement, so the matched and the mismatched
+conditions hold the same entries and the two kinds share their data; both are reported. From h₁ (keyed per condition,
+grouped by tree): a logistic probe for whether the coin fires under (empty, A₁) at H, scored by AUC (the read); a ridge
+probe for the first walk's leader share at X, its R² with the share's quartiles beside it. **The gate:** A ≥ 0.9 from
+the own h₁ on both kinds, on both walkers; otherwise the probes are reported and nothing is trained. **The secondary
+read's condition:** the own h₁'s AUC ≥ 0.7, per walker.
+
+**Commands** (the record job; no bench, the limit from step 5's pool job, 18 minutes per walker for 113 queries per tree;
+the first walk is one):
+
+```bash
+PART=l40s
+sbatch -p "${PART:-l40s}" -J extrap_blrOrec --time=01:00:00 slurm/extrap.sbatch hint_own --mode record --walker_seeds 0,1
+# after the fetch (CPU): the reproduction counts, the pre-check's table and the gate
+python -m looped_lm.extrap.hint_own --precheck checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -9303,3 +9344,14 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     job (32 head sets; the greedy shared cells equal step 4's head sets trained on the same pool; the cells of an arm
     equal at step 0; the evaluation under three rules; the probes); an interrupted run resumed equals an uninterrupted
     one; refusals; the reports; compare on hand-set results (the criterion, predictions 1–5, the readings, L against H).
+  - the walker's own states (`hint_own.py`): the AUC (ties a half) and the binary probe on separable data; the ridge
+    R² on a linear target and on noise; the own record keyed as `frozen_features` keys the stage A one; the coin split
+    and the mass against the leader share on hand-set heads; the gate; compare on hand-set results (the criterion with
+    the margins, parity, the stage A cells against step 5 on the same and another device, the secondary read and its
+    condition, the readings, each prediction missing). On the real tiny hintable walker: the own first walk equals
+    `hint_walker`'s (decodes, the two outputs at X, labels), each kept state decodes the next output, and the record
+    job's first walks equal step 5's pool and sets exactly. With an oracle walker: the record job (paths exact, own.pt,
+    own_record.json read back) and one training job (14 head sets; the stage A cells equal `hint_stoch`'s J_new H head
+    sets trained on the same pool, weights and scores; the own cells start from their pair's weights but W_f; the coin
+    split, the greedy scores, the probes); an interrupted run resumed equals an uninterrupted one; refusals (a record
+    that differs from step 5's, a missing one, the wrong size, bad configs); the reports.
