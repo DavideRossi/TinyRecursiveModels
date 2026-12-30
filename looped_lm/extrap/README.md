@@ -8895,6 +8895,91 @@ coin fires / where it doesn't. Every fit ended by the stop rule:
 **Branch (a).** A reads from the own h₂ in the head's exact setting at 1.0000 on long s0 and 0.9995 on long s1, ≥ 0.9
 on both walkers. The draft is trained as written, with the original head unchanged.
 
+### The training jobs, the criterion, the predictions and the decisions (recorded before any training result)
+
+**The jobs.** One job per walker and replicate, six in all. The head seed is s + 100 r, as in step 5. Any GPU; each job
+records its device.
+- **14 head sets per job,** all under J_new at H (0.99):
+  - 8 main cells: {stage A record, own record} × {shared, independent} × {oracle, C1};
+  - 6 controls: the own record with independent merges, withholding the requirement, the observation, or both, for
+    oracle and C1.
+- **The head is the original one.** A's type is added to h₁ by `key_entry1` with the stage A walker's name embeddings,
+  for both records, and names are scored against the stage A embeddings.
+- **The own record** comes from `own.pt`, indexed by each batch's pool index. o′, the outcome entry, the visited mask
+  and the tables are step 5's.
+- **The same batches and initialization as step 5:**
+  - the same pool permutation for the head seed;
+  - `torch.manual_seed(head seed)`, one HintHeads per record and arm, its twin for the independent cells;
+  - W_f scaled on the step-0 batch with each head set's own input (the pilot's rule). So an own cell starts from its
+    stage A pair's weights except for W_f's scale.
+- **Step 5's schedule:**
+  - 10,000 steps of 128, AdamW at lr 1e-3 with warmup 200, weight decay 0.1, betas (0.9, 0.95), the clip at 1.0;
+  - a failure where either tie table has no successful pair is out of the loss and counted;
+  - checks on the check trees at step 100 and every 500 steps, probes every 2,000;
+  - resumes from its checkpoint.
+
+**Scoring,** on the 2,000 score trees' valid first walks, under H execution (step 5's scores):
+- expected two-attempt success and the retries per kind;
+- the favorite-off drop on matched retries;
+- each slot's class probabilities per condition;
+- both argmax decodes;
+- whether each head set learned the match;
+- the swap test with its references;
+- for the main cells, the staged probes per merge copy and the attention split;
+- the clip fraction.
+
+**New:** on matched failures, the favorite's mean mass on A where the coin fires under (empty, A₁) at H and where it
+doesn't, the difference, and the visited trees in each group. **Reported, not read:** every head set under greedy
+execution from the existing tables:
+- expected overall, the matched retries and the favorite-off drop;
+- the favorite's mass on A on matched failures against the first walk's leader share at X: the trees and the mean mass
+  per quartile bin of the share, and Pearson's r.
+
+**The criterion** is step 5's, at H: expected overall ≥ 0.70 and the favorite-off drop on matched retries ≥ G / 2 in the
+same seed, in at least 2 of 3 seeds per walker. G is taken from each job's own score trees at H.
+
+**The predictions** (from the draft, with the decisions settled in the plan):
+1. **The pre-check: missed,** as recorded above (A from the own h₁ by the staged probe, and the own h₁'s AUC).
+2. **Parity, the primary read.** Each own cell's verdict equals its stage A pair's in the same jobs, on both walkers.
+   Step 5's verdicts are the expectation: learned for the independent oracle, the shared oracle and the independent
+   C1; not learned for the shared C1. Moderate confidence. Where either cell's per-seed condition lies within 0.004 of
+   a line (expected overall against 0.70, or the drop against G / 2), parity is reported as hinging on that margin.
+3. **A check.** The stage A cells reproduce step 5's same head sets (J_new at H, the same walker and replicate):
+   - bit for bit where the device names match exactly;
+   - within 0.005 expected overall at H otherwise.
+
+   Step 5's devices: L40S for r0 and r2 on both walkers, an A100-PCIE-40GB for long s0 r1, an A100 80GB PCIe for long
+   s1 r1.
+4. **The secondary read.** In each own cell that is learned, the favorite's mass on A on matched failures is higher
+   where the coin fires than where it doesn't, by ≥ 0.1, in at least 2 of 3 seeds. In those cells' stage A pairs, the
+   difference is below 0.05 in absolute value in at least 2 of 3 seeds. It is read where the revised condition holds,
+   which is on both walkers (0.993, 0.985).
+
+**Readings,** per walker and cell (the draft's):
+- **Parity holds:** the head learns from the walker's own states as well as from the reconstruction, and the recorder
+  scaffold can go.
+- **Own cells fail where stage A cells pass:** the reconstruction carried something the own states don't make readable
+  to the merge; the probes say what.
+- **Own cells pass where stage A cells fail** (shared C1 is the candidate): the walker's own states carry more than the
+  reconstruction.
+- **The secondary read met:** the head uses the walker's confidence, which the reconstruction could not give it.
+
+Any other pattern is recorded and examined before it is read. The controls are reported.
+
+**Commands** (any GPU; no bench, the limit from step 5's jobs, 58–86 minutes with 32 head sets):
+
+```bash
+for s in 0 1; do
+    for r in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrO_s${s}_r${r} --time=03:00:00 slurm/extrap.sbatch hint_own \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+            --pool checkpoints/extrap/blrSpool_s$s --seed $s --replicate $r --run_name blrO_s${s}_r${r}
+    done
+done
+# after the fetch (CPU)
+python -m looped_lm.extrap.hint_own --report checkpoints/extrap/blrO_s?_r?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
