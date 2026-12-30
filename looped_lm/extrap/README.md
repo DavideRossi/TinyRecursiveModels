@@ -8756,6 +8756,39 @@ share at its h₁.
   the stage A walker's name embeddings; the readout reads the raw h₁ against the walker's own embeddings. This job
   doesn't separate those from the fit itself.
 
+### A diagnostic (post hoc) and a decision rule (recorded before computing)
+
+**The rule.** Training proceeds only if the probe in the head's exact setting, fit on pool trees and scored on the
+score trees, reads A ≥ 0.9 from the own h₁ on both walkers. The head's exact setting is h₁ with A's type added as the
+head sees it, scored against the stage A name embeddings. Otherwise the draft is revised before any training.
+
+**The reason.** The revised gate's probe was faithful to the head's inputs, but it was fit on about 1,000 trees for
+about 65,000 parameters. So its failure doesn't separate a property of the states from too little data.
+
+**The diagnostic** (one short job, no training, per walker, on the own and the stage A h₁):
+1. **The walker's own readout:** each record's walker (the hintable walker for the own h₁, the stage A walker for its
+   h₁), its tied head on its h₁, the argmax among the tree's seven names. On the raw h₁ and on the type-added h₁.
+2. **The head-form probe,** (P · RMSNorm(h₁)) · E(name) over the tree's seven names, P a learned W × W matrix from zero.
+   Four settings: {raw h₁, type-added h₁} × {the stage A walker's name embeddings, the hintable walker's own}.
+   - **Rows.** The type is added as the head sees it: at h₁'s RMS, with the stage A walker's embedding of the type,
+     in all four settings. A type-added h₁ gives two rows per tree, one per observed type. Each kind of failure holds
+     exactly these two rows, so one value is reported per probe. A raw h₁ gives one row per tree.
+   - **Each setting is fit two ways.**
+     - On the score trees, as the revised gate: fit on even trees, scored on odd. The objective is the mean
+       cross-entropy over the seven plus 1e-3 times the sum of P², with LBFGS up to 100 iterations.
+     - On 100,000 pool trees, scored on all the score trees' valid first walks. These are pool indices 0–99,999 in
+       step 5's pool, those with a valid first walk, their episodes regenerated as in training. The objective is the
+       same. Adam (lr 1e-3, from zero) on minibatches of 1,024 trees, shuffled per epoch with seed 0. It runs up to 50
+       epochs, stopping when an epoch's mean loss falls by less than 1e-4 from the previous epoch's. Reported: the
+       epochs, whether the stop or the cap ended the fit, the loss on the fit trees in a full pass, and the loss on the
+       score trees.
+3. **Every probe's error rate** on its scored rows, split by whether the coin fires on the retry under (empty, A₁)
+   at H.
+4. **The rule's outcome.**
+
+A check: the score-tree fit in the head's exact setting on the own h₁ is the revised gate's probe, so it should give
+0.683 and 0.661 again.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
