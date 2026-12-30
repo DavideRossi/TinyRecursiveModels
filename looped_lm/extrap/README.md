@@ -206,7 +206,7 @@ extrap/hint_learned.py  step 4, learned named hints with the learned walker: the
 extrap/hint_indep.py    step 4 with independent merges: the shared and independent main head sets and the independent controls on step 4's pools, walkers and replicates; the criterion on the expected success; the favorite's class probabilities, the staged probes per merge copy, the pre-check's rows at the end; the report with prediction 3's form from step 4's precheck.json; --fixed_mass: the best fixed mass on A on the final weights, the disfavorite kept: python -m looped_lm.extrap.hint_indep
 extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report; the feedback heads of the shared new-objective cells from result.json (--heads): python -m looped_lm.extrap.hint_assign
 extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X randomized below a cutoff (the two most probable outputs, the runner-up handed over by a partial teacher); one pool job for the walkers (step 4's trees with the greedy and the forced walks, the leader's share, the check, score and calibration trees' tables, the reproduction check against step 4's pools, the pre-check and the choice of L and H: --mode pool, --precheck); one training job per walker and head seed, L and H together (J_old and J_new over the two tie tables, shared and independent merges, the controls, the greedy baselines); the cross-evaluation under greedy, L and H execution, the swap test, the criterion, the predictions, the readings, the report; a post-hoc check from the pools, no training (a best pair common to both tie outcomes, the rule policy at both maxima: --optimum): python -m looped_lm.extrap.hint_stoch
-extrap/hint_own.py      step 6, the walker's own states: the record from the hintable walker's own greedy first walk (iterations 2-4 by role: h1 decodes A, h2 has E(A) as input, h3 E(A1)); one record job for the walkers (own.pt beside step 5's pool, the check against step 5's first walks and paths, the pre-check for both records and the gate: --mode record, --precheck; the revised gate and condition: --mode revise, --revised); one training job per walker and head seed (14 head sets: {stage A, own} x {shared, independent} x {oracle, C1} under J_new at H, the own record's controls); step 5's scores at H, the favorite's mass on A split by the coin, greedy execution reported; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_own
+extrap/hint_own.py      step 6, the walker's own states: the record from the hintable walker's own greedy first walk (iterations 2-4 by role: h1 decodes A, h2 has E(A) as input, h3 E(A1)); one record job for the walkers (own.pt beside step 5's pool, the check against step 5's first walks and paths, the pre-check for both records and the gate: --mode record, --precheck; the revised gate and condition: --mode revise, --revised; the diagnostic and the decision rule: --mode diagnose, --diagnosed); one training job per walker and head seed (14 head sets: {stage A, own} x {shared, independent} x {oracle, C1} under J_new at H, the own record's controls); step 5's scores at H, the favorite's mass on A split by the coin, greedy execution reported; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_own
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -8789,6 +8789,14 @@ about 65,000 parameters. So its failure doesn't separate a property of the state
 A check: the score-tree fit in the head's exact setting on the own h₁ is the revised gate's probe, so it should give
 0.683 and 0.661 again.
 
+**Command** (one short job; any GPU, the device recorded; no bench):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrOdiag --time=01:30:00 slurm/extrap.sbatch hint_own --mode diagnose --walker_seeds 0,1
+# after the fetch (CPU)
+python -m looped_lm.extrap.hint_own --diagnosed checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -9517,4 +9525,7 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     that differs from step 5's, a missing one, the wrong size, bad configs); the reports. The revision: the bilinear
     probe learns a rotated readout on a hand case; the ridge probe's per-row errors equal `ridge_probe`'s accuracy; the
     leader's share of the two most probable outputs; the revised condition replaces the first in compare; the job on
-    the tiny pool (the ridge probe's accuracy equals the pre-check's; written and read back).
+    the tiny pool (the ridge probe's accuracy equals the pre-check's; written and read back). The diagnostic: the
+    minibatch fit reaches a rotated readout and stops by its rule; the error split; the rows (a type-added h₁ a row per
+    observed type, as `key_entry1`); the job on the tiny pool (the score-tree fit in the head's exact setting equals the
+    revised gate's probe; written and read back; the rule).

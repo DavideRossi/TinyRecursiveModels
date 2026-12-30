@@ -8196,6 +8196,24 @@ def test_hint_own_parts():
     assert int(odd.sum()) == NN // 2
     sh = ho.top2_share(torch.log(torch.tensor([[0.6, 0.2, 0.2], [0.1, 0.1, 0.8]])))
     assert torch.allclose(sh, torch.tensor([0.75, 0.8 / 0.9]))
+    # the diagnostic's pool fit by minibatches reaches the rotated readout and stops by the rule; the error split
+    dc = ho.DiagConfig(fit_bs=50, max_epochs=300, fit_lr=1e-2, device="cpu")
+    P_, info = ho.pool_fit(lambda ix: (Xr[ix], cand[ix], ix), NN, Wd, dc, "cpu")
+    acc = float((ho.ce_of(P_, Xr, cand, dc.l2)[1].argmax(-1) == 1).double().mean())
+    assert acc >= 0.99 and info["stopped"] and info["epochs"] == len(info["epoch_losses"]) < 300
+    assert info["epoch_losses"][-1] < info["epoch_losses"][0] and info["loss_fit"] > 0
+    se = ho.split_errors(torch.tensor([True, False, False, True]), torch.tensor([True, True, False, False]))
+    assert se == {"accuracy": 0.5, "error_fires": 0.5, "error_calm": 0.5, "rows_fires": 2, "rows_calm": 2}
+    # the rows: a type-added h1 gives a row per observed type (a = 0 then 1) as key_entry1; a raw h1 one per tree
+    h1 = torch.randn(3, Wd, generator=g)
+    ty = FIRST_NODE + torch.randint(0, 60, (3, 2), generator=g)
+    nd = FIRST_NODE + torch.randint(0, 60, (3, 6), generator=g)
+    xx = FIRST_NODE + torch.randint(0, 60, (3,), generator=g)
+    Xt, Ct, tt = ho.rows_of(h1, ty, nd, xx, En, En, True)
+    assert Xt.shape == (6, Wd) and tt.tolist() == [0, 0, 1, 1, 2, 2] and torch.equal(Ct[1, 1], En[nd[0, 0] - FIRST_NODE])
+    assert torch.allclose(Xt[3], hp.key_entry1(h1[:, None], En[ty[:, 1] - FIRST_NODE])[1, 0])
+    Xr_, _, tr_ = ho.rows_of(h1, ty, nd, xx, En, En, False)
+    assert torch.equal(Xr_, h1) and tr_.tolist() == [0, 1, 2]
 
 
 def _fake_own_walks(width):
@@ -8304,6 +8322,25 @@ def test_hint_own_runs():
         assert e["rows_fires"] + e["rows_calm"] == 2 * (pc["n"] // 2)
         assert 0 <= rv["gate"]["own_readout"] <= 1 and rv["condition"]["n_fires"] == pc["coin"]["n_fires"]
         assert rv["passes"] == all(rv["gate"]["own"][k] >= 0.9 for k in ("match", "mismatch"))
+        # the diagnostic: the score-tree fit in the head's exact setting is the revised gate's probe; written, read back
+        dk = ho.DiagConfig(walker_seeds="0", hint_walker_fmt=hwd, walker_fmt=wd, pool_fmt=os.path.join(d, "spool_s{s}"),
+                           walker_step=5, cutoff=0.9, pool_trees=24, fit_bs=8, max_epochs=3, num_workers=0, device="cpu",
+                           eval_bs=4)
+        with contextlib.redirect_stdout(out):
+            dg = ho.diagnose(dk)[0]
+            assert ho.diagnose(dk)[0] == dg
+            dr = ho.diag_report([sp])
+        assert dg["n_pool"] == 24 and dg["n_score"] == pc["n"] and set(dg["probes"]) == {"stageA", "own"}
+        assert all(set(x) == set(ho.SETTINGS) for x in dg["probes"].values())
+        assert dg["probes"]["own"]["typed_stageA"]["score_fit"]["accuracy"] == rv["gate"]["own"]["match"]
+        assert dg["probes"]["stageA"]["typed_stageA"]["score_fit"]["accuracy"] == rv["gate"]["stageA"]["match"]
+        pf = dg["probes"]["own"]["raw_own"]["pool_fit"]
+        assert 1 <= pf["epochs"] <= 3 and pf["rows_fires"] + pf["rows_calm"] == pc["n"]
+        assert dg["probes"]["own"]["typed_own"]["pool_fit"]["rows_fires"] + \
+            dg["probes"]["own"]["typed_own"]["pool_fit"]["rows_calm"] == 2 * pc["n"]
+        assert all(0 <= x[k] <= 1 for x in dg["readout"].values() for k in ("raw", "typed"))
+        assert dg["rule"] == (dg["probes"]["own"]["typed_stageA"]["pool_fit"]["accuracy"] >= 0.9)
+        assert set(dr) == {"rule", "own_settings"}
         kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
                   probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
                   walker_step=5, eval_bs=4)

@@ -12,6 +12,10 @@ criterion and the predictions).
         (the revision, README: on the score trees, the revised gate and the revised condition for the secondary read,
          the ridge probe's errors split by the coin; own_revised.json in each pool run)
     python -m looped_lm.extrap.hint_own --revised checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
+    python -m looped_lm.extrap.hint_own --mode diagnose --walker_seeds 0,1
+        (the diagnostic and the decision rule, README: the walkers' own readouts, the head-form probe in four settings
+         fit on the score trees and on 100,000 pool trees, the errors split by the coin; own_diag.json)
+    python -m looped_lm.extrap.hint_own --diagnosed checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
     python -m looped_lm.extrap.hint_own --walker checkpoints/extrap/blrA_s0 --c1 checkpoints/extrap/blrC_c1_main_s0 \
         --pool checkpoints/extrap/blrSpool_s0 --seed 0 --replicate 0 --run_name blrO_s0_r0
     python -m looped_lm.extrap.hint_own --report RUN_DIR [RUN_DIR ...]
@@ -405,11 +409,9 @@ def records_report(dirs: list) -> dict:
 
 # ---------------------------------------------------------------- the revision: the gate and the condition
 
-def bilinear_probe(X: torch.Tensor, cand: torch.Tensor, true: torch.Tensor, groups: torch.Tensor, l2: float = 1e-3,
-                   steps: int = 100):
-    """A probe in the head's form: candidate c of row i scored (P RMSNorm(X_i)) . cand_ic, P [W, W] from zero (RMSNorm
-    without a gain), fit by cross-entropy on even groups (L2 l2 on the sum of squares, LBFGS, hint_pilot.
-    logistic_probe's settings) and scored on odd: the fraction whose argmax is true. X [R, W], cand [R, C, W]."""
+def bilinear_rows(X: torch.Tensor, cand: torch.Tensor, true: torch.Tensor, groups: torch.Tensor, l2: float = 1e-3,
+                  steps: int = 100):
+    """bilinear_probe's fit with the odd rows' correctness: (correct [odd rows], the odd mask), or None."""
     fit = groups % 2 == 0
     if int(fit.sum()) < 2 or int((~fit).sum()) < 1:
         return None
@@ -428,7 +430,16 @@ def bilinear_probe(X: torch.Tensor, cand: torch.Tensor, true: torch.Tensor, grou
             return loss
         opt.step(closure)
     with torch.no_grad():
-        return float((score(~fit).argmax(-1) == true[~fit]).double().mean())
+        return score(~fit).argmax(-1) == true[~fit], ~fit
+
+
+def bilinear_probe(X: torch.Tensor, cand: torch.Tensor, true: torch.Tensor, groups: torch.Tensor, l2: float = 1e-3,
+                   steps: int = 100):
+    """A probe in the head's form: candidate c of row i scored (P RMSNorm(X_i)) . cand_ic, P [W, W] from zero (RMSNorm
+    without a gain), fit by cross-entropy on even groups (L2 l2 on the sum of squares, LBFGS, hint_pilot.
+    logistic_probe's settings) and scored on odd: the fraction whose argmax is true. X [R, W], cand [R, C, W]."""
+    r = bilinear_rows(X, cand, true, groups, l2, steps)
+    return None if r is None else float(r[0].double().mean())
 
 
 def ridge_correct(x: torch.Tensor, y: torch.Tensor, cand: torch.Tensor, true: torch.Tensor, groups: torch.Tensor,
@@ -590,6 +601,263 @@ def revised_report(dirs: list) -> dict:
             r = json.load(f)
         res[r["seed"]] = r
     return print_revised(res)
+
+
+# ---------------------------------------------------------------- the diagnostic and the decision rule
+
+SETTINGS = ("typed_stageA", "typed_own", "raw_stageA", "raw_own")     # {type-added, raw h1} x {name embeddings}
+RULE_SETTING = "typed_stageA"
+
+
+@dataclasses.dataclass
+class DiagConfig:
+    walker_seeds: str = "0,1"
+    hint_walker_fmt: str = "checkpoints/extrap/blrW_long_s{s}"
+    walker_fmt: str = "checkpoints/extrap/blrA_s{s}"
+    pool_fmt: str = "checkpoints/extrap/blrSpool_s{s}"
+    walker_step: int = 0
+    cutoff: float = H_CUT
+    pool_trees: int = 100000
+    fit_bs: int = 1024
+    max_epochs: int = 50
+    fit_lr: float = 1e-3
+    stop_tol: float = 1e-4
+    l2: float = 1e-3
+    perm_seed: int = 0
+    num_workers: int = 4
+    device: str = "cuda"
+    eval_bs: int = 256
+
+    def seeds(self) -> list:
+        return [int(s) for s in self.walker_seeds.split(",") if s.strip()]
+
+
+def rows_of(h1: torch.Tensor, types: torch.Tensor, nodes: torch.Tensor, x: torch.Tensor, E_type: torch.Tensor,
+            E_cand: torch.Tensor, typed: bool) -> tuple:
+    """(rows [R, W], candidates [R, 7, W], the tree of each row [R]): the type-added h1 (A's type added at h1's RMS,
+    with E_type, as the head sees it: a row per observed type, a = 0 then 1) or the raw h1 (a row per tree); the
+    tree's seven names (X, A, B, A1, A2, B1, B2) from E_cand, A the second."""
+    N = len(h1)
+    seven = E_cand[torch.cat([x[:, None], nodes], 1) - FIRST_NODE]
+    tree = torch.arange(N, device=h1.device)
+    if not typed:
+        return h1.float(), seven, tree
+    kt = E_type[types - FIRST_NODE]
+    X = torch.stack([hp.key_entry1(h1.float()[:, None], kt[:, a])[:, 0] for a in (0, 1)], 1)
+    return X.reshape(2 * N, -1), seven.repeat_interleave(2, 0), tree.repeat_interleave(2)
+
+
+def readout_rows(head, h1: torch.Tensor, types: torch.Tensor, nodes: torch.Tensor, x: torch.Tensor,
+                 E_type: torch.Tensor, typed: bool) -> float:
+    """A walker's own readout: its tied head on h1 (raw, or type-added as rows_of), the argmax among the seven names."""
+    X, _, tree = rows_of(h1, types, nodes, x, E_type, E_type, typed)
+    seven = torch.cat([x[:, None], nodes], 1)[tree]
+    with torch.no_grad():
+        lg = head(X.float())
+        return float((lg[torch.arange(len(X), device=X.device)[:, None], seven].argmax(-1) == 1).double().mean())
+
+
+def split_errors(ok: torch.Tensor, coin_rows: torch.Tensor) -> dict:
+    """A probe's accuracy on its scored rows and its error rate where the coin fires and where it doesn't."""
+    err, c = ~ok.cpu(), coin_rows.cpu().bool()
+    return {"accuracy": float(ok.double().mean()), "error_fires": float(err[c].double().mean()) if bool(c.any()) else None,
+            "error_calm": float(err[~c].double().mean()) if bool((~c).any()) else None,
+            "rows_fires": int(c.sum()), "rows_calm": int((~c).sum())}
+
+
+def ce_of(P: torch.Tensor, X: torch.Tensor, cand: torch.Tensor, l2: float) -> tuple:
+    x = X.float()
+    x = x / x.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-12)
+    sc = torch.einsum("rw,rcw->rc", x @ P.T, cand.float())
+    tgt = torch.ones(len(x), dtype=torch.long, device=x.device)
+    return torch.nn.functional.cross_entropy(sc, tgt) + l2 * P.square().sum(), sc
+
+
+def pool_fit(make, n: int, W: int, cfg: DiagConfig, dev) -> tuple:
+    """The probe fit on n pool trees by minibatches (make(tree indices) -> (rows, candidates, trees)): Adam from zero,
+    the mean cross-entropy over the seven plus l2 times the sum of P^2; epochs over the trees shuffled per epoch (seed
+    perm_seed) until an epoch's mean loss falls by less than stop_tol, at most max_epochs. (P, {epochs, stopped,
+    loss_fit: a full pass, epoch_losses})."""
+    P = torch.zeros(W, W, device=dev, requires_grad=True)
+    opt = torch.optim.Adam([P], lr=cfg.fit_lr)
+    g = torch.Generator().manual_seed(cfg.perm_seed)
+    losses, stopped = [], False
+    with torch.enable_grad():
+        for _ in range(cfg.max_epochs):
+            perm = torch.randperm(n, generator=g)
+            tot, cnt = 0.0, 0
+            for i in range(0, n, cfg.fit_bs):
+                X, C, _ = make(perm[i:i + cfg.fit_bs])
+                loss, _ = ce_of(P, X, C, cfg.l2)
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                tot += float(loss.detach()) * len(X)
+                cnt += len(X)
+            losses.append(tot / cnt)
+            if len(losses) > 1 and losses[-2] - losses[-1] < cfg.stop_tol:
+                stopped = True
+                break
+    P = P.detach()
+    with torch.no_grad():
+        tot, cnt = 0.0, 0
+        for i in range(0, n, cfg.fit_bs):
+            X, C, _ = make(torch.arange(i, min(n, i + cfg.fit_bs)))
+            tot += float(ce_of(P, X, C, cfg.l2)[0]) * len(X)
+            cnt += len(X)
+    return P, {"epochs": len(losses), "stopped": stopped, "loss_fit": tot / cnt, "epoch_losses": losses}
+
+
+class IndexChunks(torch.utils.data.IterableDataset):
+    """The pool's episodes (hint_data.episode, as in training) for indices 0 ... n - 1 in chunks; worker k of K makes
+    chunks k, k + K, ...; each chunk carries its indices."""
+
+    def __init__(self, seed: int, n: int, bs: int, edges: int, num_targets: int):
+        self.seed, self.n, self.bs, self.edges, self.num_targets = seed, n, bs, edges, num_targets
+
+    def __iter__(self):
+        info = torch.utils.data.get_worker_info()
+        k, nk = (info.id, info.num_workers) if info is not None else (0, 1)
+        for j in range(k, (self.n + self.bs - 1) // self.bs, nk):
+            idx = range(j * self.bs, min(self.n, (j + 1) * self.bs))
+            b = collate([hd.episode("train", self.seed, i, self.edges, self.num_targets, policy="deterministic",
+                                    failure_only=True) for i in idx])
+            b["index"] = torch.as_tensor(list(idx))
+            yield b
+
+
+def diagnose(cfg: DiagConfig) -> dict:
+    """The diagnostic per walker (README, step 6): the walkers' own readouts, the head-form probe in four settings
+    fit on the score trees and on pool trees, the errors split by the coin; own_diag.json in the pool run; the rule."""
+    dev = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
+    gpu = torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu"
+    amp = dev.type == "cuda"
+    out = {}
+    for s in cfg.seeds():
+        pd = cfg.pool_fmt.format(s=s)
+        rp = os.path.join(pd, "own_diag.json")
+        if os.path.exists(rp):
+            with open(rp) as f:
+                out[s] = json.load(f)
+            continue
+        t0 = time.time()
+        Pool = torch.load(os.path.join(pd, "pool.pt"), map_location="cpu", weights_only=False)
+        SETS = torch.load(os.path.join(pd, "sets.pt"), map_location="cpu", weights_only=False)
+        OWN = torch.load(os.path.join(pd, "own.pt"), map_location="cpu", weights_only=False)
+        S, R = SETS["score"], OWN["score"]
+        if not torch.equal(R["x"], S["x"]) or not torch.equal(R["valid"], S["valid"]):
+            raise ValueError(f"{pd}: the own record's score trees differ from step 5's")
+        wm, _, _, t, data, _ = hl.load_hint_walker(cfg.hint_walker_fmt.format(s=s), dev)
+        model, ta, _, _, wstep = load_walker(cfg.walker_fmt.format(s=s), dev, cfg.walker_step)
+        iso_a, edges, nt = isolation(ta), t["edges"], data.num_targets
+        E = {"stageA": hp.name_embeddings(model), "own": hp.name_embeddings(wm)}
+        heads = {"stageA": model.head, "own": wm.head}
+        # the score trees' valid first walks
+        v = S["valid"]
+        tr = hd.episode_set(S["seed"], S["size"], edges, nt, "deterministic")
+        b = hl.relabel(tr, S["nodes"], v)
+        b = {k: x[v] for k, x in b.items()}
+        sc = {"types": b["types"].to(dev), "nodes": b["nodes"].to(dev), "x": b["x"].to(dev),
+              "h1": {"stageA": stage_a_record(model, b, iso_a, amp, cfg.eval_bs, dev)[:, 0].float(),
+                     "own": R["hs"][v][:, 0].to(dev).float()},
+              "coin": (S["share"][v, COIN_PID] < cfg.cutoff).to(dev)}
+        # the pool trees: indices 0 ... pool_trees - 1 with a valid first walk
+        n = min(cfg.pool_trees, len(Pool["x"]))
+        parts = {"types": [], "nodes": [], "x": [], "stageA": [], "own": []}
+        loader = DataLoader(IndexChunks(s, n, cfg.eval_bs, edges, nt), batch_size=None, num_workers=cfg.num_workers,
+                            prefetch_factor=4 if cfg.num_workers > 0 else None)
+        got = {}
+        for bt in loader:
+            idx = bt.pop("index")
+            if not torch.equal(bt["x"].long(), Pool["x"][idx]) or not torch.equal(OWN["pool"]["x"][idx], Pool["x"][idx]):
+                raise ValueError(f"{pd}: the pool's trees and the regenerated episodes differ")
+            keep = Pool["valid"][idx]
+            bb = hl.relabel(bt, Pool["nodes"][idx], Pool["valid"][idx])
+            bb = {k: x[keep] for k, x in bb.items()}
+            hA = (hp.forced_record(model, bb["tok"].to(dev), bb["path"].to(dev), iso_a, amp)["hs"][:, 0].float().cpu()
+                  if bool(keep.any()) else torch.zeros(0, model.config.width))
+            got[int(idx[0])] = (bb["types"], bb["nodes"], bb["x"].long(), hA, OWN["pool"]["hs"][idx][keep][:, 0].float())
+        for j in sorted(got):
+            for k, x in zip(("types", "nodes", "x", "stageA", "own"), got[j]):
+                parts[k].append(x)
+        pl = {k: torch.cat(x).to(dev) for k, x in parts.items()}
+        npool = len(pl["x"])
+        res = {"run": os.path.basename(pd.rstrip("/")), "seed": s, "device": gpu, "walker_step": wstep,
+               "n_score": int(v.sum()), "n_pool": npool, "pool_trees": n, "config": dataclasses.asdict(cfg),
+               "readout": {}, "probes": {}}
+        for rec in RECORDS:
+            res["readout"][rec] = {
+                ("typed" if typed else "raw"): readout_rows(heads[rec], sc["h1"][rec], sc["types"], sc["nodes"], sc["x"],
+                                                            E["stageA"], typed) for typed in (True, False)}
+            res["probes"][rec] = {}
+            for st in SETTINGS:
+                typed, emb = st.startswith("typed"), st.split("_")[1]
+                X, C, tree = rows_of(sc["h1"][rec], sc["types"], sc["nodes"], sc["x"], E["stageA"], E[emb], typed)
+                ones = torch.ones(len(X), dtype=torch.long, device=dev)
+                ok, odd = bilinear_rows(X, C, ones, tree, cfg.l2)
+                sfit = split_errors(ok, sc["coin"][tree][odd])
+
+                def make(ix, rec=rec, typed=typed, emb=emb):
+                    ix = ix.to(dev)
+                    return rows_of(pl[rec][ix], pl["types"][ix], pl["nodes"][ix], pl["x"][ix], E["stageA"], E[emb], typed)
+                P, info = pool_fit(make, npool, model.config.width, cfg, dev)
+                with torch.no_grad():
+                    loss_s, scs = ce_of(P, X, C, cfg.l2)
+                pfit = {**split_errors(scs.argmax(-1) == 1, sc["coin"][tree]), **info, "loss_score": float(loss_s)}
+                res["probes"][rec][st] = {"score_fit": sfit, "pool_fit": pfit}
+                print(f"long s{s} {rec} {st}: score fit {sfit['accuracy']:.4f}; pool fit {pfit['accuracy']:.4f} "
+                      f"({info['epochs']} epochs, loss {info['loss_fit']:.4f})", flush=True)
+        res["rule"] = res["probes"]["own"][RULE_SETTING]["pool_fit"]["accuracy"] >= GATE_A - EPS
+        res["minutes"] = (time.time() - t0) / 60
+        with open(rp + ".tmp", "w") as f:
+            json.dump(res, f, indent=1)
+        os.replace(rp + ".tmp", rp)
+        out[s] = res
+        del wm, model, pl
+    print_diag(out)
+    return out
+
+
+def print_diag(results: dict) -> dict:
+    """The readouts, the probes' tables, the rule ({walker seed: own_diag.json})."""
+    print("\n**The walkers' own readouts** (the tied head on h1, the argmax among the seven names; the score trees' valid "
+          "first walks): raw / type-added")
+    for s, r in sorted(results.items()):
+        print(f"- long s{s}: " + "; ".join(f"{rec} h1 {_f(x['raw'], 4)} / {_f(x['typed'], 4)}"
+                                           for rec, x in r["readout"].items()))
+    print("\n**The head-form probe** (A among the seven; the score-tree fit scored on odd trees, the pool fit on all the "
+          "score trees; error where the coin fires / where it doesn't):")
+    print("| walker | h1 | setting | score fit | its errors | pool fit | its errors | epochs (stop) | loss: fit / score |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for s, r in sorted(results.items()):
+        for rec, ps in r["probes"].items():
+            for st, x in ps.items():
+                a, b = x["score_fit"], x["pool_fit"]
+                print(f"| long s{s} | {rec} | {st} | {_f(a['accuracy'], 4)} | {_f(a['error_fires'], 3)} / "
+                      f"{_f(a['error_calm'], 3)} | {_f(b['accuracy'], 4)} | {_f(b['error_fires'], 3)} / "
+                      f"{_f(b['error_calm'], 3)} | {b['epochs']} ({'stop' if b['stopped'] else 'cap'}) | "
+                      f"{b['loss_fit']:.4f} / {b['loss_score']:.4f} |")
+    for s, r in sorted(results.items()):
+        print(f"- long s{s}: {r['n_pool']:,} pool trees of {r['pool_trees']:,}, {r['n_score']:,} score trees; "
+              f"{r['minutes']:.1f} min on {r['device']}")
+    passes = bool(results) and all(r["rule"] for r in results.values())
+    print(f"\n**The rule** (the own h1, type-added, stage A embeddings, fit on pool trees: >= {GATE_A} on both walkers): "
+          + "; ".join(f"long s{s} {'passes' if r['rule'] else 'fails'}" for s, r in sorted(results.items()))
+          + f" — {'training proceeds' if passes else 'the draft is revised before any training'}")
+    own_pass = {st: all(r["probes"]["own"][st]["pool_fit"]["accuracy"] >= GATE_A - EPS for r in results.values())
+                for st in SETTINGS}
+    print("**Own h1 settings at >= 0.9 on both walkers (pool fit):** "
+          + ", ".join(f"{st} {'yes' if x else 'no'}" for st, x in own_pass.items()))
+    return {"rule": passes, "own_settings": own_pass}
+
+
+def diag_report(dirs: list) -> dict:
+    res = {}
+    for d in dirs:
+        with open(os.path.join(d, "own_diag.json")) as f:
+            r = json.load(f)
+        res[r["seed"]] = r
+    return print_diag(res)
 
 
 # ---------------------------------------------------------------- the head sets
@@ -1192,8 +1460,9 @@ def parse_args(argv=None):
     p.add_argument("--report", nargs="+", default=None)
     p.add_argument("--precheck", nargs="+", default=None)
     p.add_argument("--revised", nargs="+", default=None)
+    p.add_argument("--diagnosed", nargs="+", default=None)
     seen = set()
-    for C in (OwnConfig, RecordConfig):
+    for C in (OwnConfig, RecordConfig, DiagConfig):
         for f in dataclasses.fields(C):
             if f.name in seen:
                 continue
@@ -1217,6 +1486,12 @@ def main(argv=None):
         return
     if a.revised:
         revised_report(a.revised)
+        return
+    if a.diagnosed:
+        diag_report(a.diagnosed)
+        return
+    if a.mode == "diagnose":
+        diagnose(_cfg(DiagConfig, a))
         return
     if a.mode == "record":
         build_records(_cfg(RecordConfig, a))
