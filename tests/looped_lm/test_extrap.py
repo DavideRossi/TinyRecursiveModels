@@ -8222,9 +8222,9 @@ def _fake_own_walks(width):
     from looped_lm.extrap import hint_forest as hf
     go = _oracle_stoch(_share)
 
-    def walks(wm, prompt, X, n, iso, amp, bs, dev):
+    def walks(wm, prompt, X, n, iso, amp, bs, dev, top_at=1):
         q0 = torch.stack([X, torch.full_like(X, hf.HINT_EMPTY), torch.full_like(X, hf.HINT_EMPTY)], -1)[:, None]
-        dec, (tk, pr) = go(wm, prompt, q0, n, iso, amp, bs, dev, top2_at=1)
+        dec, (tk, pr) = go(wm, prompt, q0, n, iso, amp, bs, dev, top2_at=top_at)
         st = torch.stack([torch.randn(3, width, generator=torch.Generator().manual_seed(int(x))) for x in X])
         return torch.as_tensor(dec[:, 0]), torch.as_tensor(tk[:, 0]), torch.as_tensor(pr[:, 0]), st
     return walks
@@ -8413,6 +8413,78 @@ def test_hint_own_runs():
         c = torch.load(os.path.join(d, "cut", "ckpt_latest.pt"), weights_only=False)
         assert all(torch.allclose(c["heads"][k][p], a["heads"][k][p]) for k in a["heads"] for p in a["heads"][k])
         assert again["eval"]["own_c1_main_indep"] == r["eval"]["own_c1_main_indep"]
+        # the diagnostic on the saved weights: the scores recomputed equal result.json's (the same device), the masses
+        # agree with result.json's classes, the attention and the S4 probe with its probes_final; the A2 masses by the
+        # margin at A (the first walk recomputed equals the record's); the rule; the probe for B at h1
+        out = io.StringIO()
+        with um.patch.object(ho, "own_walks", _fake_own_walks(wm.config.width)), contextlib.redirect_stdout(out):
+            ins = ho.inspect(dk, ho.InspectConfig(walker_seeds="0", run_fmt=os.path.join(d, "o"), replicates=1,
+                                                  device="cpu", eval_bs=4))
+            assert ho.inspect_run(os.path.join(d, "o"), "cpu", 4) == ins["runs"][0]
+            irep = ho.inspect_report([os.path.join(d, "o")])
+        txt = out.getvalue()
+        assert "The class masses" in txt and "The attention per entry" in txt and "probe for B at h1" in txt
+        assert "The decision rule" in txt and "The mass on A2" in txt
+        iv = ins["runs"][0]
+        mains = [nm for nm in names if "_main_" in nm]
+        assert set(iv["cells"]) == set(mains) and iv["step"] == 4 and iv["n_invalid"] == r["n_invalid"]
+        mg = iv["margin"]
+        assert mg["dec_differ"] == 0 and mg["n_high"] + mg["n_low"] == pc["n"] and mg["n_high"] > 0 and mg["n_low"] > 0
+        for nm in mains:
+            x = iv["cells"][nm]
+            assert all(dv == 0 for dv in x["match"]["difference"].values())
+            assert x["match"]["learned_match"] == r["eval"][nm]["H"]["learned_match"]
+            n = x["masses"]["n"]
+            assert n["fires"] == r["coin_visited"]["n_fires"] and n["fires"] + n["calm"] == r["n_score"]
+            for slot in ("favorite", "disfavorite"):
+                for c in range(4):
+                    for g in ("fires", "calm"):
+                        assert (abs(sum(x["masses"][slot][g][c].values()) - 1) < 1e-6 if n[g]
+                                else all(q is None for q in x["masses"][slot][g][c].values()))
+                    both = sum(n[g] * x["masses"][slot][g][c]["A"] for g in ("fires", "calm") if n[g])
+                    assert abs(both / r["n_score"] - r["classes"][nm][slot][c]["A"]) < 1e-9
+            a2 = x["a2"]
+            assert a2["n"]["low"] + a2["n"]["high"] == r["n_score"]
+            assert a2["n"]["fires_low"] + a2["n"]["fires_high"] == n["fires"]
+            for slot in ("favorite", "disfavorite"):
+                for c in range(4):
+                    tot = sum(a2["n"][g] * a2[slot][g][c] for g in ("low", "high") if a2["n"][g])
+                    assert abs(tot / r["n_score"] - r["classes"][nm][slot][c]["A2"]) < 1e-9
+                    if n["fires"]:
+                        assert abs(x["masses"][slot]["fires"][c]["A2"] * n["fires"] - sum(
+                            a2["n"][g] * a2[slot][g][c] for g in ("fires_low", "fires_high") if a2["n"][g])) < 1e-9
+            assert set(x["copies"]) == ({"shared"} if nm.endswith("_shared") else {"favorite", "disfavorite"})
+            for cp, y in x["copies"].items():
+                pf = r["probes_final"][nm][cp]
+                assert y["attention"]["heads"] == pf["attention"]["heads"]
+                assert y["probes"]["S4"]["A"] == pf["stages"]["S4"]["A"] and y["probes"]["f1"]["A1"] == pf["stages"]["f1"]["A1"]
+                assert set(y["probes"]) == set(ho.INSPECT_STAGES) and all(set(z) == {"A", "B", "A1"} for z in y["probes"].values())
+        # the rule: its terms by hand from the masses (one replicate here; one walker, so it cannot hold)
+        for cell in ho.RULE_CELLS:
+            q = ins["rule"]["cells"][f"s0 {cell}"]
+            mo, ma_ = iv["cells"][f"own_{cell}"]["masses"], iv["cells"][f"stageA_{cell}"]["masses"]
+            ent = [("favorite", 0), ("disfavorite", 1), ("disfavorite", 2), ("favorite", 3)]
+            if n["fires"]:
+                bo = sum(mo[sl]["fires"][k]["B"] for sl, k in ent) / 4
+                bs_ = sum(ma_[sl]["fires"][k]["B"] for sl, k in ent) / 4
+                ao = sum(mo[sl]["fires"][k]["A"] for sl, k in ent) / 4
+                as_ = sum(ma_[sl]["fires"][k]["A"] for sl, k in ent) / 4
+                assert abs(q["gain"] - (bo - bs_)) < 1e-12 and abs(q["loss"] - (as_ - ao)) < 1e-12
+                assert q["holds"] == (q["gain"] >= q["loss"] / 2 - 1e-9)
+        assert ins["rule"]["holds"] is False
+        d3 = ins["probe_b"][0]
+        assert os.path.exists(os.path.join(sp, "own_diag_b_h1.json")) and d3["config"]["entry"] == 0
+        assert d3["config"]["target"] == "B" and d3["rule"] is None and d3["readout"] == {}
+        assert all(set(z) == {"typed_stageA"} for z in d3["probes"].values())
+        g3 = d3["probes"]["own"]["typed_stageA"]["pool_fit"]
+        assert g3["rows_fires"] + g3["rows_calm"] == 2 * pc["n"] and set(irep) == {"tables", "probe_b"}
+        # the B probe's target: on the stage A h1 with A's type added, B scores differently from A
+        assert d3["probes"]["stageA"]["typed_stageA"] != dg["probes"]["stageA"]["typed_stageA"]["pool_fit"]
+        try:
+            ho.inspect_run(os.path.join(d, "none"), "cpu", 4)
+            raise AssertionError("refused")
+        except FileNotFoundError:
+            pass
         # the reports
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
