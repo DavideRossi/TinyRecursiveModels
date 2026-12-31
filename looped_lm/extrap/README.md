@@ -8589,7 +8589,7 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
-## Hintable walker, step 6: the walker's own states (A reads from the own h₂ at 0.9995–1.0000: the draft trained as written; the gates on h₁ failed; the revised condition met)
+## Hintable walker, step 6: the walker's own states (the own cells learned in no cell on either walker; the stage A cells reproduce step 5; predictions 1 and 2 missed, 3 met, 4 not read)
 
 The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
 `hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
@@ -8979,6 +8979,78 @@ done
 # after the fetch (CPU)
 python -m looped_lm.extrap.hint_own --report checkpoints/extrap/blrO_s?_r?
 ```
+
+### Result (the own cells learned in no cell on either walker, the stage A cells reproduce step 5; predictions 1 and 2 missed, 3 met, 4 not read)
+
+Six jobs (79228–79233): blrO_s0_r0 and blrO_s1_r1 on an A100 80GB PCIe, the other four on an A100-PCIE-40GB (the device
+recorded in each run; the pool and the own record on L40S). About 51–53 minutes each, from the files' times; the median
+step 291–318 ms. Output of `hint_own --report`, as produced; the tables below are from the six result.json files.
+
+**The score trees** (identical in the three replicates of each walker): long s0 1,990 visited trees (3 invalid), the
+coin fires on 848 and not on 1,142; long s1 1,988 (10 invalid), 1,107 and 881. At H: G +0.2128 and +0.2764 (G / 2
+0.106 and 0.138); greedy: G +0.0236 and +0.0423.
+
+**The main cells at H:**
+
+| walker | head set | expected overall r0 / r1 / r2 | retries match / mismatch (range) | drop on matched r0 / r1 / r2 | learned the match | mass on A, matched: coin fires − not (r0 / r1 / r2) | clipped |
+|---|---|---|---|---|---|---|---|
+| long s0 | stageA_oracle_main_shared | 0.710 / 0.709 / 0.711 | 0.862–0.867 / 0.489–0.490 | +0.121 / +0.117 / +0.118 | 3 of 3 | +0.003 / +0.012 / −0.001 | 0.75–0.76 |
+| long s0 | stageA_oracle_main_indep | 0.726 / 0.727 / 0.727 | 0.938–0.946 / 0.484–0.487 | +0.182 / +0.185 / +0.181 | 3 of 3 | +0.008 / +0.003 / +0.001 | 0.69–0.70 |
+| long s0 | stageA_c1_main_shared | 0.683 / 0.685 / 0.682 | 0.784–0.800 / 0.473–0.475 | +0.095 / +0.096 / +0.101 | 3 of 3 | −0.013 / +0.001 / +0.005 | 0.96 |
+| long s0 | stageA_c1_main_indep | 0.697 / 0.701 / 0.698 | 0.852–0.882 / 0.464–0.471 | +0.139 / +0.155 / +0.141 | 3 of 3 | +0.003 / −0.001 / +0.008 | 0.94 |
+| long s0 | own_oracle_main_shared | 0.590 / 0.589 / 0.592 | 0.732–0.742 / 0.310–0.319 | −0.004 / −0.000 / −0.004 | 0 of 3 | −0.058 / −0.059 / −0.068 | 0.98 |
+| long s0 | own_oracle_main_indep | 0.649 / 0.646 / 0.642 | 0.708–0.722 / 0.432–0.440 | −0.033 / −0.032 / −0.034 | 3 of 3 | −0.075 / −0.065 / −0.067 | 0.94–0.95 |
+| long s0 | own_c1_main_shared | 0.557 / 0.557 / 0.556 | 0.646–0.663 / 0.284–0.293 | −0.043 / −0.041 / −0.042 | 0 of 3 | −0.045 / −0.040 / −0.049 | 0.98 |
+| long s0 | own_c1_main_indep | 0.597 / 0.552 / 0.581 | 0.631–0.643 / 0.284–0.378 | −0.056 / −0.077 / −0.060 | 0 of 3 | −0.037 / −0.030 / −0.041 | 0.97 |
+| long s1 | stageA_oracle_main_shared | 0.702 / 0.707 / 0.702 | 0.845–0.869 / 0.487–0.488 | +0.165 / +0.199 / +0.170 | 3 of 3 | +0.013 / +0.001 / +0.001 | 0.86–0.88 |
+| long s1 | stageA_oracle_main_indep | 0.722 / 0.721 / 0.724 | 0.929–0.942 / 0.481–0.485 | +0.245 / +0.239 / +0.240 | 3 of 3 | −0.004 / +0.007 / +0.010 | 0.67–0.69 |
+| long s1 | stageA_c1_main_shared | 0.677 / 0.678 / 0.678 | 0.767–0.776 / 0.475–0.477 | +0.123 / +0.123 / +0.128 | 3 of 3 | +0.001 / +0.001 / +0.011 | 0.96–0.97 |
+| long s1 | stageA_c1_main_indep | 0.702 / 0.703 / 0.703 | 0.884–0.899 / 0.464–0.470 | +0.223 / +0.219 / +0.211 | 3 of 3 | +0.018 / +0.001 / +0.011 | 0.92 |
+| long s1 | own_oracle_main_shared | 0.590 / 0.591 / 0.590 | 0.756–0.760 / 0.306–0.308 | +0.076 / +0.079 / +0.073 | 0 of 3 | −0.072 / −0.083 / −0.091 | 0.97 |
+| long s1 | own_oracle_main_indep | 0.576 / 0.572 / 0.620 | 0.673–0.684 / 0.308–0.409 | −0.013 / −0.017 / −0.011 | 1 of 3 | −0.062 / −0.054 / −0.061 | 0.89–0.90 |
+| long s1 | own_c1_main_shared | 0.551 / 0.552 / 0.552 | 0.647–0.658 / 0.281–0.285 | +0.011 / +0.015 / +0.013 | 0 of 3 | −0.058 / −0.044 / −0.063 | 0.98 |
+| long s1 | own_c1_main_indep | 0.583 / 0.586 / 0.578 | 0.621–0.631 / 0.351–0.366 | −0.016 / −0.016 / −0.017 | 0 of 3 | −0.045 / −0.039 / −0.049 | 0.97 |
+
+**The criterion** (per seed, r0 / r1 / r2; * within 0.004 of a line):
+- **Stage A cells:**
+  - oracle shared: s0 yes / yes / yes, learned; s1 yes* / yes / yes*, learned;
+  - oracle independent: learned on both walkers, 3 of 3;
+  - C1 shared: not learned on either walker, 0 of 3 (expected overall 0.677–0.685);
+  - C1 independent: s0 no* / yes* / no*, not learned (1 of 3); s1 yes* / yes* / yes*, learned.
+- **Own cells:** not learned in any cell on either walker, 0 of 3 everywhere. Expected overall 0.551–0.649, every seed
+  below the line by 0.05 or more; the drop on matched retries −0.077 to +0.079, every seed below G / 2.
+- **The controls** (own record, independent merges): 0 of 3 everywhere; expected overall 0.485–0.497 on long s0 and
+  0.472–0.494 on long s1.
+
+**The predictions:**
+1. **The pre-check: missed,** as recorded above.
+2. **Parity: missed.** The own cell fails where its stage A pair passes in five of eight cell-walker pairs: oracle shared
+   and oracle independent on both walkers, C1 independent on long s1. Parity holds only where neither learned: C1
+   shared on both walkers and C1 independent on long s0. Against step 5's verdicts (the expectation): long s0 C1
+   independent's stage A cell is not learned (step 5: learned), on margins within 0.004 in all three seeds; long s1
+   oracle shared and C1 independent are learned on margins within 0.004 (r0 and r2; all three).
+3. **The check: met.** Where the device matched step 5's (s0 r1 on the A100-PCIE-40GB, s1 r1 on the A100 80GB PCIe),
+   the four stage A cells equal step 5's bit for bit. The other four jobs ran on A100s where step 5's ran on L40S;
+   their stage A cells differ from step 5's in expected overall at H by −0.0043 to +0.0035, within ±0.0043.
+4. **The secondary read: not read** (no learned own cell).
+
+**Reported, not read:**
+- **Learned the match** (as in step 5's tables): own oracle independent on long s0 in 3 of 3, on long s1 in 1 of 3;
+  no other own cell. Every stage A cell in 3 of 3.
+- **The swap loss on matched failures** (fraction of the reference): stage A cells 0.079–0.218 (0.37–0.79); own shared
+  cells 0.026–0.095 (0.11–0.34); own independent cells −0.0014 to +0.0018 (−0.01 to 0.01).
+- **The favorite's mass on A on matched failures, coin fires / not:** stage A cells 0.50–0.92 with the difference
+  −0.013 to +0.018; own cells 0.21–0.49 where the coin fires and 0.25–0.57 where it doesn't, the difference −0.091
+  to −0.030 in every seed of every own cell: less mass on A where the coin fires.
+- **Greedy execution:** stage A cells 0.700–0.734 expected overall, the drop on matched retries +0.010 to +0.038; own
+  cells 0.559–0.673, the drop −0.162 to −0.058. Pearson's r between the favorite's mass on A on matched failures and the
+  first walk's leader share at X: stage A cells −0.046 to +0.039, own cells +0.050 to +0.139 (main cells); the
+  controls −0.047 to +0.042.
+- **The clip fraction:** own main cells 0.89–0.98; stage A cells 0.67–0.97; the controls 0.04–0.43.
+
+**The readings** (the report's, per walker and cell): where the stage A cell passes and the own fails, "the
+reconstruction carried something the own states don't make readable to the merge (the probes say what)"; elsewhere
+"parity holds (neither learned)"; the secondary read: no learned own cell.
 
 ## Open directions
 
