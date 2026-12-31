@@ -9057,7 +9057,8 @@ reconstruction carried something the own states don't make readable to the merge
 **The diagnostic** (reported, not read). One job, no training, on each run's final weights (`ckpt_latest.pt`, step
 10,000). It covers the four own main cells, with their stage A pairs beside them. Everything is on the 2,000 score
 trees' valid first walks, with the features rebuilt as in training's scoring (the four conditions, c = 2 r + a: (0, 0)
-and (1, 1) matched, (0, 1) and (1, 0) mismatched); the visited trees, unless stated otherwise.
+and (1, 1) matched, (0, 1) and (1, 0) mismatched). Items 1–3 are on the visited trees; the probes (item 4) on all the
+valid score trees, as in step 5's scoring.
 1. **The match and the retries:** whether each head set learned the match, and the expected retries per kind at H,
    recomputed from the weights. Each is reported beside result.json's value and the difference; the job may run on
    another device.
@@ -9088,6 +9089,55 @@ and step 6's scoring):
 
 ```bash
 sbatch -p "${PART:-l40s}" -J extrap_blrOinsp --time=01:30:00 slurm/extrap.sbatch hint_own --mode inspect --walker_seeds 0,1
+# after the fetch (CPU)
+python -m looped_lm.extrap.hint_own --inspected checkpoints/extrap/blrO_s?_r?
+```
+
+### An amendment: the candidate revision withdrawn, the reading to test and its rule (recorded before any diagnostic result)
+
+The text above stays as recorded. When this amendment was fixed, the diagnostic job had not run: it had been neither
+pushed nor submitted. The rule below was therefore fixed before the job ran, and the job runs with this amendment.
+
+**Withdrawn: the candidate revision** (A's type on h₂, h₁ kept untyped).
+- **The reason.** It was built on the reading that A is blurred in the own h₁. But A reads ≥ 0.9 from the own h₂, so
+  the record did contain a clean A.
+- **What the own record adds** is the walker's runner-up at each choice: B in h₁, which the stage A record never
+  carried, and A₂ in h₂ on close calls at A. Moving the type leaves B in h₁ and puts the type on the entry that
+  carries A₂.
+- **Its gate probe is no longer a gate.** It had not been computed, and it is dropped from the job.
+
+**The reading to test instead:** B, readable in the own h₁, leaks into the name projections. Mass on B changes the
+retry:
+- avoiding B sends a mismatched retry back into A;
+- favoring B sends a matched retry away from A.
+
+**The decision rule, fixed now:**
+- **Where it is measured:** the own oracle cells (shared and independent), where the coin fires, averaged over the
+  three replicates.
+- **What is compared:** each cell against its stage A pair, in the slot where B hurts, pooled over the two kinds. That
+  slot is the disfavorite on mismatched failures (conditions (0, 1) and (1, 0)) and the favorite on matched failures
+  ((0, 0) and (1, 1)); the four condition-slot entries have the same trees, so pooling is their mean.
+- **The two quantities:** the mass B gains (own − stage A) and the mass A loses (stage A − own).
+- **The rule:** if B gains at least half of what A loses, on both walkers and both merges, the reading holds and the
+  next step is a draft. Otherwise the reading fails, and it is revised before anything else.
+
+The rule reads item 2's class masses (above).
+
+**Two added measurements** (no training; in the diagnostic job, in place of the withdrawn gate probe):
+- **The head-form probe for B** at the own h₁ and at the stage A h₁, each as the head sees it: A's type added by
+  `key_entry1` with the stage A name embeddings, a row per observed type. It is scored against the stage A name
+  embeddings, B the true one among the tree's seven names. It is fit on the pool as in the diagnostic (100,000 pool
+  trees, the same fit and stop rule) and scored on the score trees, with the errors split by whether the coin fires.
+- **The mass on A₂ in both slots,** per condition, split by the coin as in item 2 and also by the own walker's
+  first-walk margin at A. The margin is the leader's share of the two most probable outputs at the iteration that
+  decodes A (iteration 2), below 0.90 or at least 0.90. It isn't stored in `own.pt`, so the job recomputes the first
+  walk on the score trees, as the record job computed it. The trees whose decodes differ from the record's are
+  counted and reported.
+
+**Command** (it replaces the one above; one job, any GPU, the device recorded; no bench):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrOinsp --time=02:00:00 slurm/extrap.sbatch hint_own --mode inspect --walker_seeds 0,1
 # after the fetch (CPU)
 python -m looped_lm.extrap.hint_own --inspected checkpoints/extrap/blrO_s?_r?
 ```
