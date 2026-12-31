@@ -8589,7 +8589,7 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
-## Hintable walker, step 6: the walker's own states (the own cells learned in no cell on either walker; the stage A cells reproduce step 5; predictions 1 and 2 missed, 3 met, 4 not read)
+## Hintable walker, step 6: the walker's own states (the own cells learned in no cell on either walker; the stage A cells reproduce step 5; predictions 1 and 2 missed, 3 met, 4 not read; the diagnostic's rule fails: B gains 0.22–0.48 of what A loses)
 
 The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
 `hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
@@ -9141,6 +9141,532 @@ sbatch -p "${PART:-l40s}" -J extrap_blrOinsp --time=02:00:00 slurm/extrap.sbatch
 # after the fetch (CPU)
 python -m looped_lm.extrap.hint_own --inspected checkpoints/extrap/blrO_s?_r?
 ```
+
+### Result of the diagnostic (the amendment's rule fails on both walkers and both merges: the reading is revised before anything else)
+
+One job on an A100-PCIE-40GB (job 79253), about 4 minutes. The probe for B took 1.1 minutes per walker, and each run's
+diagnostic 0.2–0.3 minutes. The amendment was committed before the job ran (above).
+- **Recomputed scores:** the retries recomputed from the weights equal result.json's exactly in every cell. That
+  includes the two runs trained on an A100 80GB PCIe.
+- **The first walk:** recomputed on the score trees, it decodes exactly as the record does in every run, 0 trees
+  differing.
+
+Output of `hint_own --inspected`, as produced. The class masses and the A₂ masses are in collapsed blocks, 64 rows per
+walker each.
+
+**1. The match and the retries per kind at H** (per replicate r0 / r1 / r2; the largest difference from result.json beside):
+| walker | head set | learned the match | retries matched | retries mismatched | max abs difference from result.json |
+|---|---|---|---|---|---|
+| long s0 | own_oracle_main_shared | no / no / no | 0.742 / 0.732 / 0.735 | 0.310 / 0.313 / 0.319 | 0.00e+00 |
+| long s0 | stageA_oracle_main_shared | yes / yes / yes | 0.862 / 0.862 / 0.867 | 0.490 / 0.489 / 0.490 | 0.00e+00 |
+| long s0 | own_oracle_main_indep | yes / yes / yes | 0.722 / 0.708 / 0.708 | 0.439 / 0.440 / 0.432 | 0.00e+00 |
+| long s0 | stageA_oracle_main_indep | yes / yes / yes | 0.938 / 0.946 / 0.939 | 0.484 / 0.484 / 0.487 | 0.00e+00 |
+| long s0 | own_c1_main_shared | no / no / no | 0.646 / 0.663 / 0.647 | 0.293 / 0.284 / 0.289 | 0.00e+00 |
+| long s0 | stageA_c1_main_shared | yes / yes / yes | 0.785 / 0.800 / 0.784 | 0.475 / 0.473 / 0.475 | 0.00e+00 |
+| long s0 | own_c1_main_indep | no / no / no | 0.634 / 0.643 / 0.631 | 0.378 / 0.284 / 0.349 | 0.00e+00 |
+| long s0 | stageA_c1_main_indep | yes / yes / yes | 0.857 / 0.882 / 0.852 | 0.468 / 0.464 / 0.471 | 0.00e+00 |
+| long s1 | own_oracle_main_shared | no / no / no | 0.760 / 0.759 / 0.756 | 0.306 / 0.308 / 0.307 | 0.00e+00 |
+| long s1 | stageA_oracle_main_shared | yes / yes / yes | 0.845 / 0.869 / 0.848 | 0.488 / 0.487 / 0.488 | 0.00e+00 |
+| long s1 | own_oracle_main_indep | no / no / yes | 0.681 / 0.684 / 0.673 | 0.316 / 0.308 / 0.409 | 0.00e+00 |
+| long s1 | stageA_oracle_main_indep | yes / yes / yes | 0.942 / 0.929 / 0.940 | 0.481 / 0.485 / 0.485 | 0.00e+00 |
+| long s1 | own_c1_main_shared | no / no / no | 0.647 / 0.658 / 0.653 | 0.285 / 0.281 / 0.282 | 0.00e+00 |
+| long s1 | stageA_c1_main_shared | yes / yes / yes | 0.767 / 0.776 / 0.774 | 0.477 / 0.475 / 0.476 | 0.00e+00 |
+| long s1 | own_c1_main_indep | no / no / no | 0.631 / 0.621 / 0.621 | 0.357 / 0.366 / 0.351 | 0.00e+00 |
+| long s1 | stageA_c1_main_indep | yes / yes / yes | 0.884 / 0.899 / 0.888 | 0.469 / 0.464 / 0.470 | 0.00e+00 |
+
+**2. The class masses** (each slot's mean mass per condition (r, a): empty / A / B / A1 / A2 / rest; where the coin fires under (empty, A1) at H, and where it doesn't; the mean of the three replicates):
+
+<details><summary>The class masses, all main cells (128 rows)</summary>
+
+long s0 (visited trees: coin fires 848, not 1142):
+| head set | slot | condition | coin fires: empty / A / B / A1 / A2 / rest | coin doesn't fire: empty / A / B / A1 / A2 / rest |
+|---|---|---|---|---|---|
+| own_oracle_main_shared | favorite | (0, 0) matched | 0.536 / 0.317 / 0.136 / 0.010 / 0.001 / 0.001 | 0.531 / 0.376 / 0.083 / 0.008 / 0.001 / 0.001 |
+| own_oracle_main_shared | favorite | (0, 1) mismatched | 0.480 / 0.286 / 0.228 / 0.004 / 0.001 / 0.000 | 0.486 / 0.357 / 0.148 / 0.008 / 0.001 / 0.001 |
+| own_oracle_main_shared | favorite | (1, 0) mismatched | 0.468 / 0.294 / 0.229 / 0.007 / 0.001 / 0.000 | 0.491 / 0.357 / 0.147 / 0.004 / 0.001 / 0.001 |
+| own_oracle_main_shared | favorite | (1, 1) matched | 0.537 / 0.319 / 0.134 / 0.009 / 0.001 / 0.001 | 0.525 / 0.383 / 0.079 / 0.010 / 0.001 / 0.001 |
+| own_oracle_main_shared | disfavorite | (0, 0) matched | 0.049 / 0.004 / 0.001 / 0.939 / 0.008 / 0.000 | 0.040 / 0.007 / 0.000 / 0.945 / 0.008 / 0.000 |
+| own_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.365 / 0.403 / 0.194 / 0.038 / 0.000 / 0.000 | 0.268 / 0.629 / 0.055 / 0.048 / 0.001 / 0.000 |
+| own_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.373 / 0.392 / 0.195 / 0.039 / 0.001 / 0.000 | 0.280 / 0.620 / 0.054 / 0.044 / 0.001 / 0.001 |
+| own_oracle_main_shared | disfavorite | (1, 1) matched | 0.048 / 0.003 / 0.001 / 0.939 / 0.009 / 0.000 | 0.044 / 0.007 / 0.000 / 0.940 / 0.009 / 0.000 |
+| stageA_oracle_main_shared | favorite | (0, 0) matched | 0.374 / 0.593 / 0.000 / 0.032 / 0.000 / 0.000 | 0.368 / 0.592 / 0.000 / 0.039 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | favorite | (0, 1) mismatched | 0.955 / 0.040 / 0.000 / 0.003 / 0.000 / 0.001 | 0.958 / 0.036 / 0.001 / 0.003 / 0.001 / 0.001 |
+| stageA_oracle_main_shared | favorite | (1, 0) mismatched | 0.957 / 0.038 / 0.000 / 0.003 / 0.001 / 0.001 | 0.956 / 0.039 / 0.001 / 0.003 / 0.000 / 0.001 |
+| stageA_oracle_main_shared | favorite | (1, 1) matched | 0.369 / 0.599 / 0.000 / 0.031 / 0.000 / 0.000 | 0.366 / 0.591 / 0.000 / 0.042 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (0, 0) matched | 0.040 / 0.009 / 0.000 / 0.936 / 0.015 / 0.000 | 0.030 / 0.008 / 0.000 / 0.953 / 0.009 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.009 / 0.987 / 0.000 / 0.004 / 0.000 / 0.000 | 0.009 / 0.985 / 0.000 / 0.006 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.012 / 0.984 / 0.000 / 0.004 / 0.000 / 0.000 | 0.009 / 0.988 / 0.000 / 0.003 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 1) matched | 0.035 / 0.009 / 0.000 / 0.943 / 0.013 / 0.000 | 0.029 / 0.008 / 0.000 / 0.955 / 0.008 / 0.000 |
+| own_oracle_main_indep | favorite | (0, 0) matched | 0.623 / 0.213 / 0.158 / 0.005 / 0.001 / 0.001 | 0.618 / 0.281 / 0.094 / 0.005 / 0.001 / 0.001 |
+| own_oracle_main_indep | favorite | (0, 1) mismatched | 0.634 / 0.205 / 0.152 / 0.007 / 0.001 / 0.001 | 0.626 / 0.271 / 0.089 / 0.011 / 0.002 / 0.001 |
+| own_oracle_main_indep | favorite | (1, 0) mismatched | 0.630 / 0.206 / 0.153 / 0.009 / 0.001 / 0.001 | 0.627 / 0.267 / 0.090 / 0.013 / 0.001 / 0.001 |
+| own_oracle_main_indep | favorite | (1, 1) matched | 0.626 / 0.212 / 0.157 / 0.003 / 0.000 / 0.001 | 0.620 / 0.283 / 0.092 / 0.004 / 0.001 / 0.001 |
+| own_oracle_main_indep | disfavorite | (0, 0) matched | 0.026 / 0.013 / 0.000 / 0.955 / 0.006 / 0.000 | 0.022 / 0.021 / 0.000 / 0.950 / 0.007 / 0.000 |
+| own_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.107 / 0.818 / 0.027 / 0.047 / 0.000 / 0.000 | 0.061 / 0.880 / 0.004 / 0.054 / 0.001 / 0.000 |
+| own_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.118 / 0.794 / 0.029 / 0.058 / 0.001 / 0.000 | 0.069 / 0.868 / 0.007 / 0.056 / 0.000 / 0.000 |
+| own_oracle_main_indep | disfavorite | (1, 1) matched | 0.026 / 0.013 / 0.000 / 0.955 / 0.005 / 0.000 | 0.024 / 0.021 / 0.000 / 0.948 / 0.007 / 0.000 |
+| stageA_oracle_main_indep | favorite | (0, 0) matched | 0.110 / 0.890 / 0.000 / 0.000 / 0.000 / 0.000 | 0.114 / 0.886 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (0, 1) mismatched | 0.720 / 0.278 / 0.000 / 0.000 / 0.001 / 0.001 | 0.730 / 0.268 / 0.000 / 0.000 / 0.000 / 0.001 |
+| stageA_oracle_main_indep | favorite | (1, 0) mismatched | 0.722 / 0.276 / 0.000 / 0.000 / 0.001 / 0.001 | 0.745 / 0.254 / 0.000 / 0.000 / 0.000 / 0.001 |
+| stageA_oracle_main_indep | favorite | (1, 1) matched | 0.108 / 0.892 / 0.000 / 0.000 / 0.000 / 0.000 | 0.111 / 0.889 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (0, 0) matched | 0.019 / 0.003 / 0.000 / 0.962 / 0.016 / 0.000 | 0.019 / 0.002 / 0.000 / 0.969 / 0.011 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.013 / 0.981 / 0.000 / 0.006 / 0.000 / 0.000 | 0.012 / 0.983 / 0.000 / 0.005 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.018 / 0.977 / 0.000 / 0.005 / 0.000 / 0.000 | 0.014 / 0.979 / 0.000 / 0.007 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 1) matched | 0.019 / 0.003 / 0.000 / 0.961 / 0.017 / 0.000 | 0.018 / 0.003 / 0.000 / 0.968 / 0.011 / 0.000 |
+| own_c1_main_shared | favorite | (0, 0) matched | 0.567 / 0.248 / 0.177 / 0.006 / 0.001 / 0.001 | 0.583 / 0.289 / 0.121 / 0.005 / 0.001 / 0.001 |
+| own_c1_main_shared | favorite | (0, 1) mismatched | 0.510 / 0.249 / 0.232 / 0.007 / 0.002 / 0.000 | 0.531 / 0.305 / 0.154 / 0.008 / 0.002 / 0.001 |
+| own_c1_main_shared | favorite | (1, 0) mismatched | 0.499 / 0.261 / 0.232 / 0.006 / 0.001 / 0.000 | 0.528 / 0.306 / 0.159 / 0.005 / 0.001 / 0.001 |
+| own_c1_main_shared | favorite | (1, 1) matched | 0.573 / 0.241 / 0.177 / 0.008 / 0.001 / 0.001 | 0.588 / 0.289 / 0.114 / 0.007 / 0.001 / 0.001 |
+| own_c1_main_shared | disfavorite | (0, 0) matched | 0.087 / 0.013 / 0.005 / 0.881 / 0.014 / 0.000 | 0.077 / 0.019 / 0.002 / 0.888 / 0.013 / 0.000 |
+| own_c1_main_shared | disfavorite | (0, 1) mismatched | 0.370 / 0.341 / 0.178 / 0.109 / 0.002 / 0.000 | 0.283 / 0.533 / 0.052 / 0.129 / 0.003 / 0.000 |
+| own_c1_main_shared | disfavorite | (1, 0) mismatched | 0.366 / 0.332 / 0.173 / 0.125 / 0.003 / 0.000 | 0.282 / 0.532 / 0.051 / 0.132 / 0.003 / 0.001 |
+| own_c1_main_shared | disfavorite | (1, 1) matched | 0.091 / 0.013 / 0.005 / 0.877 / 0.014 / 0.000 | 0.076 / 0.021 / 0.001 / 0.885 / 0.017 / 0.000 |
+| stageA_c1_main_shared | favorite | (0, 0) matched | 0.431 / 0.518 / 0.000 / 0.050 / 0.000 / 0.000 | 0.419 / 0.527 / 0.000 / 0.053 / 0.001 / 0.000 |
+| stageA_c1_main_shared | favorite | (0, 1) mismatched | 0.908 / 0.081 / 0.000 / 0.008 / 0.001 / 0.001 | 0.913 / 0.076 / 0.000 / 0.009 / 0.001 / 0.001 |
+| stageA_c1_main_shared | favorite | (1, 0) mismatched | 0.908 / 0.082 / 0.000 / 0.008 / 0.001 / 0.001 | 0.914 / 0.075 / 0.000 / 0.009 / 0.001 / 0.001 |
+| stageA_c1_main_shared | favorite | (1, 1) matched | 0.424 / 0.530 / 0.000 / 0.046 / 0.000 / 0.000 | 0.418 / 0.525 / 0.000 / 0.056 / 0.000 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (0, 0) matched | 0.070 / 0.039 / 0.000 / 0.879 / 0.012 / 0.000 | 0.065 / 0.041 / 0.000 / 0.885 / 0.010 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (0, 1) mismatched | 0.024 / 0.949 / 0.000 / 0.026 / 0.000 / 0.000 | 0.021 / 0.953 / 0.000 / 0.025 / 0.000 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 0) mismatched | 0.027 / 0.940 / 0.000 / 0.032 / 0.000 / 0.000 | 0.021 / 0.954 / 0.000 / 0.025 / 0.000 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 1) matched | 0.067 / 0.040 / 0.000 / 0.881 / 0.011 / 0.000 | 0.063 / 0.045 / 0.000 / 0.883 / 0.008 / 0.000 |
+| own_c1_main_indep | favorite | (0, 0) matched | 0.566 / 0.227 / 0.200 / 0.006 / 0.001 / 0.001 | 0.592 / 0.254 / 0.143 / 0.008 / 0.003 / 0.001 |
+| own_c1_main_indep | favorite | (0, 1) mismatched | 0.574 / 0.212 / 0.204 / 0.007 / 0.002 / 0.001 | 0.588 / 0.254 / 0.143 / 0.011 / 0.003 / 0.001 |
+| own_c1_main_indep | favorite | (1, 0) mismatched | 0.569 / 0.222 / 0.197 / 0.009 / 0.001 / 0.001 | 0.596 / 0.248 / 0.142 / 0.010 / 0.003 / 0.001 |
+| own_c1_main_indep | favorite | (1, 1) matched | 0.571 / 0.214 / 0.207 / 0.007 / 0.002 / 0.001 | 0.584 / 0.259 / 0.147 / 0.008 / 0.002 / 0.001 |
+| own_c1_main_indep | disfavorite | (0, 0) matched | 0.057 / 0.037 / 0.002 / 0.889 / 0.015 / 0.000 | 0.051 / 0.042 / 0.001 / 0.894 / 0.012 / 0.000 |
+| own_c1_main_indep | disfavorite | (0, 1) mismatched | 0.293 / 0.491 / 0.079 / 0.134 / 0.002 / 0.000 | 0.209 / 0.616 / 0.025 / 0.147 / 0.003 / 0.000 |
+| own_c1_main_indep | disfavorite | (1, 0) mismatched | 0.289 / 0.483 / 0.077 / 0.149 / 0.002 / 0.000 | 0.207 / 0.619 / 0.025 / 0.146 / 0.003 / 0.000 |
+| own_c1_main_indep | disfavorite | (1, 1) matched | 0.055 / 0.033 / 0.001 / 0.897 / 0.013 / 0.000 | 0.055 / 0.042 / 0.001 / 0.890 / 0.012 / 0.000 |
+| stageA_c1_main_indep | favorite | (0, 0) matched | 0.262 / 0.736 / 0.000 / 0.000 / 0.000 / 0.000 | 0.265 / 0.734 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_c1_main_indep | favorite | (0, 1) mismatched | 0.717 / 0.280 / 0.000 / 0.001 / 0.001 / 0.001 | 0.714 / 0.284 / 0.000 / 0.001 / 0.000 / 0.001 |
+| stageA_c1_main_indep | favorite | (1, 0) mismatched | 0.715 / 0.282 / 0.000 / 0.001 / 0.001 / 0.001 | 0.721 / 0.276 / 0.000 / 0.001 / 0.000 / 0.001 |
+| stageA_c1_main_indep | favorite | (1, 1) matched | 0.259 / 0.739 / 0.000 / 0.001 / 0.000 / 0.000 | 0.264 / 0.735 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (0, 0) matched | 0.041 / 0.023 / 0.000 / 0.921 / 0.016 / 0.000 | 0.042 / 0.032 / 0.000 / 0.914 / 0.012 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (0, 1) mismatched | 0.035 / 0.938 / 0.000 / 0.027 / 0.000 / 0.000 | 0.035 / 0.941 / 0.000 / 0.023 / 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 0) mismatched | 0.041 / 0.931 / 0.000 / 0.028 / 0.000 / 0.000 | 0.034 / 0.943 / 0.000 / 0.023 / 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 1) matched | 0.043 / 0.025 / 0.000 / 0.916 / 0.017 / 0.000 | 0.044 / 0.028 / 0.000 / 0.916 / 0.012 / 0.000 |
+Largest range across the replicates: 0.307
+
+long s1 (visited trees: coin fires 1107, not 881):
+| head set | slot | condition | coin fires: empty / A / B / A1 / A2 / rest | coin doesn't fire: empty / A / B / A1 / A2 / rest |
+|---|---|---|---|---|---|
+| own_oracle_main_shared | favorite | (0, 0) matched | 0.405 / 0.478 / 0.114 / 0.003 / 0.000 / 0.000 | 0.387 / 0.559 / 0.052 / 0.002 / 0.000 / 0.000 |
+| own_oracle_main_shared | favorite | (0, 1) mismatched | 0.663 / 0.189 / 0.143 / 0.004 / 0.001 / 0.001 | 0.692 / 0.214 / 0.092 / 0.002 / 0.001 / 0.001 |
+| own_oracle_main_shared | favorite | (1, 0) mismatched | 0.671 / 0.192 / 0.133 / 0.002 / 0.000 / 0.001 | 0.689 / 0.222 / 0.087 / 0.001 / 0.000 / 0.001 |
+| own_oracle_main_shared | favorite | (1, 1) matched | 0.408 / 0.474 / 0.115 / 0.003 / 0.001 / 0.000 | 0.382 / 0.557 / 0.058 / 0.002 / 0.000 / 0.000 |
+| own_oracle_main_shared | disfavorite | (0, 0) matched | 0.036 / 0.003 / 0.002 / 0.946 / 0.013 / 0.000 | 0.035 / 0.004 / 0.000 / 0.951 / 0.010 / 0.000 |
+| own_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.279 / 0.456 / 0.236 / 0.028 / 0.001 / 0.000 | 0.224 / 0.679 / 0.072 / 0.025 / 0.000 / 0.000 |
+| own_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.273 / 0.471 / 0.235 / 0.020 / 0.001 / 0.000 | 0.231 / 0.679 / 0.070 / 0.019 / 0.000 / 0.000 |
+| own_oracle_main_shared | disfavorite | (1, 1) matched | 0.035 / 0.005 / 0.002 / 0.946 / 0.012 / 0.000 | 0.036 / 0.005 / 0.001 / 0.951 / 0.008 / 0.000 |
+| stageA_oracle_main_shared | favorite | (0, 0) matched | 0.293 / 0.687 / 0.000 / 0.020 / 0.000 / 0.000 | 0.295 / 0.686 / 0.000 / 0.018 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | favorite | (0, 1) mismatched | 0.973 / 0.023 / 0.001 / 0.002 / 0.001 / 0.001 | 0.975 / 0.021 / 0.001 / 0.002 / 0.001 / 0.001 |
+| stageA_oracle_main_shared | favorite | (1, 0) mismatched | 0.976 / 0.021 / 0.001 / 0.002 / 0.001 / 0.001 | 0.976 / 0.021 / 0.001 / 0.002 / 0.001 / 0.001 |
+| stageA_oracle_main_shared | favorite | (1, 1) matched | 0.291 / 0.688 / 0.000 / 0.021 / 0.000 / 0.000 | 0.300 / 0.679 / 0.000 / 0.020 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (0, 0) matched | 0.032 / 0.011 / 0.000 / 0.944 / 0.013 / 0.000 | 0.036 / 0.012 / 0.000 / 0.938 / 0.014 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.012 / 0.985 / 0.000 / 0.003 / 0.000 / 0.000 | 0.011 / 0.987 / 0.000 / 0.002 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.012 / 0.986 / 0.000 / 0.002 / 0.000 / 0.000 | 0.010 / 0.987 / 0.000 / 0.002 / 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 1) matched | 0.034 / 0.010 / 0.000 / 0.940 / 0.015 / 0.000 | 0.037 / 0.009 / 0.000 / 0.939 / 0.014 / 0.000 |
+| own_oracle_main_indep | favorite | (0, 0) matched | 0.565 / 0.254 / 0.178 / 0.002 / 0.001 / 0.001 | 0.590 / 0.311 / 0.097 / 0.001 / 0.000 / 0.001 |
+| own_oracle_main_indep | favorite | (0, 1) mismatched | 0.584 / 0.234 / 0.176 / 0.005 / 0.001 / 0.000 | 0.607 / 0.286 / 0.100 / 0.005 / 0.001 / 0.001 |
+| own_oracle_main_indep | favorite | (1, 0) mismatched | 0.581 / 0.242 / 0.173 / 0.003 / 0.001 / 0.001 | 0.612 / 0.289 / 0.095 / 0.003 / 0.001 / 0.001 |
+| own_oracle_main_indep | favorite | (1, 1) matched | 0.567 / 0.247 / 0.183 / 0.002 / 0.001 / 0.000 | 0.590 / 0.308 / 0.101 / 0.001 / 0.000 / 0.001 |
+| own_oracle_main_indep | disfavorite | (0, 0) matched | 0.020 / 0.009 / 0.001 / 0.960 / 0.010 / 0.000 | 0.021 / 0.004 / 0.000 / 0.965 / 0.009 / 0.000 |
+| own_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.239 / 0.565 / 0.141 / 0.053 / 0.002 / 0.000 | 0.177 / 0.730 / 0.040 / 0.052 / 0.001 / 0.000 |
+| own_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.232 / 0.578 / 0.141 / 0.048 / 0.001 / 0.000 | 0.190 / 0.732 / 0.037 / 0.041 / 0.000 / 0.000 |
+| own_oracle_main_indep | disfavorite | (1, 1) matched | 0.022 / 0.005 / 0.001 / 0.962 / 0.010 / 0.000 | 0.023 / 0.008 / 0.000 / 0.963 / 0.007 / 0.000 |
+| stageA_oracle_main_indep | favorite | (0, 0) matched | 0.099 / 0.901 / 0.000 / 0.000 / 0.000 / 0.000 | 0.103 / 0.896 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (0, 1) mismatched | 0.906 / 0.091 / 0.000 / 0.001 / 0.001 / 0.001 | 0.910 / 0.088 / 0.000 / 0.000 / 0.000 / 0.001 |
+| stageA_oracle_main_indep | favorite | (1, 0) mismatched | 0.902 / 0.095 / 0.001 / 0.000 / 0.001 / 0.001 | 0.912 / 0.086 / 0.001 / 0.000 / 0.000 / 0.001 |
+| stageA_oracle_main_indep | favorite | (1, 1) matched | 0.099 / 0.901 / 0.000 / 0.000 / 0.000 / 0.000 | 0.104 / 0.896 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (0, 0) matched | 0.019 / 0.004 / 0.000 / 0.967 / 0.010 / 0.000 | 0.019 / 0.004 / 0.000 / 0.966 / 0.011 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.012 / 0.983 / 0.000 / 0.005 / 0.000 / 0.000 | 0.011 / 0.983 / 0.000 / 0.006 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.011 / 0.986 / 0.000 / 0.002 / 0.000 / 0.000 | 0.011 / 0.985 / 0.000 / 0.005 / 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 1) matched | 0.021 / 0.003 / 0.000 / 0.965 / 0.011 / 0.000 | 0.018 / 0.003 / 0.000 / 0.969 / 0.010 / 0.000 |
+| own_c1_main_shared | favorite | (0, 0) matched | 0.517 / 0.323 / 0.155 / 0.003 / 0.001 / 0.001 | 0.534 / 0.378 / 0.084 / 0.002 / 0.001 / 0.001 |
+| own_c1_main_shared | favorite | (0, 1) mismatched | 0.605 / 0.217 / 0.173 / 0.003 / 0.001 / 0.001 | 0.633 / 0.251 / 0.110 / 0.004 / 0.001 / 0.001 |
+| own_c1_main_shared | favorite | (1, 0) mismatched | 0.605 / 0.223 / 0.167 / 0.004 / 0.001 / 0.001 | 0.636 / 0.253 / 0.107 / 0.003 / 0.001 / 0.001 |
+| own_c1_main_shared | favorite | (1, 1) matched | 0.521 / 0.314 / 0.161 / 0.003 / 0.001 / 0.000 | 0.535 / 0.369 / 0.092 / 0.003 / 0.000 / 0.001 |
+| own_c1_main_shared | disfavorite | (0, 0) matched | 0.076 / 0.015 / 0.009 / 0.883 / 0.016 / 0.000 | 0.073 / 0.016 / 0.002 / 0.893 / 0.016 / 0.000 |
+| own_c1_main_shared | disfavorite | (0, 1) mismatched | 0.283 / 0.398 / 0.210 / 0.106 / 0.002 / 0.000 | 0.234 / 0.576 / 0.068 / 0.120 / 0.002 / 0.000 |
+| own_c1_main_shared | disfavorite | (1, 0) mismatched | 0.288 / 0.401 / 0.208 / 0.099 / 0.004 / 0.000 | 0.243 / 0.588 / 0.064 / 0.103 / 0.002 / 0.000 |
+| own_c1_main_shared | disfavorite | (1, 1) matched | 0.079 / 0.014 / 0.007 / 0.882 / 0.017 / 0.000 | 0.071 / 0.020 / 0.004 / 0.893 / 0.012 / 0.000 |
+| stageA_c1_main_shared | favorite | (0, 0) matched | 0.451 / 0.510 / 0.000 / 0.038 / 0.000 / 0.000 | 0.467 / 0.501 / 0.000 / 0.031 / 0.000 / 0.001 |
+| stageA_c1_main_shared | favorite | (0, 1) mismatched | 0.952 / 0.042 / 0.000 / 0.005 / 0.000 / 0.001 | 0.956 / 0.038 / 0.001 / 0.004 / 0.000 / 0.001 |
+| stageA_c1_main_shared | favorite | (1, 0) mismatched | 0.952 / 0.042 / 0.000 / 0.005 / 0.000 / 0.001 | 0.957 / 0.037 / 0.000 / 0.004 / 0.000 / 0.001 |
+| stageA_c1_main_shared | favorite | (1, 1) matched | 0.454 / 0.508 / 0.000 / 0.037 / 0.000 / 0.000 | 0.459 / 0.509 / 0.000 / 0.031 / 0.000 / 0.001 |
+| stageA_c1_main_shared | disfavorite | (0, 0) matched | 0.056 / 0.034 / 0.000 / 0.897 / 0.013 / 0.000 | 0.057 / 0.029 / 0.000 / 0.901 / 0.013 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (0, 1) mismatched | 0.024 / 0.956 / 0.000 / 0.019 / 0.001 / 0.000 | 0.023 / 0.959 / 0.000 / 0.017 / 0.001 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 0) mismatched | 0.023 / 0.954 / 0.000 / 0.022 / 0.000 / 0.000 | 0.019 / 0.964 / 0.000 / 0.015 / 0.001 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 1) matched | 0.055 / 0.032 / 0.000 / 0.901 / 0.012 / 0.000 | 0.058 / 0.030 / 0.000 / 0.900 / 0.011 / 0.000 |
+| own_c1_main_indep | favorite | (0, 0) matched | 0.580 / 0.238 / 0.176 / 0.003 / 0.001 / 0.001 | 0.613 / 0.280 / 0.101 / 0.005 / 0.001 / 0.001 |
+| own_c1_main_indep | favorite | (0, 1) mismatched | 0.595 / 0.222 / 0.174 / 0.007 / 0.002 / 0.000 | 0.627 / 0.262 / 0.104 / 0.006 / 0.001 / 0.001 |
+| own_c1_main_indep | favorite | (1, 0) mismatched | 0.594 / 0.229 / 0.171 / 0.004 / 0.002 / 0.001 | 0.627 / 0.264 / 0.099 / 0.008 / 0.001 / 0.001 |
+| own_c1_main_indep | favorite | (1, 1) matched | 0.582 / 0.232 / 0.180 / 0.004 / 0.001 / 0.001 | 0.610 / 0.279 / 0.106 / 0.003 / 0.001 / 0.001 |
+| own_c1_main_indep | disfavorite | (0, 0) matched | 0.057 / 0.051 / 0.002 / 0.885 / 0.006 / 0.000 | 0.057 / 0.045 / 0.001 / 0.891 / 0.006 / 0.000 |
+| own_c1_main_indep | disfavorite | (0, 1) mismatched | 0.180 / 0.609 / 0.073 / 0.137 / 0.001 / 0.000 | 0.139 / 0.705 / 0.023 / 0.132 / 0.001 / 0.000 |
+| own_c1_main_indep | disfavorite | (1, 0) mismatched | 0.181 / 0.614 / 0.071 / 0.131 / 0.002 / 0.000 | 0.144 / 0.717 / 0.022 / 0.117 / 0.001 / 0.000 |
+| own_c1_main_indep | disfavorite | (1, 1) matched | 0.058 / 0.042 / 0.002 / 0.891 / 0.006 / 0.000 | 0.058 / 0.044 / 0.000 / 0.893 / 0.005 / 0.000 |
+| stageA_c1_main_indep | favorite | (0, 0) matched | 0.163 / 0.836 / 0.000 / 0.000 / 0.000 / 0.000 | 0.174 / 0.826 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_c1_main_indep | favorite | (0, 1) mismatched | 0.916 / 0.082 / 0.000 / 0.000 / 0.001 / 0.001 | 0.921 / 0.077 / 0.000 / 0.000 / 0.000 / 0.001 |
+| stageA_c1_main_indep | favorite | (1, 0) mismatched | 0.912 / 0.086 / 0.001 / 0.000 / 0.001 / 0.001 | 0.915 / 0.082 / 0.000 / 0.000 / 0.000 / 0.001 |
+| stageA_c1_main_indep | favorite | (1, 1) matched | 0.163 / 0.836 / 0.000 / 0.000 / 0.000 / 0.000 | 0.172 / 0.827 / 0.000 / 0.000 / 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (0, 0) matched | 0.035 / 0.020 / 0.000 / 0.933 / 0.012 / 0.000 | 0.033 / 0.020 / 0.000 / 0.938 / 0.009 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (0, 1) mismatched | 0.033 / 0.942 / 0.000 / 0.024 / 0.000 / 0.000 | 0.030 / 0.940 / 0.000 / 0.029 / 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 0) mismatched | 0.032 / 0.938 / 0.000 / 0.030 / 0.000 / 0.000 | 0.030 / 0.944 / 0.000 / 0.025 / 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 1) matched | 0.035 / 0.019 / 0.000 / 0.935 / 0.012 / 0.000 | 0.037 / 0.020 / 0.000 / 0.934 / 0.009 / 0.000 |
+Largest range across the replicates: 0.319
+
+</details>
+
+**3. The attention per entry** (null / h1 / h2 / h3 / outcome, matched and mismatched conditions; per merge copy, the heads by role; the mean of the three replicates), **with A at S1 in the head's own output** (f1 for head 0, f2 for head 1: matched / mismatched):
+| walker | head set | copy | head | which head, r0 / r1 / r2 | attention, matched | attention, mismatched | A at S1 (own output): matched / mismatched |
+|---|---|---|---|---|---|---|---|
+| long s0 | own_oracle_main_shared | shared | on h1 | 1 / 1 / 0 | 0.000 / 0.995 / 0.003 / 0.002 / 0.000 | 0.001 / 0.992 / 0.004 / 0.003 / 0.000 | 0.688 / 0.685 |
+| long s0 | own_oracle_main_shared | shared | other | 0 / 0 / 1 | 0.000 / 0.025 / 0.475 / 0.488 / 0.012 | 0.000 / 0.891 / 0.054 / 0.054 / 0.001 | 0.704 / 0.638 |
+| long s0 | stageA_oracle_main_shared | shared | on h1 | 1 / 0 / 1 | 0.907 / 0.005 / 0.003 / 0.005 / 0.080 | 0.075 / 0.917 / 0.000 / 0.000 / 0.007 | 0.469 / 0.999 |
+| long s0 | stageA_oracle_main_shared | shared | other | 0 / 1 / 0 | 0.078 / 0.159 / 0.320 / 0.296 / 0.146 | 0.076 / 0.189 / 0.309 / 0.285 / 0.141 | 0.831 / 0.843 |
+| long s0 | own_oracle_main_indep | favorite | on h1 | 0 / 0 / 1 | 0.001 / 0.989 / 0.006 / 0.004 / 0.001 | 0.004 / 0.971 / 0.013 / 0.009 / 0.003 | 0.677 / 0.672 |
+| long s0 | own_oracle_main_indep | favorite | other | 1 / 1 / 0 | 0.028 / 0.962 / 0.005 / 0.003 / 0.002 | 0.051 / 0.931 / 0.008 / 0.005 / 0.004 | 0.680 / 0.661 |
+| long s0 | own_oracle_main_indep | disfavorite | on h1 | 1 / 1 / 1 | 0.001 / 0.027 / 0.396 / 0.567 / 0.009 | 0.000 / 0.910 / 0.035 / 0.054 / 0.000 | 0.569 / 0.634 |
+| long s0 | own_oracle_main_indep | disfavorite | other | 0 / 0 / 0 | 0.000 / 0.015 / 0.821 / 0.162 / 0.002 | 0.000 / 0.025 / 0.813 / 0.160 / 0.002 | 0.896 / 0.889 |
+| long s0 | stageA_oracle_main_indep | favorite | on h1 | 0 / 1 / 1 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 |
+| long s0 | stageA_oracle_main_indep | favorite | other | 1 / 0 / 0 | 0.000 / 0.004 / 0.796 / 0.200 / 0.000 | 0.000 / 0.004 / 0.796 / 0.200 / 0.000 | 0.798 / 0.798 |
+| long s0 | stageA_oracle_main_indep | disfavorite | on h1 | 1 / 0 / 1 | 0.892 / 0.006 / 0.009 / 0.013 / 0.079 | 0.046 / 0.948 / 0.001 / 0.001 / 0.004 | 0.353 / 0.999 |
+| long s0 | stageA_oracle_main_indep | disfavorite | other | 0 / 1 / 0 | 0.046 / 0.009 / 0.213 / 0.599 / 0.132 | 0.045 / 0.024 / 0.210 / 0.592 / 0.129 | 0.260 / 0.245 |
+| long s0 | own_c1_main_shared | shared | on h1 | 1 / 1 / 0 | 0.000 / 0.994 / 0.004 / 0.002 / 0.000 | 0.000 / 0.991 / 0.006 / 0.003 / 0.000 | 0.684 / 0.685 |
+| long s0 | own_c1_main_shared | shared | other | 0 / 0 / 1 | 0.000 / 0.035 / 0.447 / 0.516 / 0.003 | 0.000 / 0.805 / 0.092 / 0.103 / 0.000 | 0.592 / 0.558 |
+| long s0 | stageA_c1_main_shared | shared | on h1 | 1 / 0 / 1 | 0.954 / 0.018 / 0.005 / 0.007 / 0.016 | 0.065 / 0.933 / 0.000 / 0.001 / 0.001 | 0.361 / 0.989 |
+| long s0 | stageA_c1_main_shared | shared | other | 0 / 1 / 0 | 0.087 / 0.183 / 0.329 / 0.314 / 0.087 | 0.085 / 0.203 / 0.321 / 0.306 / 0.085 | 0.828 / 0.836 |
+| long s0 | own_c1_main_indep | favorite | on h1 | 1 / 0 / 1 | 0.005 / 0.983 / 0.008 / 0.004 / 0.000 | 0.007 / 0.975 / 0.012 / 0.006 / 0.000 | 0.679 / 0.677 |
+| long s0 | own_c1_main_indep | favorite | other | 0 / 1 / 0 | 0.016 / 0.971 / 0.008 / 0.005 / 0.000 | 0.020 / 0.965 / 0.010 / 0.006 / 0.000 | 0.669 / 0.670 |
+| long s0 | own_c1_main_indep | disfavorite | on h1 | 1 / 0 / 1 | 0.488 / 0.048 / 0.222 / 0.241 / 0.002 | 0.062 / 0.854 / 0.040 / 0.044 / 0.000 | 0.379 / 0.616 |
+| long s0 | own_c1_main_indep | disfavorite | other | 0 / 1 / 0 | 0.007 / 0.037 / 0.586 / 0.355 / 0.015 | 0.004 / 0.263 / 0.473 / 0.249 / 0.011 | 0.821 / 0.685 |
+| long s0 | stageA_c1_main_indep | favorite | on h1 | 0 / 1 / 1 | 0.001 / 0.999 / 0.000 / 0.000 / 0.000 | 0.001 / 0.998 / 0.000 / 0.000 / 0.000 | 0.999 / 0.999 |
+| long s0 | stageA_c1_main_indep | favorite | other | 1 / 0 / 0 | 0.000 / 0.007 / 0.777 / 0.216 / 0.000 | 0.000 / 0.008 / 0.777 / 0.215 / 0.000 | 0.785 / 0.786 |
+| long s0 | stageA_c1_main_indep | disfavorite | on h1 | 1 / 0 / 1 | 0.932 / 0.030 / 0.013 / 0.015 / 0.010 | 0.040 / 0.958 / 0.001 / 0.001 / 0.001 | 0.336 / 0.992 |
+| long s0 | stageA_c1_main_indep | disfavorite | other | 0 / 1 / 0 | 0.038 / 0.021 / 0.294 / 0.608 / 0.039 | 0.038 / 0.027 / 0.292 / 0.604 / 0.038 | 0.316 / 0.312 |
+| long s1 | own_oracle_main_shared | shared | on h1 | 0 / 0 / 0 | 0.000 / 0.998 / 0.001 / 0.001 / 0.000 | 0.000 / 0.997 / 0.001 / 0.001 / 0.000 | 0.667 / 0.666 |
+| long s1 | own_oracle_main_shared | shared | other | 1 / 1 / 1 | 0.000 / 0.026 / 0.457 / 0.508 / 0.010 | 0.000 / 0.925 / 0.037 / 0.038 / 0.000 | 0.755 / 0.626 |
+| long s1 | stageA_oracle_main_shared | shared | on h1 | 0 / 1 / 0 | 0.732 / 0.062 / 0.013 / 0.018 / 0.175 | 0.123 / 0.842 / 0.002 / 0.003 / 0.030 | 0.685 / 1.000 |
+| long s1 | stageA_oracle_main_shared | shared | other | 1 / 0 / 1 | 0.012 / 0.032 / 0.485 / 0.389 / 0.082 | 0.011 / 0.067 / 0.468 / 0.375 / 0.078 | 0.834 / 0.783 |
+| long s1 | own_oracle_main_indep | favorite | on h1 | 0 / 1 / 1 | 0.002 / 0.995 / 0.002 / 0.002 / 0.000 | 0.004 / 0.988 / 0.004 / 0.004 / 0.000 | 0.663 / 0.657 |
+| long s1 | own_oracle_main_indep | favorite | other | 1 / 0 / 0 | 0.016 / 0.981 / 0.002 / 0.001 / 0.000 | 0.038 / 0.955 / 0.004 / 0.003 / 0.000 | 0.660 / 0.651 |
+| long s1 | own_oracle_main_indep | disfavorite | on h1 | 0 / 0 / 0 | 0.560 / 0.022 / 0.162 / 0.237 / 0.019 | 0.041 / 0.926 / 0.013 / 0.019 / 0.001 | 0.417 / 0.641 |
+| long s1 | own_oracle_main_indep | disfavorite | other | 1 / 1 / 1 | 0.024 / 0.014 / 0.583 / 0.322 / 0.057 | 0.011 / 0.378 / 0.420 / 0.168 / 0.023 | 0.848 / 0.529 |
+| long s1 | stageA_oracle_main_indep | favorite | on h1 | 1 / 1 / 1 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 |
+| long s1 | stageA_oracle_main_indep | favorite | other | 0 / 0 / 0 | 0.001 / 0.999 / 0.000 / 0.000 / 0.000 | 0.001 / 0.999 / 0.000 / 0.000 / 0.000 | 0.999 / 0.999 |
+| long s1 | stageA_oracle_main_indep | disfavorite | on h1 | 0 / 1 / 0 | 0.847 / 0.012 / 0.015 / 0.021 / 0.106 | 0.046 / 0.946 / 0.001 / 0.001 / 0.006 | 0.320 / 0.999 |
+| long s1 | stageA_oracle_main_indep | disfavorite | other | 1 / 0 / 1 | 0.009 / 0.013 / 0.237 / 0.648 / 0.093 | 0.008 / 0.039 / 0.231 / 0.632 / 0.089 | 0.308 / 0.258 |
+| long s1 | own_c1_main_shared | shared | on h1 | 0 / 0 / 0 | 0.000 / 0.997 / 0.001 / 0.001 / 0.000 | 0.000 / 0.996 / 0.002 / 0.002 / 0.000 | 0.666 / 0.666 |
+| long s1 | own_c1_main_shared | shared | other | 1 / 1 / 1 | 0.000 / 0.035 / 0.404 / 0.558 / 0.003 | 0.000 / 0.825 / 0.071 / 0.104 / 0.000 | 0.609 / 0.528 |
+| long s1 | stageA_c1_main_shared | shared | on h1 | 0 / 1 / 0 | 0.952 / 0.025 / 0.005 / 0.009 / 0.008 | 0.049 / 0.950 / 0.000 / 0.000 / 0.000 | 0.417 / 0.993 |
+| long s1 | stageA_c1_main_shared | shared | other | 1 / 0 / 1 | 0.011 / 0.047 / 0.517 / 0.394 / 0.031 | 0.011 / 0.055 / 0.512 / 0.391 / 0.031 | 0.864 / 0.853 |
+| long s1 | own_c1_main_indep | favorite | on h1 | 1 / 1 / 1 | 0.001 / 0.993 / 0.004 / 0.002 / 0.000 | 0.002 / 0.988 / 0.006 / 0.004 / 0.000 | 0.663 / 0.658 |
+| long s1 | own_c1_main_indep | favorite | other | 0 / 0 / 0 | 0.008 / 0.983 / 0.005 / 0.004 / 0.000 | 0.016 / 0.970 / 0.008 / 0.006 / 0.000 | 0.652 / 0.643 |
+| long s1 | own_c1_main_indep | disfavorite | on h1 | 0 / 0 / 0 | 0.693 / 0.033 / 0.119 / 0.150 / 0.005 | 0.076 / 0.873 / 0.022 / 0.028 / 0.001 | 0.335 / 0.603 |
+| long s1 | own_c1_main_indep | disfavorite | other | 1 / 1 / 1 | 0.009 / 0.051 / 0.558 / 0.358 / 0.024 | 0.008 / 0.128 / 0.515 / 0.328 / 0.021 | 0.921 / 0.851 |
+| long s1 | stageA_c1_main_indep | favorite | on h1 | 0 / 1 / 1 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 |
+| long s1 | stageA_c1_main_indep | favorite | other | 1 / 0 / 0 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 0.000 / 1.000 / 0.000 / 0.000 / 0.000 | 1.000 / 1.000 |
+| long s1 | stageA_c1_main_indep | disfavorite | on h1 | 0 / 1 / 0 | 0.934 / 0.026 / 0.014 / 0.020 / 0.006 | 0.041 / 0.958 / 0.001 / 0.001 / 0.000 | 0.289 / 0.990 |
+| long s1 | stageA_c1_main_indep | disfavorite | other | 1 / 0 / 1 | 0.004 / 0.015 / 0.273 / 0.681 / 0.027 | 0.004 / 0.022 / 0.271 / 0.676 / 0.026 | 0.337 / 0.323 |
+Largest range of an attention weight across the replicates: 0.798
+
+**4. The staged probes** (ridge to the stage A name embedding, the nearest of the tree's seven names, fit on even score trees and scored on odd; matched / mismatched; per merge copy; the mean of the three replicates). S1: the output of the head on h1, of the other head, and both together (f); S4: o'' raw.
+
+A:
+| walker | head set | copy | S1, head on h1 | S1, other head | S1, both (f) | S4 |
+|---|---|---|---|---|---|---|
+| long s0 | own_oracle_main_shared | shared | 0.688 / 0.685 | 0.704 / 0.638 | 0.887 / 0.692 | 0.705 / 0.652 |
+| long s0 | stageA_oracle_main_shared | shared | 0.469 / 0.999 | 0.831 / 0.843 | 0.836 / 0.999 | 0.745 / 0.996 |
+| long s0 | own_oracle_main_indep | favorite | 0.677 / 0.672 | 0.680 / 0.661 | 0.674 / 0.666 | 0.629 / 0.617 |
+| long s0 | own_oracle_main_indep | disfavorite | 0.569 / 0.634 | 0.896 / 0.889 | 0.919 / 0.922 | 0.771 / 0.911 |
+| long s0 | stageA_oracle_main_indep | favorite | 1.000 / 1.000 | 0.798 / 0.798 | 0.932 / 0.932 | 1.000 / 0.993 |
+| long s0 | stageA_oracle_main_indep | disfavorite | 0.353 / 0.999 | 0.260 / 0.245 | 0.292 / 0.996 | 0.154 / 0.994 |
+| long s0 | own_c1_main_shared | shared | 0.684 / 0.685 | 0.592 / 0.558 | 0.849 / 0.684 | 0.669 / 0.648 |
+| long s0 | stageA_c1_main_shared | shared | 0.361 / 0.989 | 0.828 / 0.836 | 0.824 / 0.996 | 0.724 / 0.992 |
+| long s0 | own_c1_main_indep | favorite | 0.679 / 0.677 | 0.669 / 0.670 | 0.667 / 0.667 | 0.607 / 0.603 |
+| long s0 | own_c1_main_indep | disfavorite | 0.379 / 0.616 | 0.821 / 0.685 | 0.822 / 0.822 | 0.406 / 0.710 |
+| long s0 | stageA_c1_main_indep | favorite | 0.999 / 0.999 | 0.785 / 0.786 | 0.930 / 0.932 | 0.998 / 0.997 |
+| long s0 | stageA_c1_main_indep | disfavorite | 0.336 / 0.992 | 0.316 / 0.312 | 0.352 / 0.987 | 0.187 / 0.984 |
+| long s1 | own_oracle_main_shared | shared | 0.667 / 0.666 | 0.755 / 0.626 | 0.916 / 0.663 | 0.831 / 0.657 |
+| long s1 | stageA_oracle_main_shared | shared | 0.685 / 1.000 | 0.834 / 0.783 | 0.933 / 1.000 | 0.860 / 0.999 |
+| long s1 | own_oracle_main_indep | favorite | 0.663 / 0.657 | 0.660 / 0.651 | 0.649 / 0.646 | 0.638 / 0.636 |
+| long s1 | own_oracle_main_indep | disfavorite | 0.417 / 0.641 | 0.848 / 0.529 | 0.853 / 0.808 | 0.416 / 0.742 |
+| long s1 | stageA_oracle_main_indep | favorite | 1.000 / 1.000 | 0.999 / 0.999 | 0.999 / 0.999 | 1.000 / 0.997 |
+| long s1 | stageA_oracle_main_indep | disfavorite | 0.320 / 0.999 | 0.308 / 0.258 | 0.347 / 0.997 | 0.186 / 0.995 |
+| long s1 | own_c1_main_shared | shared | 0.666 / 0.666 | 0.609 / 0.528 | 0.860 / 0.661 | 0.758 / 0.647 |
+| long s1 | stageA_c1_main_shared | shared | 0.417 / 0.993 | 0.864 / 0.853 | 0.865 / 0.998 | 0.731 / 0.996 |
+| long s1 | own_c1_main_indep | favorite | 0.663 / 0.658 | 0.652 / 0.643 | 0.653 / 0.644 | 0.628 / 0.624 |
+| long s1 | own_c1_main_indep | disfavorite | 0.335 / 0.603 | 0.921 / 0.851 | 0.917 / 0.942 | 0.549 / 0.786 |
+| long s1 | stageA_c1_main_indep | favorite | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 0.999 |
+| long s1 | stageA_c1_main_indep | disfavorite | 0.289 / 0.990 | 0.337 / 0.323 | 0.363 / 0.984 | 0.213 / 0.984 |
+Largest range across the replicates: 0.581
+
+B:
+| walker | head set | copy | S1, head on h1 | S1, other head | S1, both (f) | S4 |
+|---|---|---|---|---|---|---|
+| long s0 | own_oracle_main_shared | shared | 0.495 / 0.493 | 0.124 / 0.458 | 0.677 / 0.499 | 0.398 / 0.421 |
+| long s0 | stageA_oracle_main_shared | shared | 0.154 / 0.148 | 0.129 / 0.128 | 0.135 / 0.136 | 0.137 / 0.142 |
+| long s0 | own_oracle_main_indep | favorite | 0.488 / 0.480 | 0.477 / 0.465 | 0.498 / 0.489 | 0.407 / 0.397 |
+| long s0 | own_oracle_main_indep | disfavorite | 0.132 / 0.451 | 0.135 / 0.135 | 0.134 / 0.743 | 0.134 / 0.396 |
+| long s0 | stageA_oracle_main_indep | favorite | 0.142 / 0.142 | 0.135 / 0.136 | 0.141 / 0.139 | 0.153 / 0.147 |
+| long s0 | stageA_oracle_main_indep | disfavorite | 0.147 / 0.149 | 0.139 / 0.139 | 0.141 / 0.143 | 0.138 / 0.143 |
+| long s0 | own_c1_main_shared | shared | 0.493 / 0.490 | 0.133 / 0.418 | 0.612 / 0.499 | 0.431 / 0.439 |
+| long s0 | stageA_c1_main_shared | shared | 0.137 / 0.143 | 0.132 / 0.134 | 0.139 / 0.145 | 0.143 / 0.136 |
+| long s0 | own_c1_main_indep | favorite | 0.491 / 0.489 | 0.482 / 0.477 | 0.492 / 0.490 | 0.423 / 0.426 |
+| long s0 | own_c1_main_indep | disfavorite | 0.137 / 0.430 | 0.129 / 0.180 | 0.136 / 0.579 | 0.138 / 0.371 |
+| long s0 | stageA_c1_main_indep | favorite | 0.140 / 0.140 | 0.133 / 0.131 | 0.138 / 0.138 | 0.147 / 0.144 |
+| long s0 | stageA_c1_main_indep | disfavorite | 0.139 / 0.144 | 0.128 / 0.127 | 0.130 / 0.136 | 0.144 / 0.139 |
+| long s1 | own_oracle_main_shared | shared | 0.392 / 0.392 | 0.123 / 0.378 | 0.710 / 0.404 | 0.429 / 0.391 |
+| long s1 | stageA_oracle_main_shared | shared | 0.151 / 0.144 | 0.137 / 0.139 | 0.130 / 0.139 | 0.139 / 0.140 |
+| long s1 | own_oracle_main_indep | favorite | 0.391 / 0.393 | 0.385 / 0.381 | 0.390 / 0.389 | 0.395 / 0.395 |
+| long s1 | own_oracle_main_indep | disfavorite | 0.134 / 0.382 | 0.132 / 0.189 | 0.136 / 0.567 | 0.140 / 0.399 |
+| long s1 | stageA_oracle_main_indep | favorite | 0.149 / 0.149 | 0.146 / 0.147 | 0.148 / 0.148 | 0.141 / 0.141 |
+| long s1 | stageA_oracle_main_indep | disfavorite | 0.143 / 0.141 | 0.149 / 0.147 | 0.145 / 0.144 | 0.153 / 0.143 |
+| long s1 | own_c1_main_shared | shared | 0.388 / 0.387 | 0.125 / 0.326 | 0.614 / 0.404 | 0.416 / 0.391 |
+| long s1 | stageA_c1_main_shared | shared | 0.139 / 0.138 | 0.152 / 0.152 | 0.151 / 0.144 | 0.139 / 0.149 |
+| long s1 | own_c1_main_indep | favorite | 0.390 / 0.387 | 0.384 / 0.383 | 0.385 / 0.387 | 0.399 / 0.392 |
+| long s1 | own_c1_main_indep | disfavorite | 0.128 / 0.369 | 0.118 / 0.103 | 0.128 / 0.675 | 0.134 / 0.459 |
+| long s1 | stageA_c1_main_indep | favorite | 0.146 / 0.146 | 0.143 / 0.141 | 0.149 / 0.150 | 0.151 / 0.155 |
+| long s1 | stageA_c1_main_indep | disfavorite | 0.147 / 0.144 | 0.149 / 0.150 | 0.155 / 0.148 | 0.156 / 0.143 |
+Largest range across the replicates: 0.322
+
+A1:
+| walker | head set | copy | S1, head on h1 | S1, other head | S1, both (f) | S4 |
+|---|---|---|---|---|---|---|
+| long s0 | own_oracle_main_shared | shared | 0.129 / 0.130 | 0.990 / 0.127 | 0.989 / 0.341 | 0.988 / 0.203 |
+| long s0 | stageA_oracle_main_shared | shared | 0.414 / 0.130 | 0.987 / 0.983 | 0.985 / 0.993 | 0.971 / 0.630 |
+| long s0 | own_oracle_main_indep | favorite | 0.127 / 0.119 | 0.135 / 0.136 | 0.135 / 0.136 | 0.137 / 0.130 |
+| long s0 | own_oracle_main_indep | disfavorite | 0.983 / 0.127 | 0.901 / 0.893 | 0.980 / 0.877 | 0.976 / 0.531 |
+| long s0 | stageA_oracle_main_indep | favorite | 0.132 / 0.132 | 0.634 / 0.634 | 0.633 / 0.635 | 0.469 / 0.464 |
+| long s0 | stageA_oracle_main_indep | disfavorite | 0.501 / 0.131 | 0.988 / 0.982 | 0.987 / 0.983 | 0.982 / 0.951 |
+| long s0 | own_c1_main_shared | shared | 0.133 / 0.131 | 0.962 / 0.198 | 0.960 / 0.335 | 0.960 / 0.286 |
+| long s0 | stageA_c1_main_shared | shared | 0.234 / 0.132 | 0.984 / 0.982 | 0.979 / 0.993 | 0.969 / 0.949 |
+| long s0 | own_c1_main_indep | favorite | 0.134 / 0.131 | 0.130 / 0.131 | 0.135 / 0.134 | 0.144 / 0.142 |
+| long s0 | own_c1_main_indep | disfavorite | 0.670 / 0.136 | 0.971 / 0.776 | 0.970 / 0.803 | 0.943 / 0.697 |
+| long s0 | stageA_c1_main_indep | favorite | 0.132 / 0.132 | 0.633 / 0.631 | 0.631 / 0.631 | 0.570 / 0.557 |
+| long s0 | stageA_c1_main_indep | disfavorite | 0.256 / 0.131 | 0.984 / 0.980 | 0.983 / 0.981 | 0.975 / 0.974 |
+| long s1 | own_oracle_main_shared | shared | 0.137 / 0.137 | 0.989 / 0.104 | 0.985 / 0.299 | 0.981 / 0.162 |
+| long s1 | stageA_oracle_main_shared | shared | 0.336 / 0.124 | 0.978 / 0.976 | 0.979 / 0.981 | 0.968 / 0.885 |
+| long s1 | own_oracle_main_indep | favorite | 0.131 / 0.127 | 0.130 / 0.122 | 0.133 / 0.127 | 0.138 / 0.132 |
+| long s1 | own_oracle_main_indep | disfavorite | 0.807 / 0.112 | 0.938 / 0.597 | 0.982 / 0.726 | 0.979 / 0.508 |
+| long s1 | stageA_oracle_main_indep | favorite | 0.134 / 0.134 | 0.130 / 0.129 | 0.129 / 0.129 | 0.138 / 0.143 |
+| long s1 | stageA_oracle_main_indep | disfavorite | 0.567 / 0.124 | 0.989 / 0.981 | 0.989 / 0.984 | 0.989 / 0.974 |
+| long s1 | own_c1_main_shared | shared | 0.133 / 0.131 | 0.968 / 0.197 | 0.962 / 0.337 | 0.964 / 0.282 |
+| long s1 | stageA_c1_main_shared | shared | 0.257 / 0.125 | 0.978 / 0.977 | 0.977 / 0.981 | 0.967 / 0.952 |
+| long s1 | own_c1_main_indep | favorite | 0.130 / 0.129 | 0.127 / 0.126 | 0.134 / 0.134 | 0.121 / 0.121 |
+| long s1 | own_c1_main_indep | disfavorite | 0.617 / 0.120 | 0.994 / 0.977 | 0.992 / 0.978 | 0.974 / 0.900 |
+| long s1 | stageA_c1_main_indep | favorite | 0.130 / 0.130 | 0.128 / 0.126 | 0.129 / 0.129 | 0.139 / 0.139 |
+| long s1 | stageA_c1_main_indep | disfavorite | 0.293 / 0.130 | 0.985 / 0.984 | 0.986 / 0.986 | 0.982 / 0.981 |
+Largest range across the replicates: 0.523
+
+**5. The mass on A2** (each slot's mean mass on A2 per condition (r, a); by the own walker's first-walk margin at A, below 0.9 / at least 0.9; then within the coin's groups; the mean of the three replicates):
+
+<details><summary>The mass on A₂, all main cells (128 rows)</summary>
+
+long s0: visited trees with the margin below / at least 0.9: 403 / 1587 (coin fires 182 / 666; doesn't 221 / 921); the margin's quartiles on the valid score trees 0.932, 0.996, 1.000; trees whose recomputed first walk differs from the record's: 0 / 0 / 0 (per replicate)
+| head set | slot | condition | margin low / high | coin fires: low / high | coin doesn't fire: low / high |
+|---|---|---|---|---|---|
+| own_oracle_main_shared | favorite | (0, 0) matched | 0.001 / 0.001 | 0.002 / 0.000 | 0.001 / 0.001 |
+| own_oracle_main_shared | favorite | (0, 1) mismatched | 0.001 / 0.001 | 0.000 / 0.001 | 0.001 / 0.001 |
+| own_oracle_main_shared | favorite | (1, 0) mismatched | 0.002 / 0.000 | 0.004 / 0.000 | 0.000 / 0.001 |
+| own_oracle_main_shared | favorite | (1, 1) matched | 0.001 / 0.001 | 0.000 / 0.001 | 0.002 / 0.001 |
+| own_oracle_main_shared | disfavorite | (0, 0) matched | 0.019 / 0.005 | 0.024 / 0.003 | 0.016 / 0.006 |
+| own_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.001 / 0.001 | 0.001 / 0.000 | 0.001 / 0.001 |
+| own_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.002 / 0.001 | 0.004 / 0.000 | 0.000 / 0.001 |
+| own_oracle_main_shared | disfavorite | (1, 1) matched | 0.024 / 0.005 | 0.029 / 0.004 | 0.021 / 0.006 |
+| stageA_oracle_main_shared | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | favorite | (0, 1) mismatched | 0.001 / 0.001 | 0.001 / 0.000 | 0.000 / 0.001 |
+| stageA_oracle_main_shared | favorite | (1, 0) mismatched | 0.001 / 0.000 | 0.001 / 0.001 | 0.001 / 0.000 |
+| stageA_oracle_main_shared | favorite | (1, 1) matched | 0.000 / 0.000 | 0.001 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (0, 0) matched | 0.009 / 0.012 | 0.006 / 0.017 | 0.011 / 0.009 |
+| stageA_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 1) matched | 0.008 / 0.010 | 0.006 / 0.015 | 0.010 / 0.007 |
+| own_oracle_main_indep | favorite | (0, 0) matched | 0.001 / 0.001 | 0.000 / 0.001 | 0.001 / 0.001 |
+| own_oracle_main_indep | favorite | (0, 1) mismatched | 0.001 / 0.001 | 0.001 / 0.001 | 0.002 / 0.002 |
+| own_oracle_main_indep | favorite | (1, 0) mismatched | 0.002 / 0.001 | 0.002 / 0.001 | 0.002 / 0.001 |
+| own_oracle_main_indep | favorite | (1, 1) matched | 0.001 / 0.001 | 0.000 / 0.000 | 0.001 / 0.001 |
+| own_oracle_main_indep | disfavorite | (0, 0) matched | 0.016 / 0.004 | 0.016 / 0.003 | 0.016 / 0.005 |
+| own_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.001 / 0.000 | 0.001 / 0.000 | 0.002 / 0.000 |
+| own_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.001 / 0.000 | 0.002 / 0.000 | 0.000 / 0.000 |
+| own_oracle_main_indep | disfavorite | (1, 1) matched | 0.015 / 0.003 | 0.013 / 0.003 | 0.017 / 0.004 |
+| stageA_oracle_main_indep | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (0, 1) mismatched | 0.000 / 0.000 | 0.000 / 0.001 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (1, 0) mismatched | 0.001 / 0.001 | 0.001 / 0.001 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (1, 1) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (0, 0) matched | 0.014 / 0.013 | 0.013 / 0.017 | 0.014 / 0.010 |
+| stageA_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.000 / 0.000 | 0.001 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 1) matched | 0.014 / 0.014 | 0.013 / 0.018 | 0.015 / 0.010 |
+| own_c1_main_shared | favorite | (0, 0) matched | 0.002 / 0.001 | 0.003 / 0.001 | 0.001 / 0.001 |
+| own_c1_main_shared | favorite | (0, 1) mismatched | 0.002 / 0.002 | 0.003 / 0.001 | 0.001 / 0.002 |
+| own_c1_main_shared | favorite | (1, 0) mismatched | 0.002 / 0.001 | 0.003 / 0.001 | 0.000 / 0.001 |
+| own_c1_main_shared | favorite | (1, 1) matched | 0.001 / 0.001 | 0.002 / 0.001 | 0.001 / 0.001 |
+| own_c1_main_shared | disfavorite | (0, 0) matched | 0.032 / 0.009 | 0.037 / 0.007 | 0.028 / 0.010 |
+| own_c1_main_shared | disfavorite | (0, 1) mismatched | 0.007 / 0.002 | 0.005 / 0.002 | 0.008 / 0.002 |
+| own_c1_main_shared | disfavorite | (1, 0) mismatched | 0.005 / 0.003 | 0.007 / 0.002 | 0.004 / 0.003 |
+| own_c1_main_shared | disfavorite | (1, 1) matched | 0.035 / 0.010 | 0.032 / 0.009 | 0.038 / 0.012 |
+| stageA_c1_main_shared | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.001 / 0.000 |
+| stageA_c1_main_shared | favorite | (0, 1) mismatched | 0.001 / 0.001 | 0.000 / 0.001 | 0.001 / 0.001 |
+| stageA_c1_main_shared | favorite | (1, 0) mismatched | 0.000 / 0.001 | 0.000 / 0.001 | 0.000 / 0.001 |
+| stageA_c1_main_shared | favorite | (1, 1) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (0, 0) matched | 0.010 / 0.011 | 0.008 / 0.013 | 0.012 / 0.009 |
+| stageA_c1_main_shared | disfavorite | (0, 1) mismatched | 0.001 / 0.000 | 0.000 / 0.000 | 0.001 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 0) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 1) matched | 0.009 / 0.010 | 0.007 / 0.013 | 0.010 / 0.008 |
+| own_c1_main_indep | favorite | (0, 0) matched | 0.001 / 0.002 | 0.001 / 0.001 | 0.002 / 0.003 |
+| own_c1_main_indep | favorite | (0, 1) mismatched | 0.003 / 0.002 | 0.003 / 0.001 | 0.004 / 0.003 |
+| own_c1_main_indep | favorite | (1, 0) mismatched | 0.002 / 0.002 | 0.002 / 0.001 | 0.002 / 0.003 |
+| own_c1_main_indep | favorite | (1, 1) matched | 0.003 / 0.002 | 0.003 / 0.001 | 0.003 / 0.002 |
+| own_c1_main_indep | disfavorite | (0, 0) matched | 0.036 / 0.008 | 0.042 / 0.008 | 0.031 / 0.008 |
+| own_c1_main_indep | disfavorite | (0, 1) mismatched | 0.005 / 0.002 | 0.004 / 0.002 | 0.006 / 0.003 |
+| own_c1_main_indep | disfavorite | (1, 0) mismatched | 0.005 / 0.002 | 0.004 / 0.001 | 0.005 / 0.002 |
+| own_c1_main_indep | disfavorite | (1, 1) matched | 0.033 / 0.007 | 0.037 / 0.006 | 0.030 / 0.008 |
+| stageA_c1_main_indep | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_indep | favorite | (0, 1) mismatched | 0.000 / 0.000 | 0.001 / 0.001 | 0.000 / 0.000 |
+| stageA_c1_main_indep | favorite | (1, 0) mismatched | 0.000 / 0.001 | 0.001 / 0.001 | 0.000 / 0.000 |
+| stageA_c1_main_indep | favorite | (1, 1) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (0, 0) matched | 0.013 / 0.014 | 0.010 / 0.017 | 0.016 / 0.011 |
+| stageA_c1_main_indep | disfavorite | (0, 1) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 0) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 1) matched | 0.015 / 0.014 | 0.010 / 0.019 | 0.019 / 0.010 |
+Largest range across the replicates: 0.033
+
+long s1: visited trees with the margin below / at least 0.9: 537 / 1451 (coin fires 298 / 809; doesn't 239 / 642); the margin's quartiles on the valid score trees 0.881, 0.986, 0.999; trees whose recomputed first walk differs from the record's: 0 / 0 / 0 (per replicate)
+| head set | slot | condition | margin low / high | coin fires: low / high | coin doesn't fire: low / high |
+|---|---|---|---|---|---|
+| own_oracle_main_shared | favorite | (0, 0) matched | 0.001 / 0.000 | 0.001 / 0.000 | 0.000 / 0.001 |
+| own_oracle_main_shared | favorite | (0, 1) mismatched | 0.001 / 0.001 | 0.002 / 0.000 | 0.000 / 0.001 |
+| own_oracle_main_shared | favorite | (1, 0) mismatched | 0.000 / 0.000 | 0.001 / 0.000 | 0.000 / 0.000 |
+| own_oracle_main_shared | favorite | (1, 1) matched | 0.001 / 0.000 | 0.001 / 0.000 | 0.000 / 0.001 |
+| own_oracle_main_shared | disfavorite | (0, 0) matched | 0.023 / 0.007 | 0.028 / 0.007 | 0.017 / 0.007 |
+| own_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.001 / 0.000 | 0.002 / 0.001 | 0.001 / 0.000 |
+| own_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.002 / 0.000 | 0.002 / 0.001 | 0.001 / 0.000 |
+| own_oracle_main_shared | disfavorite | (1, 1) matched | 0.021 / 0.006 | 0.026 / 0.007 | 0.014 / 0.006 |
+| stageA_oracle_main_shared | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | favorite | (0, 1) mismatched | 0.000 / 0.001 | 0.000 / 0.001 | 0.000 / 0.001 |
+| stageA_oracle_main_shared | favorite | (1, 0) mismatched | 0.001 / 0.001 | 0.001 / 0.001 | 0.000 / 0.001 |
+| stageA_oracle_main_shared | favorite | (1, 1) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (0, 0) matched | 0.014 / 0.013 | 0.016 / 0.012 | 0.012 / 0.015 |
+| stageA_oracle_main_shared | disfavorite | (0, 1) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 0) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_shared | disfavorite | (1, 1) matched | 0.015 / 0.014 | 0.015 / 0.015 | 0.016 / 0.014 |
+| own_oracle_main_indep | favorite | (0, 0) matched | 0.001 / 0.000 | 0.001 / 0.001 | 0.000 / 0.000 |
+| own_oracle_main_indep | favorite | (0, 1) mismatched | 0.001 / 0.001 | 0.001 / 0.001 | 0.001 / 0.001 |
+| own_oracle_main_indep | favorite | (1, 0) mismatched | 0.001 / 0.001 | 0.002 / 0.001 | 0.001 / 0.000 |
+| own_oracle_main_indep | favorite | (1, 1) matched | 0.001 / 0.000 | 0.001 / 0.000 | 0.000 / 0.000 |
+| own_oracle_main_indep | disfavorite | (0, 0) matched | 0.020 / 0.006 | 0.022 / 0.005 | 0.018 / 0.006 |
+| own_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.003 / 0.001 | 0.004 / 0.001 | 0.002 / 0.001 |
+| own_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.002 / 0.001 | 0.002 / 0.001 | 0.001 / 0.000 |
+| own_oracle_main_indep | disfavorite | (1, 1) matched | 0.020 / 0.004 | 0.023 / 0.005 | 0.015 / 0.004 |
+| stageA_oracle_main_indep | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (0, 1) mismatched | 0.000 / 0.001 | 0.000 / 0.001 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (1, 0) mismatched | 0.000 / 0.000 | 0.001 / 0.001 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | favorite | (1, 1) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (0, 0) matched | 0.010 / 0.010 | 0.008 / 0.011 | 0.013 / 0.010 |
+| stageA_oracle_main_indep | disfavorite | (0, 1) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 0) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_oracle_main_indep | disfavorite | (1, 1) matched | 0.010 / 0.011 | 0.010 / 0.012 | 0.010 / 0.010 |
+| own_c1_main_shared | favorite | (0, 0) matched | 0.001 / 0.001 | 0.001 / 0.000 | 0.000 / 0.001 |
+| own_c1_main_shared | favorite | (0, 1) mismatched | 0.000 / 0.001 | 0.000 / 0.001 | 0.001 / 0.001 |
+| own_c1_main_shared | favorite | (1, 0) mismatched | 0.001 / 0.000 | 0.001 / 0.000 | 0.001 / 0.000 |
+| own_c1_main_shared | favorite | (1, 1) matched | 0.000 / 0.000 | 0.001 / 0.001 | 0.000 / 0.000 |
+| own_c1_main_shared | disfavorite | (0, 0) matched | 0.033 / 0.010 | 0.038 / 0.008 | 0.027 / 0.012 |
+| own_c1_main_shared | disfavorite | (0, 1) mismatched | 0.004 / 0.001 | 0.004 / 0.001 | 0.003 / 0.002 |
+| own_c1_main_shared | disfavorite | (1, 0) mismatched | 0.006 / 0.002 | 0.008 / 0.002 | 0.003 / 0.001 |
+| own_c1_main_shared | disfavorite | (1, 1) matched | 0.032 / 0.008 | 0.038 / 0.009 | 0.024 / 0.008 |
+| stageA_c1_main_shared | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_shared | favorite | (0, 1) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_shared | favorite | (1, 0) mismatched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_shared | favorite | (1, 1) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (0, 0) matched | 0.014 / 0.012 | 0.015 / 0.012 | 0.014 / 0.013 |
+| stageA_c1_main_shared | disfavorite | (0, 1) mismatched | 0.001 / 0.001 | 0.001 / 0.001 | 0.002 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 0) mismatched | 0.002 / 0.000 | 0.001 / 0.000 | 0.003 / 0.000 |
+| stageA_c1_main_shared | disfavorite | (1, 1) matched | 0.014 / 0.011 | 0.015 / 0.011 | 0.012 / 0.011 |
+| own_c1_main_indep | favorite | (0, 0) matched | 0.002 / 0.001 | 0.003 / 0.001 | 0.002 / 0.001 |
+| own_c1_main_indep | favorite | (0, 1) mismatched | 0.002 / 0.001 | 0.003 / 0.001 | 0.002 / 0.001 |
+| own_c1_main_indep | favorite | (1, 0) mismatched | 0.002 / 0.001 | 0.002 / 0.001 | 0.002 / 0.001 |
+| own_c1_main_indep | favorite | (1, 1) matched | 0.001 / 0.001 | 0.001 / 0.002 | 0.002 / 0.001 |
+| own_c1_main_indep | disfavorite | (0, 0) matched | 0.012 / 0.004 | 0.014 / 0.002 | 0.010 / 0.005 |
+| own_c1_main_indep | disfavorite | (0, 1) mismatched | 0.002 / 0.001 | 0.003 / 0.001 | 0.001 / 0.001 |
+| own_c1_main_indep | disfavorite | (1, 0) mismatched | 0.002 / 0.001 | 0.003 / 0.001 | 0.001 / 0.001 |
+| own_c1_main_indep | disfavorite | (1, 1) matched | 0.011 / 0.003 | 0.013 / 0.003 | 0.009 / 0.003 |
+| stageA_c1_main_indep | favorite | (0, 0) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_indep | favorite | (0, 1) mismatched | 0.000 / 0.001 | 0.000 / 0.001 | 0.001 / 0.000 |
+| stageA_c1_main_indep | favorite | (1, 0) mismatched | 0.000 / 0.000 | 0.001 / 0.001 | 0.000 / 0.000 |
+| stageA_c1_main_indep | favorite | (1, 1) matched | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (0, 0) matched | 0.014 / 0.009 | 0.014 / 0.011 | 0.015 / 0.007 |
+| stageA_c1_main_indep | disfavorite | (0, 1) mismatched | 0.001 / 0.000 | 0.001 / 0.000 | 0.000 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 0) mismatched | 0.001 / 0.000 | 0.001 / 0.000 | 0.001 / 0.000 |
+| stageA_c1_main_indep | disfavorite | (1, 1) matched | 0.013 / 0.010 | 0.011 / 0.012 | 0.016 / 0.007 |
+Largest range across the replicates: 0.031
+
+</details>
+
+**The decision rule** (the amendment: the own oracle cells against their stage A pairs where the coin fires, in the slot where B hurts, the disfavorite on mismatched failures and the favorite on matched ones, pooled over the two kinds; the mean of the three replicates; holds where B gains at least half of what A loses):
+| walker | merge | mass on B: own / stage A | B gains | mass on A: own / stage A | A loses | B gains >= A loses / 2 |
+|---|---|---|---|---|---|---|
+| long s0 | shared | 0.1648 / 0.0000 | +0.1648 | 0.3577 / 0.7906 | +0.4329 | no |
+| long s0 | indep | 0.0930 / 0.0000 | +0.0930 | 0.5095 / 0.9351 | +0.4256 | no |
+| long s1 | shared | 0.1749 / 0.0001 | +0.1748 | 0.4695 / 0.8365 | +0.3669 | no |
+| long s1 | indep | 0.1610 / 0.0001 | +0.1610 | 0.4110 / 0.9425 | +0.5315 | no |
+**The rule:** fails (s0 oracle_main_shared no; s0 oracle_main_indep no; s1 oracle_main_shared no; s1 oracle_main_indep no)
+
+**The head-form probe for B at h1** (the amendment: the own and the stage A h1 as the head sees each, A's type added; against the stage A embeddings; pool fit; reported):
+
+**The head-form probe** (B among the seven, at h1; the score-tree fit scored on odd trees, the pool fit on all the score trees; error where the coin fires / where it doesn't):
+| walker | h1 | setting | score fit | its errors | pool fit | its errors | epochs (stop) | loss: fit / score |
+|---|---|---|---|---|---|---|---|---|
+| long s0 | stageA | typed_stageA | – | – | 0.1838 | 0.851 / 0.791 | 13 (stop) | 1.7546 / 1.9245 |
+| long s0 | own | typed_stageA | – | – | 0.7288 | 0.372 / 0.196 | 14 (stop) | 0.7197 / 0.8109 |
+| long s1 | stageA | typed_stageA | – | – | 0.1887 | 0.839 / 0.776 | 13 (stop) | 1.7237 / 1.9165 |
+| long s1 | own | typed_stageA | – | – | 0.6121 | 0.441 / 0.322 | 14 (stop) | 0.8156 / 0.9734 |
+- long s0: 99,767 pool trees of 100,000, 1,997 score trees; 1.1 min on NVIDIA A100-PCIE-40GB
+- long s1: 99,603 pool trees of 100,000, 1,990 score trees; 1.1 min on NVIDIA A100-PCIE-40GB
+
+**The rule fails** on both walkers and both merges, so the reading fails and is revised before anything else.
+- **The two quantities:** B gains 0.093–0.175 in the slot where B hurts, while A loses 0.367–0.532.
+- **B's share of A's loss** is 0.38 (long s0, shared), 0.22 (long s0, independent), 0.48 (long s1, shared) and 0.30
+  (long s1, independent), below one half in all four.
+
+**Where A's lost mass goes** (post hoc, from the same masses; own − stage A in the rule's slot where the coin fires,
+pooled as the rule pools):
+
+| walker | merge | empty | A | B | A₁ | A₂ | rest |
+|---|---|---|---|---|---|---|---|
+| long s0 | shared | +0.261 | −0.433 | +0.165 | +0.006 | +0.001 | +0.000 |
+| long s0 | indep | +0.307 | −0.426 | +0.093 | +0.025 | +0.000 | +0.000 |
+| long s1 | shared | +0.189 | −0.367 | +0.175 | +0.002 | +0.001 | +0.000 |
+| long s1 | indep | +0.345 | −0.532 | +0.161 | +0.024 | +0.001 | +0.000 |
+
+**Reported, not read** (from the tables above):
+- **Empty takes more of A's loss than B does** in all four pairs.
+- **The attention.**
+  - Stage A cells: the head on h₁ attends to null on matched failures (0.73–0.95) and to h₁ on mismatched ones
+    (0.84–0.96). The independent favorite is the exception: it attends to h₁ in both kinds (0.998–1.000).
+  - Own cells: the head on h₁ attends to h₁ in both kinds (0.97–1.00 in the shared merges and the independent
+    favorites). The independent disfavorite's head on h₁ attends to null on matched failures (0.49–0.69 in three of
+    four) and to h₁ on mismatched ones (0.85–0.93).
+- **A at S1 in the output of the head on h₁:**
+  - Stage A cells: 0.29–0.69 matched and 0.99–1.00 mismatched, except the independent favorite at 0.999–1.000 in
+    both kinds.
+  - Own cells: 0.66–0.69 in both kinds in the shared merges and the independent favorites; 0.33–0.57 / 0.60–0.64 in
+    the independent disfavorites.
+- **B at S1 and S4.**
+  - Stage A cells: at chance in every copy and stage, 0.13–0.16.
+  - Own cells: B reads from the head on h₁ at 0.39–0.50 in the shared merges and the independent favorites in both
+    kinds, and at S4 at 0.39–0.44. In the independent disfavorites, B reads only on mismatched failures (S1 both
+    0.57–0.74).
+- **The head-form probe for B at h₁, as the head sees it:**
+  - the own h₁: 0.7288 on long s0, 0.6121 on long s1;
+  - the stage A h₁: 0.1838 and 0.1887;
+  - the errors on the own h₁ are higher where the coin fires: 0.372 / 0.196 and 0.441 / 0.322.
+- **The mass on A₂** is at most 0.042 in every slot, condition and group.
+  - In the own cells, the disfavorite on matched failures carries more of it where the own walker's margin at A is
+    below 0.90 (0.011–0.036) than at or above (0.003–0.010).
+  - In the stage A cells, A₂ doesn't depend on the margin (0.008–0.015).
+  - The margin is below 0.90 on 403 of 1,990 visited trees on long s0 and 537 of 1,988 on long s1.
 
 ## Open directions
 
