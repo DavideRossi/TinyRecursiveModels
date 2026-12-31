@@ -202,6 +202,8 @@ def stage_tensors(m: nn.Module, feats: list, v: str) -> dict:
         for r, a in hp.CONDS:
             o1, hs = hp.headset_input(fe, v, "main", r, a)
             f, _ = m.heads(o1, hs)
+            if isinstance(hs, hp.KV):                        # a value-split record: its stages h1-h3 are the keys
+                hs = hs.keys
             W = o1.shape[-1]
             S2 = m.w_f(f)
             S3 = m.gate_of(o1, f) * S2

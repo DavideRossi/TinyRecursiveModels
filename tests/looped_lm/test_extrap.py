@@ -8513,6 +8513,314 @@ def test_hint_own_runs():
                 pass
 
 
+
+def _old_heads(self, o1, hs):
+    """hint_pilot.HintHeads.heads as it was before step 7 (verbatim): the reference for the original head."""
+    from looped_lm.extrap.exclusion import _unit
+    B, W = o1.shape
+    u = self.u_fail.expand(B, W)
+    rec = torch.cat([self.fb_norm(hs.float()), u[:, None]], 1)                  # [B, 4, W]
+    qin = torch.cat([_unit(o1), u], -1)
+    fs, att = [], []
+    for i in range(2):
+        q = self.fb_q[i](qin)
+        s = torch.cat([(q * self.null_k[i]).sum(-1, keepdim=True), (self.fb_k[i](rec) @ q[..., None])[..., 0]], 1)
+        a = (s / math.sqrt(W)).softmax(-1)
+        fs.append((a[:, 1:, None] * self.fb_v[i](rec)).sum(1))
+        att.append(a)
+    return torch.cat(fs, -1), torch.stack(att, 1)
+
+
+def test_hint_value_parts():
+    """Step 7's parts (hint_value.py, hint_pilot.KV): the original head (a tensor record) equals the pre-step-7 code
+    bit for bit, outputs and every parameter's gradient, in both copies of a twin; a KV whose values equal its keys
+    gives the same outputs bit for bit; a KV's attention is its keys' alone and its values change only f; stage_tensors
+    reads h1-h3 from a KV's keys; the matched retry success split by the coin recombines to rule_scores' acceptance."""
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_value as hv
+    torch.manual_seed(0)
+    W, B = 32, 12
+    o1, hs_ = torch.randn(B, W), torch.randn(B, 3, W)
+    h = hp.HintHeads(W)
+    for p_ in h.parameters():                                   # the zero-initialized parameters made nonzero
+        p_.data.add_(0.1 * torch.randn_like(p_))
+
+    def run(fn):
+        h.zero_grad()
+        f, a = fn()
+        (f.square().sum() + (a * torch.arange(5.0)).sum()).backward()
+        return f.detach(), a.detach(), {n: p_.grad.clone() for n, p_ in h.named_parameters() if p_.grad is not None}
+    f0, a0, g0 = run(lambda: _old_heads(h, o1, hs_))
+    f1, a1, g1 = run(lambda: h.heads(o1, hs_))
+    assert torch.equal(f0, f1) and torch.equal(a0, a1) and set(g0) == set(g1)
+    assert all(torch.equal(g0[k], g1[k]) for k in g0)
+    f2, a2 = h.heads(o1, hp.KV(hs_, hs_.clone()))
+    assert torch.equal(f2, f0) and torch.equal(a2, a0)
+    vals = torch.randn(B, 3, W)
+    f3, a3 = h.heads(o1, hp.KV(hs_, vals))
+    assert torch.equal(a3, a0) and not torch.equal(f3, f0)
+    f4, a4 = h.heads(o1, hp.KV(vals, hs_))
+    assert not torch.equal(a4, a0)
+    # the twin: both copies run the original head; wf_scale with a KV runs
+    tw = hm.TwinHintHeads(W)
+    tw.load_state_dict(hm.twin_state(h.state_dict()))
+    for m in tw.merges:
+        assert torch.equal(m.heads(o1, hs_)[0], _old_heads(m, o1, hs_)[0])
+    o2a = tw.merge(o1, hs_)
+    o2b = tw.merge(o1, hp.KV(hs_, hs_.clone()))
+    assert torch.equal(o2a, o2b) and o2a.shape == (B, 2, W)
+    h2 = hp.HintHeads(W)
+    h2.load_state_dict(h.state_dict())
+    w1 = hp.wf_scale(h, o1, hs_)
+    w2 = hp.wf_scale(h2, o1, hp.KV(hs_, hs_.clone()))
+    assert w1 == w2
+    # stage_tensors: h1-h3 from a KV's keys
+    nodes = torch.arange(6)[None].expand(B, 6) + 3
+    fe = {"o1": {("oracle", c): o1 for c in (None, 0, 1)}, "rec": {a: hp.KV(hs_, vals) for a in (None, 0, 1)}}
+    T = hm.stage_tensors(h, [({"nodes": nodes, "x": torch.full((B,), 2)}, fe)], "oracle")
+    assert torch.equal(T["h1"][:, 0], hs_[:, 0]) and torch.equal(T["h3"][:, 3], hs_[:, 2])
+    # the matched retry success split by the coin recombines to rule_scores' acceptance on matched conditions
+    N = 10
+    P = torch.rand(N, 4, 2, 7).double()
+    P = P / P.sum(-1, keepdim=True)
+    Ts = [torch.rand(N, 7, 7, 4).double() for _ in range(2)]
+    Ts = [T_ / T_.sum(-1, keepdim=True) for T_ in Ts]
+    vis = torch.tensor([True] * 8 + [False] * 2)
+    coin = torch.tensor([True, False] * 5)
+    rc = hv.retry_coin(P, Ts, vis, coin)
+    sc = hs.rule_scores(P, torch.zeros(N, 4, 2, dtype=torch.long), torch.zeros(N, 4, 2, dtype=torch.long), Ts, vis, 0)
+    assert abs(rc["all"] - sc["expected"]["acceptable"]["match"]) < 1e-12
+    assert rc["n_fires"] == 4 and rc["n_calm"] == 4
+    assert abs((rc["fires"] * 4 + rc["calm"] * 4) / 8 - rc["all"]) < 1e-12
+    assert hd.A == 1 and hv.CELLS[0] == "stageA_ref" and hv.STEP5_CELL == "oracle_main_indep_new_H"
+
+
+def _fake_handoff_walks(width):
+    """hint_value.handoff_walks replaced, consistent with _fake_own_walks: its decodes and states; c1 the hintable
+    walker's embedding of iteration 2's decode, the checks set as passed."""
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    own = _fake_own_walks(width)
+
+    def walks(wm, prompt, X, n, iso, amp, bs, dev):
+        dec, _, _, st = own(wm, prompt, X, n, iso, amp, bs, dev)
+        E = hp.name_embeddings(wm).cpu()
+        dec = torch.as_tensor(dec).long()
+        tok = dec[:, 1]
+        ok = (tok >= FIRST_NODE) & (tok < FIRST_NODE + len(E))
+        c1 = torch.where(ok[:, None], E[(tok - FIRST_NODE).clamp(0, len(E) - 1)], torch.zeros(1, width))
+        N = len(X)
+        return {"dec": dec, "hs": st, "c1": c1.float(), "tok": tok, "c1_equal": torch.ones(N, dtype=torch.bool),
+                "input_equal": torch.ones(N, dtype=torch.bool), "c1_diff": torch.zeros(N), "input_diff": torch.zeros(N)}
+    return walks
+
+
+def test_hint_value_runs():
+    """Tiny runs of step 7 (hint_value.py): the handoff walk on the real tiny hintable walker decodes and keeps the
+    states as hint_own.own_walks does, bit for bit, its c1 points along the walker's embedding of A, and the capture is
+    removed after; the handoff job on step 5's pool built with the real walker is exact on every set (written, read
+    back); with the oracle walker, one training job: the reference and variant 1 equal step 6's stage A and own
+    independent oracle cells trained on the same pool (weights and scores), variants 2 and 3 start from variant 1's
+    weights but W_f; the flips (both flipped equals the other type), the coin splits, the report (prediction 1 and the
+    reference's checks on the same device); an interrupted run resumed equals an uninterrupted one; refusals."""
+    import contextlib
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_forest as hf
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_own as ho
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_value as hv
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention_data import FIRST_NODE, collate
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        wm, n, iso, t, data, _ = hl.load_hint_walker(hwd, "cpu")
+        # the handoff walk on the real walker: the own walk's decodes and states; c1 along E_hw(A); the capture removed
+        tr = hd.episode_set(6, 6, t["edges"], data.num_targets, "deterministic")
+        prompt = hf.pilot_prompt(tr["tok"])
+        Hw = hv.handoff_walks(wm, prompt, tr["x"].long(), n, iso, False, 4, "cpu")
+        dec, _, _, st = ho.own_walks(wm, prompt, tr["x"].long(), n, iso, False, 4, "cpu")
+        assert torch.equal(Hw["dec"], dec) and torch.equal(Hw["hs"], st) and "inject_input" not in vars(wm)
+        assert bool(Hw["c1_equal"].all()) and bool(Hw["input_equal"].all()) and torch.equal(Hw["tok"], dec[:, 1])
+        Ehw = wm.embed.weight[Hw["tok"]].float()
+        cs = torch.nn.functional.cosine_similarity(Hw["c1"].double(), Ehw.double(), dim=-1)
+        assert bool((cs > 1 - 1e-6).all()) and Hw["c1"].shape == (6, wm.config.width)
+        # the handoff job on step 5's pool built with the real walker: exact on every set
+        rk = dict(walker_seeds="0", hint_walker_fmt=hwd, walker_fmt=wd, walker_step=5, num_workers=0, device="cpu",
+                  eval_bs=4)
+        hk = dict(rk, pool_trees=24, fit_bs=8, max_epochs=3)
+        with contextlib.redirect_stdout(out):
+            hs.build_pools(hs.PoolConfig(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                                         run_fmt="rpool_s{s}", out_dir=d, pool_size=16, pool_bs=8, check_trees=8,
+                                         score_trees=8, calib_trees=8, num_workers=0, device="cpu", walker_bs=4))
+            ho.build_records(ho.RecordConfig(pool_fmt=os.path.join(d, "rpool_s{s}"), **rk))
+            hc = hv.HandoffConfig(pool_fmt=os.path.join(d, "rpool_s{s}"), **hk)
+            ho_ = hv.build_handoff(hc)[0]
+            assert hv.build_handoff(hc)[0] == ho_
+            hrep = hv.handoff_report([os.path.join(d, "rpool_s0")])
+        rp_ = os.path.join(d, "rpool_s0")
+        assert ho_["exact"] and set(ho_["checks"]) == {"pool", "score", "check"} and set(hrep) == {"gate", "exact"}
+        assert all(x["hs_equal"] and x["dec_differ"] == 0 and x["c1_unequal"] == 0 for x in ho_["checks"].values())
+        if ho_["n_pool"] == 0 or ho_["n_score"] == 0:          # the tiny walker: no valid first walk, no probe
+            assert ho_["probes"] is None and ho_["gate"] is False
+        assert ho_["cos"]["names"]["n"] > 0 and ho_["cos"]["names"]["min"] <= ho_["cos"]["names"]["max"] <= 1 + 1e-9
+        Cr = torch.load(os.path.join(rp_, hv.HANDOFF_PT), weights_only=False)
+        Or = torch.load(os.path.join(rp_, "own.pt"), weights_only=False)
+        assert Cr["pool"]["c1"].shape == (16, wm.config.width) and Cr["pool"]["c1"].dtype == torch.float32
+        assert torch.equal(Cr["score"]["tok"].long(), Or["score"]["dec"][:, 1].long())
+        # the oracle walker: step 5's pool, the own record, the handoff (consistent fakes), step 5's and step 6's runs
+        fake = _oracle_stoch(_share)
+        with um.patch.object(hw, "greedy_walks", fake), um.patch.object(hpr, "greedy_walks", fake), \
+                um.patch.object(ho, "own_walks", _fake_own_walks(wm.config.width)), \
+                um.patch.object(hv, "handoff_walks", _fake_handoff_walks(wm.config.width)), \
+                contextlib.redirect_stdout(out):
+            hs.build_pools(hs.PoolConfig(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                                         run_fmt="spool_s{s}", out_dir=d, pool_size=32, pool_bs=8, check_trees=8,
+                                         score_trees=8, calib_trees=8, num_workers=0, device="cpu", walker_bs=4))
+            sp = os.path.join(d, "spool_s0")
+            ho.build_records(ho.RecordConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, **rk))
+            hb = hv.build_handoff(hv.HandoffConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, **hk))[0]
+        assert hb["exact"] and set(hb["probes"]) == set(hv.PROBE_SETTINGS)
+        assert hb["gate"] == all(x["accuracy"] >= 0.9 for x in hb["probes"].values())
+        pf = hb["probes"]["c1_e1"]
+        assert pf["rows_fires"] + pf["rows_calm"] == 2 * hb["n_score"] and 1 <= pf["epochs"] <= 3 and hb["n_pool"] > 0
+        assert hb["probes"]["c1"]["rows_fires"] + hb["probes"]["c1"]["rows_calm"] == hb["n_score"]
+        assert -1 <= hb["cos"]["trees"]["min"] <= hb["cos"]["trees"]["mean"] <= hb["cos"]["trees"]["max"] <= 1 + 1e-9
+        jp = os.path.join(sp, hv.HANDOFF_JSON)
+        info = json.load(open(jp))
+        gate_was = info["gate"]
+        info["gate"] = True                                    # the tiny probe's verdict aside: training needs the gate
+        json.dump(info, open(jp, "w"))
+        kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
+                  probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=4, pool=sp, cutoff=0.9)
+        vk = dict(kw, step6_fmt=os.path.join(d, "o_s{s}_r{r}"), step5_fmt=os.path.join(d, "s5_s{s}_r{r}"))
+        with contextlib.redirect_stdout(out):
+            s5 = hs.train(hs.StochConfig(run_name="s5_s0_r0", cutoffs="0.7,0.9",
+                                         **{k: v for k, v in kw.items() if k != "cutoff"}))
+            ro = ho.train(ho.OwnConfig(run_name="o_s0_r0", step5_fmt=os.path.join(d, "s5_s{s}_r{r}"), **kw))
+            r = hv.train(hv.ValueConfig(run_name="v_s0_r0", **vk))
+            assert hv.train(hv.ValueConfig(run_name="v_s0_r0", **vk)) == r
+            assert hv.train(hv.ValueConfig(run_name="vcut", **vk), stop_after=2) == {"interrupted_at": 2}
+            again = hv.train(hv.ValueConfig(run_name="vcut", **vk))
+        assert set(r["eval"]) == set(hv.CELLS) and r["cutoff"] == 0.9 and r["device"] == "cpu"
+        # the reference and variant 1 equal step 6's cells: weights and scores
+        a = torch.load(os.path.join(d, "v_s0_r0", "ckpt_latest.pt"), weights_only=False)
+        b = torch.load(os.path.join(d, "o_s0_r0", "ckpt_latest.pt"), weights_only=False)
+        for c, c6 in hv.STEP6_CELL.items():
+            x, y = a["heads"][c], b["heads"][c6]
+            assert set(x) == set(y) and all(torch.equal(x[p_], y[p_]) for p_ in y), c
+            for q in ("H", "greedy"):
+                assert r["eval"][c][q] == ro["eval"][c6][q], (c, q)
+            assert r["coin"][c] == ro["coin"][c6]
+        assert r["eval"]["stageA_ref"]["H"] == s5["eval"][hv.STEP5_CELL]["H"]
+        conf = json.load(open(os.path.join(d, "v_s0_r0", "config.json")))
+        conf6 = json.load(open(os.path.join(d, "o_s0_r0", "config.json")))
+        assert conf["wf_scale"]["own_v1_h1e1"] == conf6["wf_scale"]["own_oracle_main"]
+        assert conf["wf_scale"]["stageA_ref"] == conf6["wf_scale"]["stageA_oracle_main"]
+        assert conf["handoff"]["gate"] and conf["handoff"]["exact"]
+        # variants 2 and 3 start from variant 1's weights but W_f; their values differ from the keys at entry 1 only
+        model, tt, dt, nn_, _ = load_walker(wd, "cpu", 5)
+        c1m = hp.load_c1(c1p, model, wd, "cpu", hp.C1_STEPS)
+        E = hp.name_embeddings(model)
+        P = torch.load(os.path.join(sp, "pool.pt"), weights_only=False)
+        O = torch.load(os.path.join(sp, "own.pt"), weights_only=False)
+        Cs = torch.load(os.path.join(sp, hv.HANDOFF_PT), weights_only=False)
+        idx = hl.pool_indices(0, 32, 8, 0)
+        b0 = collate([hd.episode("train", 0, int(i), tt["edges"], dt.num_targets, policy="deterministic",
+                                 failure_only=True) for i in idx])
+        b0 = hl.relabel(b0, P["nodes"][idx], P["valid"][idx])
+        b0["own_hs"], b0["own_c1"] = O["pool"]["hs"][torch.as_tensor(idx)], Cs["pool"]["c1"][torch.as_tensor(idx)]
+        fe = hp.frozen_features(model, c1m, b0, nn_, isolation(tt), dt.num_targets, False, E, conds=False)
+        f0 = hv.cell_features({"stageA": fe, "own": ho.own_features(fe, b0["own_hs"], b0, E, False)}, b0, E, False)
+        W = model.config.width
+        heads = {c: hm.TwinHintHeads(W) for c in hv.CELLS}
+        wf = hv.initialize(heads, 0, W, f0, "cpu")
+        assert {c: wf[c] for c in hv.CELLS} == conf["wf_scale"]
+        x1 = heads["own_v1_h1e1"].state_dict()
+        for c in ("own_v2_c1e1", "own_v3_c1"):
+            y = heads[c].state_dict()
+            assert all(torch.equal(x1[p_], y[p_]) for p_ in y if "w_f" not in p_)
+            kv = f0[c]["rec"]["a"]
+            assert isinstance(kv, hp.KV) and torch.equal(kv.keys, f0["own_v1_h1e1"]["rec"]["a"])
+            assert torch.equal(kv.values[:, 1:], b0["own_hs"].float()[:, 1:])
+            assert not torch.equal(kv.values[:, 0], kv.keys[:, 0])
+        v2 = f0["own_v2_c1e1"]["rec"]["a"].values[:, 0]
+        ar = torch.arange(len(idx))
+        assert torch.equal(v2, hp.key_entry1(b0["own_c1"].float()[:, None], E[b0["types"][ar, b0["a"]] - FIRST_NODE])[:, 0])
+        assert torch.equal(f0["own_v3_c1"]["rec"]["a"].values[:, 0], b0["own_c1"].float())
+        # the measurements: the flips, the coin splits
+        for c in hv.CELLS:
+            fl = r["flips"][c]
+            assert fl["both_equal"] and fl["n"] == r["n_score"] and fl["value_typed"] == hv.VALUE_TYPED[c]
+            assert (fl["match"]["value"] is None) == (c == "own_v3_c1")
+            cm = r["classes"][c]["favorite"]
+            for kind, conds in (("match", (0, 3)), ("mismatch", (1, 2))):
+                assert abs(fl[kind]["normal"] - sum(cm[k]["A"] for k in conds) / 2) < 1e-6
+            rc = r["retry_coin"][c]
+            assert abs(rc["all"] - r["eval"][c]["H"]["expected"]["acceptable"]["match"]) < 1e-12
+            assert rc["n_fires"] == r["coin_visited"]["n_fires"] and rc["n_calm"] == r["coin_visited"]["n_calm"]
+            assert abs(sum(rc[g] * rc[f"n_{g}"] for g in ("fires", "calm") if rc[f"n_{g}"]) / r["n_score"]
+                       - rc["all"]) < 1e-12
+        assert set(r["probes_final"]) == set(hv.CELLS) and [x["step"] for x in r["checks"]] == [0, 1, 2, 4]
+        # resume equals uninterrupted
+        c_ = torch.load(os.path.join(d, "vcut", "ckpt_latest.pt"), weights_only=False)
+        assert all(torch.allclose(c_["heads"][k][p_], a["heads"][k][p_]) for k in a["heads"] for p_ in a["heads"][k])
+        assert again["eval"]["own_v3_c1"] == r["eval"]["own_v3_c1"]
+        # the report: prediction 1 and the reference's checks on the same device
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm_ = hv.report([os.path.join(d, "v_s0_r0")])
+        txt = out.getvalue()
+        assert "The primary criterion" in txt and "The secondary criterion" in txt and "The readings" in txt
+        x = cm_["reproduction"][0]
+        assert x["v1_step6"]["equal"] and x["v1_step6"]["holds"] and x["ref_step6"]["holds"]
+        assert x["ref_step5"]["same_device"] and x["ref_step5"]["holds"]
+        assert cm_["predictions"]["1_reproduces"]["met"] and cm_["reference_check"] is True
+        assert cm_["predictions"]["4_secondary"]["met"] is None                       # one walker: long s1 missing
+        assert cm_["readings"]["swap"].startswith("not read")
+        assert cm_["readings"]["primary"] == hv.READ_PRIMARY[(cm_["passes"]["own_v2_c1e1"], cm_["passes"]["own_v3_c1"])]
+        # a different device: equal is not required, the tolerance is; step 5 is not compared
+        moved = dict(r, device="other")
+        rr = hv.reproduces(moved, ro, "own_v1_h1e1", "own_oracle_main_indep", False)
+        assert not rr["same_device"] and rr["holds"] is True and \
+            hv.reproduces(moved, s5, "stageA_ref", hv.STEP5_CELL, True)["holds"] is None
+        # refusals: the gate failing, inexact checks, a missing handoff
+        for change in (dict(gate=False), dict(exact=False)):
+            json.dump({**info, **change}, open(jp, "w"))
+            try:
+                hv.load_handoff(sp, O)
+                raise AssertionError(change)
+            except ValueError:
+                pass
+        json.dump({**info, "gate": gate_was}, open(jp, "w"))
+        try:
+            hv.load_handoff(os.path.join(d, "none"), O)
+            raise AssertionError("refused")
+        except FileNotFoundError:
+            pass
+        try:
+            hv.ValueConfig(run_name="x", **{**vk, "cutoff": 0.4}).validate()
+            raise AssertionError("refused")
+        except ValueError:
+            pass
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

@@ -39,6 +39,7 @@ import os
 import statistics
 import sys
 import time
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -235,6 +236,13 @@ def frozen_features(model, c1: C1Heads, bt: dict, n: int, isolate, num_targets: 
 
 # ---------------------------------------------------------------- the second merge
 
+class KV(NamedTuple):
+    """A record whose values differ from its keys (step 7, hint_value.py): keys [B, 3, W] feed fb_k, values [B, 3, W]
+    feed fb_v; both through fb_norm, the outcome entry u appended to each."""
+    keys: torch.Tensor
+    values: torch.Tensor
+
+
 class HintHeads(nn.Module):
     """The second merge and the two projections of one head set, width W (module docstring)."""
 
@@ -259,18 +267,24 @@ class HintHeads(nn.Module):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
 
-    def heads(self, o1: torch.Tensor, hs: torch.Tensor) -> tuple:
-        """(f [B, 2W], the attention [B, 2, 5]: null, h1, h2, h3, outcome)."""
+    def heads(self, o1: torch.Tensor, hs) -> tuple:
+        """(f [B, 2W], the attention [B, 2, 5]: null, h1, h2, h3, outcome). hs: the record's entries [B, 3, W], keys and
+        values alike (the original head, its computation unchanged), or a KV (keys and values apart)."""
         B, W = o1.shape
         u = self.u_fail.expand(B, W)
-        rec = torch.cat([self.fb_norm(hs.float()), u[:, None]], 1)                  # [B, 4, W]
+        if isinstance(hs, KV):
+            rec = torch.cat([self.fb_norm(hs.keys.float()), u[:, None]], 1)         # [B, 4, W]
+            val = torch.cat([self.fb_norm(hs.values.float()), u[:, None]], 1)
+        else:
+            rec = torch.cat([self.fb_norm(hs.float()), u[:, None]], 1)              # [B, 4, W]
+            val = rec
         qin = torch.cat([_unit(o1), u], -1)
         fs, att = [], []
         for i in range(2):
             q = self.fb_q[i](qin)
             s = torch.cat([(q * self.null_k[i]).sum(-1, keepdim=True), (self.fb_k[i](rec) @ q[..., None])[..., 0]], 1)
             a = (s / math.sqrt(W)).softmax(-1)
-            fs.append((a[:, 1:, None] * self.fb_v[i](rec)).sum(1))
+            fs.append((a[:, 1:, None] * self.fb_v[i](val)).sum(1))
             att.append(a)
         return torch.cat(fs, -1), torch.stack(att, 1)
 

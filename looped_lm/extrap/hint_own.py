@@ -1047,9 +1047,10 @@ class OwnConfig:
 
 
 def set_features(model, c1, st: dict, ow: dict, key: str, edges: int, nt: int, n: int, isolate, amp: bool,
-                 E: torch.Tensor, cut: float, eval_bs: int, device) -> tuple:
+                 E: torch.Tensor, cut: float, eval_bs: int, device, extra: dict = None) -> tuple:
     """One tree set's frozen features for scoring (the four conditions): ([(batch, {record: features})], the invalid
-    trees); st the pool run's set (sets.pt), ow the own record's (own.pt)."""
+    trees); st the pool run's set (sets.pt), ow the own record's (own.pt); extra: more per-tree tensors for the batches
+    ({name: [N, ...]}, the set's trees in order)."""
     tr = hd.episode_set(st["seed"], st["size"], edges, nt, "deterministic")
     if not torch.equal(tr["x"].long(), st["x"]) or not torch.equal(ow["x"], st["x"]):
         raise ValueError(f"the pool's {key} trees, the own record's and the regenerated set differ")
@@ -1058,6 +1059,7 @@ def set_features(model, c1, st: dict, ow: dict, key: str, edges: int, nt: int, n
     b["t_H0"], b["t_H1"] = hs.rule_tables(st, cut)
     b["own_hs"], b["lead_share"] = ow["hs"], ow["share"]
     b["coin"] = st["share"][:, COIN_PID] < cut
+    b.update(extra or {})
     keep = st["valid"]
     b = {k: v[keep] for k, v in b.items()}
     feats = hp.features_of_set(model, c1, b, n, isolate, nt, amp, E, eval_bs, device)

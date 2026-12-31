@@ -207,6 +207,7 @@ extrap/hint_indep.py    step 4 with independent merges: the shared and independe
 extrap/hint_assign.py   the uniform walker's objective over its defaults: the uniform pilot repeated from step 0 (--source, the pilot's run) with 14 head sets per job, {shared, independent} x {oracle, C1} x {old, new objective} and the independent controls under the new one; the new objective the mean over the eight default assignments (hint_data.assignment_tables) of the log of the retry's success; the expected success, the slot ablations on it, both argmax decodes, each slot's class probabilities, the match, the staged probes per merge copy, the device's name; the bench with the job's estimate; the criterion, the predictions, the readings, the report; the feedback heads of the shared new-objective cells from result.json (--heads): python -m looped_lm.extrap.hint_assign
 extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X randomized below a cutoff (the two most probable outputs, the runner-up handed over by a partial teacher); one pool job for the walkers (step 4's trees with the greedy and the forced walks, the leader's share, the check, score and calibration trees' tables, the reproduction check against step 4's pools, the pre-check and the choice of L and H: --mode pool, --precheck); one training job per walker and head seed, L and H together (J_old and J_new over the two tie tables, shared and independent merges, the controls, the greedy baselines); the cross-evaluation under greedy, L and H execution, the swap test, the criterion, the predictions, the readings, the report; a post-hoc check from the pools, no training (a best pair common to both tie outcomes, the rule policy at both maxima: --optimum): python -m looped_lm.extrap.hint_stoch
 extrap/hint_own.py      step 6, the walker's own states: the record from the hintable walker's own greedy first walk (iterations 2-4 by role: h1 decodes A, h2 has E(A) as input, h3 E(A1)); one record job for the walkers (own.pt beside step 5's pool, the check against step 5's first walks and paths, the pre-check for both records and the gate: --mode record, --precheck; the revised gate and condition: --mode revise, --revised; the diagnostic and the decision rule: --mode diagnose, --diagnosed; A at h2: --mode diagnose_h2, --diagnosed_h2; the diagnostic on the training runs' final weights, the mass on A2 by the own walker's margin at A, the amendment's decision rule, the head-form probe for B at h1: --mode inspect, --inspected); one training job per walker and head seed (14 head sets: {stage A, own} x {shared, independent} x {oracle, C1} under J_new at H, the own record's controls); step 5's scores at H, the favorite's mass on A split by the coin, greedy execution reported; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_own
+extrap/hint_value.py    step 7, the walker's committed action in the first value: the handoff job (c1, the hintable walker's own handoff after the step that decodes A, captured at inject_input on step 5's pool, score and check trees; own_handoff.pt beside own.pt; the checks against the own record and the handoff's definition; cos(E_hw(A), E_A(A)); the head-form probe for A at c1 and c1 + e1, the gate: --mode handoff, --handoff_report); one training job per walker and head seed (4 head sets, independent merges, oracle, J_new at H: step 6's stage A cell as the reference, the own keys with the values h1 + e1, c1 + e1, c1 at entry 1); step 5's scores and swap test, the key-only and value-only flips, the coin splits; the reproduction of step 6 (and step 5), the criteria, the predictions, the readings, the report: python -m looped_lm.extrap.hint_value
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -9687,6 +9688,171 @@ the diagnostic's tables above after they were produced. It is not a prediction.
 **Its test** is `docs/Deliberation_and_commitment.md` (discussion draft 3, 31 December 2026): change only the value
 of the first decision, replacing the walker's deliberation with its committed action. Step 7 runs it.
 
+## Hintable walker, step 7: the walker's committed action in the first value (recorded before any result)
+
+The reference is `docs/Deliberation_and_commitment.md` (discussion draft 3, 31 December 2026). Code: `hint_value.py`;
+`hint_pilot.KV` (a record whose values differ from its keys). This section records the design, the handoff job and
+its checks, the evaluation, the criteria, the predictions and the readings, before any result.
+
+**The question.** Step 6's own record let the head take its names from h₁, the state that chose A, which carries the
+walker's deliberation (the revised reading above). The test keeps everything as in step 6 and changes only the value
+of the first decision, replacing the walker's deliberation with its committed action.
+
+**c₁, the committed action.** The hintable walker hands its next iteration the embedding of the node it decoded,
+rescaled to rms(s₁) (`frozen.handoff_vector`, the hard handoff). c₁ is that vector after iteration 2, the step that
+decodes A: the walker's own embedding of A, E_hw(A), rescaled. It is the first argument of `inject_input` at
+iteration 3. The walkers inject linearly, so iteration 3's input is W_inj [c₁; e_q], not c₁ itself.
+
+**The handoff job** (one job, both walkers; `--mode handoff`). The first walk (query X, empty, empty) recomputed on
+step 5's pool, score and check trees exactly as the record job computed it (the same batches, on L40S, the record's
+device), with c₁ captured at `inject_input`. Written beside `own.pt`: `own_handoff.pt` (c₁ fp32 and its token, per
+set) and `own_handoff.json`. The checks, per set:
+1. The recomputed decodes equal the own record's on every tree.
+2. The token handed over is the record's A on every valid first walk.
+3. c₁ equals E_hw(A) rescaled to rms(s₁), `handoff_vector`'s computation recomputed: bit for bit on every tree.
+4. W_inj [c₁; e_q], recomputed, equals iteration 3's input: bit for bit on every tree.
+5. Reported: the recomputed h₁–h₃ against `own.pt` (equal, or the largest difference).
+
+Training refuses a handoff whose checks 1–4 aren't exact. Reported for context: cos(E_hw(A), E_A(A)) over the pool's
+valid first walks (mean, min, max) and over the node names. c₁ lives in the hintable walker's embedding space, while
+the type and the name projections use the stage A walker's.
+
+**The handoff job's gate** (added with the plan's approval). The head-form probe for A at c₁ and at c₁ + e₁, each as the
+head would see it, against the stage A name embeddings, with A among the tree's seven names. It is fit on the pool
+(the first 100,000 trees' valid first walks) and scored on the score trees, as step 6's diagnostic fit its probes. Both
+are reported, with the errors split by the coin. If either reads below 0.9 on either walker, we stop before training:
+the variants would then test the embedding space, not commitment. Training refuses a handoff whose gate fails.
+
+**The head sets.** Four per job, all with independent merges, the oracle requirement, the main arm, J_new at H = 0.99.
+The keys are step 6's for each record: (h₁ + e₁, h₂, h₃), e₁ = rms(h₁) unit(E_A(type)) (`key_entry1`). The values:
+
+| Cell | Keys | Values | Question (draft 3) |
+|---|---|---|---|
+| `stageA_ref` | stage A record | the keys | step 6's stage A cell, the reference |
+| `own_v1_h1e1` (variant 1) | own record | the keys: h₁ + e₁, h₂, h₃ | Does the walker's own record reproduce Step 6? |
+| `own_v2_c1e1` (variant 2) | own record | c₁ + e₁, h₂, h₃ | Does replacing deliberation with the committed action help? |
+| `own_v3_c1` (variant 3) | own record | c₁, h₂, h₃ | Can the observation reach the favorite through the key alone? |
+
+In variant 2, e₁ = rms(c₁) unit(E_A(type)), exactly as `key_entry1` adds it to h₁, so going from variant 1 to
+variant 2 changes only the base vector. The other entries' values stay the own h₂ and h₃, and the outcome entry is
+unchanged.
+
+**The value path.** `HintHeads.heads` takes either a tensor, used for keys and values alike, or a `KV`.
+- **A tensor:** the original head, its computation unchanged. The reference and variant 1 use it.
+- **A `KV`:** keys feed fb_k, values feed fb_v, both through fb_norm with the outcome entry appended. Variants 2
+  and 3 use it. No parameter is added.
+
+A `KV` whose values equal its keys gives the original head's outputs bit for bit, but not its gradients: fb_norm's
+gain and u_fail receive their two gradients summed in a different order (up to 1e-7 in a check). So variant 1 runs
+the tensor path, which is step 6's code.
+
+**Reproducing step 6.** Variant 1 and the reference can reproduce step 6's `own_oracle_main_indep` and
+`stageA_oracle_main_indep` bit for bit on the same device with four head sets instead of fourteen:
+- **Initialization:** each cell is reseeded with `torch.manual_seed(head seed)` before its HintHeads is drawn.
+- **Batches:** they come from `PoolStream(seed, head seed)`, independent of the head sets.
+- **Training:** each head set has its own optimizer and loss, and training draws on no global RNG.
+- **Precedent:** step 6's stage A cells reproduced step 5's bit for bit with 14 head sets instead of 32 where the
+  device matched.
+
+Variants 2 and 3 start from variant 1's weights except W_f, which is scaled on the step-0 batch with each cell's own
+input (the pilot's rule).
+
+**Training.** One job per walker and replicate, six in all; the head seed is s + 100 r. Any GPU (`${PART:-l40s}`),
+each job's device recorded. Step 6's schedule:
+- 10,000 steps of 128, AdamW at lr 1e-3 with warmup 200, weight decay 0.1, betas (0.9, 0.95), the clip at 1.0;
+- the checks at step 100 and every 500 steps, the probes every 2,000;
+- resumes from its checkpoint.
+
+**The evaluation,** on each run's final weights and the score trees' valid first walks, every cell:
+- **Step 5's scores at H:** expected overall, the retries per kind, the favorite-off drop, the classes, and greedy
+  execution reported.
+- **Step 5's swap test:** `hint_stoch.swap_test`, with the references G and C on the job's own trees, raw and as a
+  fraction. It runs on every seed of every cell, both walkers.
+- **Locating the route** (reported). The favorite's mass on A, flipped − normal, per kind, on the four conditions:
+  - the key-only flip in every cell: keys typed with the other type, the values as they are;
+  - the value-only flip where the value carries the type (the reference, variants 1 and 2).
+
+  A check: flipping both equals the other type's output bit for bit.
+- **Close calls** (reported). The favorite's mass on A on matched failures and the matched retry success (the retry
+  reaches A₂, the tie tables averaged), each where the coin fires under (empty, A₁) at H and where it doesn't.
+- **Also reported, as in step 6:** the attention per entry and the staged probes per merge copy.
+
+**The primary criterion is unchanged** (draft 3, verbatim). For each walker, at least two of three seeds must each
+reach 70% expected two-attempt success. In the same seeds, disabling the favorite must lose at least G/2 on matched
+retries. G is the gain from (empty, A₁) to (A, A₁) on each job's score trees.
+
+**The secondary criterion is the Step 5 swap test** (draft 3, verbatim). It runs after training on every seed of every
+cell, the stage A reference included:
+1. For each visited score tree and observed type, pair the same failed walk with two requirements, one matching and one
+   mismatching.
+2. Exchange the **full favorite distributions** in both directions. Each case keeps its own avoid distribution.
+3. Average exactly over hint pairs and coin outcomes, using the retry tables at H. Report normal minus swapped
+   acceptance for each kind, raw and divided by its reference.
+
+| Case | Accepted retry | Reference on the same trees, in (favorite, avoid) order |
+|---|---|---|
+| Match | Reaches A₂ | G, the gain from (empty, A₁) to (A, A₁) |
+| Mismatch | Reaches either leaf under B | C, the loss from (empty, A) to (A, A) |
+
+The criterion reuses Step 5's threshold on long s1: swapping must lower mismatched acceptance by at least C/2 in at least
+two of three seeds. Both walkers are reported, but only long s1 is read, because C is 10.16 points there and only 2.14
+on long s0. A favorite that ignores the observation has zero swap loss. A positive loss shows that adapting the favorite
+helps.
+
+**Predictions,** fixed before any result (draft 3, verbatim):
+1. **A check.** Variant 1 reproduces Step 6's own cell: bit for bit where the device matches Step 6's, within 0.005 in
+   expected success otherwise.
+2. **The primary read.** Variant 2 meets the primary criterion on both walkers.
+3. **Variant 3 improves on variant 1.** Its expected success exceeds variant 1's in the same seed by at least 0.05, in
+   at least two of three seeds, on both walkers.
+4. **Conditioning, on long s1.** Variant 2 meets the secondary criterion, with moderate confidence: Step 5's
+   independent cells lost 0.66–0.84 of the reference. Variant 3 meets it too, with low confidence.
+
+**Readings,** fixed now (draft 3, verbatim). The primary criterion first:
+
+| Primary result | Interpretation |
+|---|---|
+| Both 2 and 3 pass | Either value supports useful retries. The swap judges whether the favorite uses the observation. |
+| Only 2 passes | Keeping the observation in the value helped in these runs. |
+| Only 3 passes | Adding the observation to the value may interfere with reading the action. |
+| Neither passes | Changing the first value was insufficient. The keys and the remaining entries are still open questions. |
+
+Then the swap, on long s1, for the variants that pass the primary criterion:
+- **Variant 3 meets it:** the observation reaches the favorite through the key alone, and the design above stands.
+- **Variant 2 meets it and variant 3 doesn't:** the favorite uses the observation only when the value carries it.
+- **Neither meets it:** the favorite doesn't condition in these runs. The stage A reference shows whether the setup
+  still produces conditioning.
+
+**Decisions settled with the plan's approval:**
+1. **c₁'s check** is against the handoff argument up to the rescaling, plus the W_inj [c₁; e_q] recomputation. That
+   is what "the next step's input" means here.
+2. **The own handoff is kept:** the walker's own commitment is the point. cos(E_hw(A), E_A(A)) is reported for context.
+3. **e₁ in variant 2** is rms(c₁) unit(E_A(type)), exactly as `key_entry1` adds it to h₁.
+4. **The partition:** the training jobs use `${PART:-l40s}` as usual. Prediction 1 is scored by device name, whatever
+   each job lands on. Step 6's devices: an A100 80GB PCIe for long s0 r0 and long s1 r1, an A100-PCIE-40GB for the
+   other four.
+5. **Prediction 1 stays as the draft writes it,** variant 1 only. The reference's reproduction of step 6's stage A cell
+   (bit for bit on the same device, within 0.005 otherwise), and of step 5's where the device matches (bit for bit),
+   is reported beside it as a check. If either check fails, the run is examined before anything is read.
+6. **Prediction 4 is scored as written,** for variants 2 and 3, whether or not they pass the primary criterion. The swap
+   readings apply only to the variants that pass it. A variant passes the primary criterion when it meets it on both
+   walkers.
+
+**Commands.** The handoff job first; no bench. The limit comes from the record job, which took 8 minutes for both
+walkers; this one adds the probe's two pool fits per walker. It runs on L40S, the own record's device, so that the
+recomputed walks match the record bit for bit:
+
+```bash
+PART=l40s
+sbatch -p "${PART:-l40s}" -J extrap_blrVho --time=01:00:00 slurm/extrap.sbatch hint_value --mode handoff --walker_seeds 0,1
+# after the fetch (CPU): the checks, the cosines, the probes, the gate
+python -m looped_lm.extrap.hint_value --handoff_report checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
+```
+
+The six training jobs (`blrV_s{s}_r{r}`) are submitted once the handoff's checks are recorded here and pass. Estimated
+time: about 220 ms per step on an A100-40GB (step 5's and step 6's step times give about 177 ms fixed and 10 ms per
+head set), about 40 minutes per job.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -10425,3 +10591,16 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     the coin's groups, the first walk recomputed equals the record's; the amendment's rule against its terms by hand
     (one walker: it cannot hold); the head-form probe for B at h₁ (the preset: B the target, no rule, its own file); a
     missing run refused; the report.
+  - the committed action in the first value (`hint_value.py`, `hint_pilot.KV`): the original head (a tensor record)
+    equals the pre-step-7 code bit for bit, outputs and every parameter's gradient; a `KV` whose values equal its keys
+    gives the same outputs bit for bit; a `KV`'s attention is its keys' alone; `stage_tensors` reads a `KV`'s keys; the
+    matched retry success split by the coin recombines to `rule_scores`' acceptance. On the real tiny hintable walker:
+    the handoff walk decodes and keeps the states as `own_walks` does, bit for bit, c₁ points along E_hw(A), the capture
+    is removed after; the handoff job on a pool built with the real walker is exact on every set (written, read back).
+    With an oracle walker: one training job (the reference and variant 1 equal step 6's stage A and own independent
+    oracle cells trained on the same pool, weights and scores, and the reference step 5's; variants 2 and 3 start from
+    variant 1's weights but W_f, their values differ from the keys at entry 1 only, as defined); the flips (both flipped
+    equals the other type; the normal mass equals the classes'), the coin splits recombine; the report (prediction 1 and
+    the reference's checks on the same device; another device within the tolerance, step 5 not compared); an
+    interrupted run resumed equals an uninterrupted one; refusals (the gate failing, inexact checks, a missing
+    handoff, bad configs).
