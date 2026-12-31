@@ -8620,8 +8620,8 @@ def _fake_handoff_walks(width):
 
 def test_hint_value_runs():
     """Tiny runs of step 7 (hint_value.py): the handoff walk on the real tiny hintable walker decodes and keeps the
-    states as hint_own.own_walks does, bit for bit, its c1 points along the walker's embedding of A, and the capture is
-    removed after; the handoff job on step 5's pool built with the real walker is exact on every set (written, read
+    states as hint_own.own_walks does, bit for bit, its c1 points along the walker's embedding of A, its checks hold
+    with and without bf16 autocast, and the capture is removed after; the handoff job on step 5's pool built with the real walker is exact on every set (written, read
     back); with the oracle walker, one training job: the reference and variant 1 equal step 6's stage A and own
     independent oracle cells trained on the same pool (weights and scores), variants 2 and 3 start from variant 1's
     weights but W_f; the flips (both flipped equals the other type), the coin splits, the report (prediction 1 and the
@@ -8658,6 +8658,9 @@ def test_hint_value_runs():
         dec, _, _, st = ho.own_walks(wm, prompt, tr["x"].long(), n, iso, False, 4, "cpu")
         assert torch.equal(Hw["dec"], dec) and torch.equal(Hw["hs"], st) and "inject_input" not in vars(wm)
         assert bool(Hw["c1_equal"].all()) and bool(Hw["input_equal"].all()) and torch.equal(Hw["tok"], dec[:, 1])
+        Ha = hv.handoff_walks(wm, prompt, tr["x"].long(), n, iso, True, 4, "cpu")     # bf16 autocast, as on a GPU
+        assert bool(Ha["c1_equal"].all()) and bool(Ha["input_equal"].all()) and "inject_input" not in vars(wm)
+        assert torch.equal(Ha["c1"].to(torch.bfloat16).float(), Ha["c1"])               # the bf16 handoff, as handed over
         Ehw = wm.embed.weight[Hw["tok"]].float()
         cs = torch.nn.functional.cosine_similarity(Hw["c1"].double(), Ehw.double(), dim=-1)
         assert bool((cs > 1 - 1e-6).all()) and Hw["c1"].shape == (6, wm.config.width)

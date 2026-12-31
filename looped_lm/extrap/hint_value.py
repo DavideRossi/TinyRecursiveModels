@@ -77,7 +77,8 @@ def handoff_walks(wm, prompt: torch.Tensor, X: torch.Tensor, n: int, iso: bool, 
     """The first walk (query X, empty, empty) as hint_own.own_walks computes it (the same calls, in chunks of bs), with
     the handoff after iteration 2 captured at inject_input: {dec [N, n] tokens, hs [N, 3, W] (h1-h3, as own_walks'),
     c1 [N, W] fp32, tok [N] (the token handed over: iteration 2's decode), and per tree c1_equal (c1 equals the walker's
-    embedding of tok rescaled to rms(s1), handoff_vector's computation recomputed: bit for bit), input_equal
+    embedding of tok rescaled to rms(s1) in the dtype of the iteration-2 state, handoff_vector's computation
+    recomputed: bit for bit), input_equal
     (inject_input(c1, e_q), recomputed, equals iteration 3's input: bit for bit), the largest absolute differences}."""
     if n < max(ho.OWN_ITERS):
         raise ValueError(f"n_max = {n}: the record needs {max(ho.OWN_ITERS)} iterations")
@@ -110,9 +111,11 @@ def handoff_walks(wm, prompt: torch.Tensor, X: torch.Tensor, n: int, iso: bool, 
         lp = torch.stack(lps, 2)                                                    # [B, 1, n, V]
         dec = wids[lp.argmax(-1)][:, 0]                                             # [B, n]
         v, e, x3 = calls[1]                                                         # iteration 3's input
-        s1 = keep["states"][0]
+        s1, s2 = keep["states"][0], keep["states"][1]
         with torch.autocast(device_type=tok.device.type, dtype=torch.bfloat16, enabled=amp):
-            ref = handoff_vector(wm, "hard", s1, None, rms(s1).detach(), teacher=dec[:, 1, None, None], k=1,
+            # as frozen_readout calls it after iteration 2: scaled to rms(s1), cast to the dtype of s2, the state it
+            # hands over from (bf16 under autocast, while s1 is fp32)
+            ref = handoff_vector(wm, "hard", s2, None, rms(s1).detach(), teacher=dec[:, 1, None, None], k=1,
                                  dead_end=True)
             x3r = wm.inject_input(ref, e)
         out["dec"].append(dec.cpu())

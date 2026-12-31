@@ -9901,6 +9901,14 @@ the handoff. Diagnosed after the result, on the tiny walker on CPU with bf16 aut
 - **What this means.** The stored c₁ is the walker's actual handoff. The error is in the check, which the CPU tests
   ran without autocast.
 
+**A rerun with the same code** (submitted before the fix was applied): the same output in every check, probe and
+cosine, 3.6 and 3.3 minutes on L40S.
+
+**The fix** (after these results). Check 3 recomputes the handoff as `frozen_readout` calls `handoff_vector` after
+iteration 2: scaled to rms(s₁) and cast to the dtype of the iteration-2 state. The tiny walker's test now also runs the
+handoff walk under bf16 autocast on CPU, where the checks hold and c₁ is a bf16 value. Nothing else changes: c₁, the
+other checks, the probe and the gate are computed as before.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -10643,8 +10651,8 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     equals the pre-step-7 code bit for bit, outputs and every parameter's gradient; a `KV` whose values equal its keys
     gives the same outputs bit for bit; a `KV`'s attention is its keys' alone; `stage_tensors` reads a `KV`'s keys; the
     matched retry success split by the coin recombines to `rule_scores`' acceptance. On the real tiny hintable walker:
-    the handoff walk decodes and keeps the states as `own_walks` does, bit for bit, c₁ points along E_hw(A), the capture
-    is removed after; the handoff job on a pool built with the real walker is exact on every set (written, read back).
+    the handoff walk decodes and keeps the states as `own_walks` does, bit for bit, c₁ points along E_hw(A), its checks
+    hold with and without bf16 autocast, the capture is removed after; the handoff job on a pool built with the real walker is exact on every set (written, read back).
     With an oracle walker: one training job (the reference and variant 1 equal step 6's stage A and own independent
     oracle cells trained on the same pool, weights and scores, and the reference step 5's; variants 2 and 3 start from
     variant 1's weights but W_f, their values differ from the keys at entry 1 only, as defined); the flips (both flipped
