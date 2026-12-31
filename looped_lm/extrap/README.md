@@ -9052,6 +9052,46 @@ coin fires on 848 and not on 1,142; long s1 1,988 (10 invalid), 1,107 and 881. A
 reconstruction carried something the own states don't make readable to the merge (the probes say what)"; elsewhere
 "parity holds (neither learned)"; the secondary read: no learned own cell.
 
+### A diagnostic on the saved weights, and a candidate revision with its gate (recorded before computing)
+
+**The diagnostic** (reported, not read). One job, no training, on each run's final weights (`ckpt_latest.pt`, step
+10,000). It covers the four own main cells, with their stage A pairs beside them. Everything is on the 2,000 score
+trees' valid first walks, with the features rebuilt as in training's scoring (the four conditions, c = 2 r + a: (0, 0)
+and (1, 1) matched, (0, 1) and (1, 0) mismatched); the visited trees, unless stated otherwise.
+1. **The match and the retries:** whether each head set learned the match, and the expected retries per kind at H,
+   recomputed from the weights. Each is reported beside result.json's value and the difference; the job may run on
+   another device.
+2. **The class masses:** each slot's (favorite, disfavorite) mean mass per condition on empty, A, B, A₁, A₂ and the
+   rest (B₁ + B₂). Split by whether the coin fires under (empty, A₁) at H, with the trees in each group.
+3. **The attention:** each feedback head's mean attention per entry (null, h₁, h₂, h₃, outcome), on the matched and
+   the mismatched conditions, per merge copy (`attention_split`).
+4. **The staged probes:** A, A₁ and B per kind, per merge copy (the shared merge; the independent favorite's and
+   disfavorite's). The ridge probe to the stage A name embedding, the nearest of the tree's seven names, fit on even
+   trees and scored on odd (`probe_kinds`). Taken at S1 (each head's output, f₁ and f₂, and both together) and at S4
+   (o″ raw).
+
+**The candidate revision, decided now.** It applies if the diagnostic shows A routed from h₁ with the errors
+concentrated on close calls. "Routed from h₁" is read from the attention per entry and from A at S1 in the output of
+the head on h₁. The close calls are the trees where the coin fires under (empty, A₁) at H; the errors are read from the
+class masses on matched failures split by the coin. If it applies, the next draft attaches A's type to h₂ (the step
+whose input is A) instead of h₁, and keeps h₁ untyped in the record.
+
+**Its gate:** the head-form probe for A at the own h₂ with the type added as the head would see it. That means
+`key_entry1` at h₂'s RMS with the stage A name embeddings, a row per observed type. The probe is scored against the
+stage A name embeddings, fit on the pool as in the diagnostic (100,000 pool trees, the same fit and stop rule) and
+scored on the score trees. It must reach ≥ 0.9 on both walkers. It is computed in the same job and reported, with its
+errors split by the coin; the stage A h₂ with the type added is reported beside it. No training happens until the draft
+is approved.
+
+**Command** (one job; any GPU, the device recorded; no bench, the limit from the diagnostic's 1.4 minutes per walker
+and step 6's scoring):
+
+```bash
+sbatch -p "${PART:-l40s}" -J extrap_blrOinsp --time=01:30:00 slurm/extrap.sbatch hint_own --mode inspect --walker_seeds 0,1
+# after the fetch (CPU)
+python -m looped_lm.extrap.hint_own --inspected checkpoints/extrap/blrO_s?_r?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
