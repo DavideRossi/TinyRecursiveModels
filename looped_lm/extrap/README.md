@@ -9853,6 +9853,54 @@ The six training jobs (`blrV_s{s}_r{r}`) are submitted once the handoff's checks
 time: about 220 ms per step on an A100-40GB (step 5's and step 6's step times give about 177 ms fixed and 10 ms per
 head set), about 40 minutes per job.
 
+### Result of the handoff job (the gate passes on both walkers; check 3 fails on every tree, from the check's recomputation: no training)
+
+One job on L40S, the own record's device; 3.5 and 3.4 minutes (2.8 and 2.6 for the walks). Output of
+`hint_value --handoff_report`, as produced.
+
+**The checks:**
+
+| walker | trees | n | valid | decodes differ | token ≠ A | c1 ≠ E_hw(A) rescaled to rms(s1) (max diff) | input ≠ W_inj [c1; e_q] (max diff) | h1-h3 equal the record's (max diff) |
+|---|---|---|---|---|---|---|---|---|
+| long s0 | pool | 262,144 | 261,490 | 0 | 0 | 262144 (1.56e-02) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s0 | score | 2,000 | 1,997 | 0 | 0 | 2000 (1.56e-02) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s0 | check | 1,000 | 996 | 0 | 0 | 1000 (1.56e-02) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s1 | pool | 262,144 | 261,122 | 0 | 0 | 262144 (6.25e-02) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s1 | score | 2,000 | 1,990 | 0 | 0 | 2000 (6.21e-02) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s1 | check | 1,000 | 997 | 0 | 0 | 1000 (6.07e-02) | 0 (0.00e+00) | yes (0.00e+00) |
+
+**cos(E_hw(A), E_A(A))** (mean / min / max):
+- long s0: over the pool's 261,490 valid first walks 0.8760 / 0.7912 / 0.9195; over the 2,048 names 0.8750 / 0.7912 /
+  0.9195.
+- long s1: over 261,122 valid first walks 0.8758 / 0.7781 / 0.9301; over the names 0.8741 / 0.7781 / 0.9301.
+
+**The head-form probe for A** (fit on 99,767 and 99,603 pool trees, scored on 1,997 and 1,990 score trees; every fit
+ended by the stop rule):
+
+| walker | at | accuracy | its errors (coin fires / not) | epochs | loss: fit / score |
+|---|---|---|---|---|---|
+| long s0 | c1 | 1.0000 | 0.000 / 0.000 | 23 | 0.0242 / 0.0243 |
+| long s0 | c1 + e1 | 1.0000 | 0.000 / 0.000 | 23 | 0.0459 / 0.0464 |
+| long s1 | c1 | 1.0000 | 0.000 / 0.000 | 22 | 0.0234 / 0.0236 |
+| long s1 | c1 + e1 | 1.0000 | 0.000 / 0.000 | 23 | 0.0444 / 0.0448 |
+
+**The gate passes** on both walkers: A reads at 1.0000 from c₁ and from c₁ + e₁.
+
+**Checks 1, 2, 4 and 5 are exact.** The decodes and the tokens equal the record's on every tree, the input
+recomputation is bit for bit, and the states equal own.pt's.
+
+**Check 3 fails on every tree** (largest difference 1.56e-02 on long s0, 6.25e-02 on long s1), so training refuses
+the handoff. Diagnosed after the result, on the tiny walker on CPU with bf16 autocast:
+- **The cause.** Under autocast, s₁ is fp32 and every later state bf16. `handoff_vector` casts the handoff to the dtype
+  of the state at its iteration, bf16 after iteration 2. The check recomputed it with s₁ as that state, so in fp32.
+- **The evidence.**
+  - The captured c₁ equals the bf16 cast of that fp32 recomputation, bit for bit.
+  - A recomputation in the iteration-2 state's dtype equals c₁ bit for bit.
+  - Check 4 is exact because the injection map casts both vectors to the same bf16.
+  - The differences are of bf16's spacing at the vectors' magnitudes.
+- **What this means.** The stored c₁ is the walker's actual handoff. The error is in the check, which the CPU tests
+  ran without autocast.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
