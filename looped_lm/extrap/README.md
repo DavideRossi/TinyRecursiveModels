@@ -8589,7 +8589,7 @@ failures and 0.9749–0.9967 on mismatched ones; the mismatched share falls from
 both tree sets. Under greedy execution the misses equal the score trees' (A, A₁) and (empty, A) rows: 1 − 0.9975 and
 1 − 0.9955 on long s0, 1 − 0.9960 and 1 − 0.9940 on long s1.
 
-## Hintable walker, step 6: the walker's own states (the own cells learned in no cell on either walker; the stage A cells reproduce step 5; predictions 1 and 2 missed, 3 met, 4 not read; the diagnostic's rule fails: B gains 0.22–0.48 of what A loses)
+## Hintable walker, step 6: the walker's own states (the own cells learned in no cell on either walker; the stage A cells reproduce step 5; predictions 1 and 2 missed, 3 met, 4 not read; the diagnostic's rule fails: B gains 0.22–0.48 of what A loses; the revised reading: the head takes its names from h₁)
 
 The reference is `docs/Own_states_proposal.md` (discussion draft, 30 December 2026). Code: `hint_own.py`;
 `hint_walker.first_labels` (first_attempt's labels from a first walk). This section records the design and the record
@@ -9667,6 +9667,25 @@ pooled as the rule pools):
     below 0.90 (0.011–0.036) than at or above (0.003–0.010).
   - In the stage A cells, A₂ doesn't depend on the margin (0.008–0.015).
   - The margin is below 0.90 on 403 of 1,990 visited trees on long s0 and 537 of 1,988 on long s1.
+
+### The revised reading (formed after the fact, from the diagnostic)
+
+The amendment's rule failed, so the reading is revised here, before anything else. The revised reading is formed from
+the diagnostic's tables above after they were produced. It is not a prediction.
+
+**The head takes its names from h₁, the state that chose A.**
+- **In the own record, h₁ carries the walker's deliberation.** B reads from it at 0.7288 on long s0 and 0.6121 on
+  long s1, against 0.1838 and 0.1887 from the stage A h₁ (the head-form probe for B above; chance is 1 in 7).
+- **The favorite loses most of its mass on A, mostly to naming no child and partly to B.** In the independent cells
+  the favorite attends almost only to h₁: both of its heads at 0.93–0.995 in the own cells (table 3). On matched
+  failures its mass on A falls from 0.886–0.901 with the stage A record to 0.212–0.311 with the own (table 2).
+  - Where the coin fires, the fall is 64.7–68.0 points. Empty gains 0.466–0.518 and B gains 0.157–0.183.
+  - Where the coin doesn't fire, the fall is 58.5–60.6 points.
+- **The clean A in h₂ was not where the head looked.** A reads from the own h₂ at 1.0000 and 0.9995 (the A-at-h₂
+  result above). The own independent favorites' attention on h₂ is at most 0.013 (table 3).
+
+**Its test** is `docs/Deliberation_and_commitment.md` (discussion draft 3, 31 December 2026): change only the value
+of the first decision, replacing the walker's deliberation with its committed action. Step 7 runs it.
 
 ## Open directions
 
