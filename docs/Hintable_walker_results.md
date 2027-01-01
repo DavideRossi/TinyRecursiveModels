@@ -27,6 +27,13 @@ performance, about 72.8%. [The largest difference](#what-v4-recovered)
 came when the walker had chosen the right branch and a faulty product.
 It had to keep the branch and change the leaf.
 
+**A learned memory of the requirement cost the walker's own record
+twice as much.** When C1's retained requirement replaced the oracle
+([step 12][ret]), V3 lost 4.21–5.05 points on average against 2.08–2.85
+for the rebuilt record, and fell below 70%. It still conditioned on the
+requirement. Most of the extra cost appeared with the favorite turned
+off, in the avoid slot.
+
 ## The task
 
 The tree is X; A and B under X; A₁ and A₂ under A; B₁ and B₂ under B. A
@@ -44,7 +51,7 @@ The head's inputs:
 - **The failed walk's record:** h₁ decodes A and carries A's observed type;
   h₂ and h₃ carry A₁; the last entry is the outcome. In steps 1–8 the
   record is rebuilt by the frozen stage A walker, teacher-forced along the
-  path; steps 9–11 use the learned walker's own states.
+  path; steps 9–12 use the learned walker's own states.
 
 A second merge combines o′ and the record into o″. Two projections score
 2,049 names each, one for the favorite and one for the disfavorite. When
@@ -349,6 +356,45 @@ retries. On s0, V4 assigned A about 40–42% on both kinds of failure.
 The flip moved that probability by about one point and the swap had
 almost no effect. In V3 the flip moved it by 89–95 points on both walkers.
 
+**12. A retained requirement** ([proposal][rrdoc], [result][ret]). This
+is the README's step 9. C1's frozen merge replaced the oracle as the source
+of the requirement, for the stage A record and for V3, with all four cells
+in the same jobs. Expected overall at H, and the mean cost of replacing
+the oracle:
+
+| Record | Oracle, s0 / s1 | C1, s0 / s1 | Cost of C1, s0 / s1 |
+|---|---|---|---|
+| Stage A record | 0.7267–0.7293 / 0.7220–0.7236 | 0.6983–0.7015 / 0.6998–0.7038 | 2.85 / 2.08 points |
+| V3 | 0.7268–0.7297 / 0.7261–0.7285 | 0.6753–0.6795 / 0.6810–0.6876 | 5.05 / 4.21 points |
+
+- **V3 paid about twice the stage A cost.** The difference D was +1.8 to
+  +2.8 points in every seed, with means of +2.2 on long s0 and +2.1 on
+  long s1: the row "V3 pays more for replacing the oracle". Predictions 1,
+  3 and 5 were met; 2 (parity) and 4 (usefulness on long s1) missed.
+- **The two learned pieces still worked together, below the line.** V3·C1
+  conditioned on the requirement: on long s1 the swap cost it 0.089–0.094
+  against a threshold of 0.051, in every seed. Its favorite cleared G/2 in
+  every seed. But its expected overall stayed at 67.5–68.8%, so no long s1
+  seed passed both checks. A·C1 sat on the line, meeting the criterion in
+  2 of 3 seeds on each walker, once by 7e-6.
+- **C1's memory holds the requirement cleanly** (reported). Given only the
+  observed type and one fixed threshold per walker, C1's frozen readout
+  separated matches from mismatches with a ROC AUC of 0.994–0.997.
+- **The two records read the requirement by different routes**
+  (reported). Swapping the requirement in the attention query alone moved
+  the stage A favorite's mass on A by at most 0.0004; swapping it in the
+  gate and residual moved it by 0.43–0.82. V3 was the reverse: 0.69–0.95
+  through the query, at most 0.0009 through the gate and residual.
+- **Most of V3's extra cost appeared with the favorite off** (read after
+  the fact). With the favorite disabled, the oracle cells of the two
+  records succeeded on matched retries about equally often (0.69–0.77).
+  With C1, V3 fell to 0.62–0.67 against 0.66–0.74 for the stage A record: C1
+  cost V3's avoid slot 8.3 and 6.6 points of matched retries, against 3.5
+  and 3.3. The avoid slot switches through attention in both records. On
+  matched failures, its h₁ head put 0.076–0.099 of its attention on entry 1
+  in V3·C1, against 0.018–0.046 in A·C1. The favorite's own contribution
+  fell by 4.9 and 4.8 points in V3, against 3.5 and 2.1.
+
 ## Lessons
 
 **1. Where the log sits decides whether a hint that rarely matters gets a
@@ -441,6 +487,13 @@ conditions needs its own test, such as the swap, and which input carries
 the condition needs an intervention: mean attention can't establish the
 route.
 
+**9. A record that reads an exact input well can lose more with a learned
+one.** With the oracle, V3 matched the rebuilt record. With C1's retained
+requirement, which still separates matches from mismatches almost
+perfectly, V3 lost twice as much. The two records read the requirement by
+different routes, so a comparison made with one source of the requirement
+doesn't carry over to another.
+
 ## Predictions that missed
 
 - **The gate on the learned walker:** predicted to pass 3 of 3; it passed 0.
@@ -470,40 +523,34 @@ route.
 - **Step 11's reproduction, partial recovery and conditioning:** V1 missed
   the reproduction tolerance once, across devices; partial recovery held on
   long s1 only; V4's swap loss reached the line in 1 of 3 seeds.
+- **Step 12's parity and usefulness:** V3 paid 2.1–2.2 points more than the
+  stage A record for the retained requirement, and V3·C1 stayed under 70%
+  on long s1.
 
 Each of these is recorded in the README as produced, with its correction.
 
-## Proposed next test · V3 with a retained requirement
+## Proposed next test · commitment in the key
 
-*Plan for discussion. The four conditions have yet to run together.*
+*Plan for discussion.*
 
-V3 worked when the oracle supplied the requirement directly. Can the
-feedback head also use the requirement held in C1's learned memory?
-[The proposal](Retained_requirement_proposal.md) pairs the stage A
-reconstruction and V3 with both sources on the same walks. Compare
-the cost of replacing the oracle in each record, seed by seed. The
-primary question is whether those costs agree within one percentage
-point on average on each walker.
-
-**Equal costs and useful retries are separate findings.** Report the
-favorite's contribution when the branch is right and the swap loss
-when it is wrong. Split the change in overall success between those two
-cases. At equal costs, earlier scores suggest about 70.0% for V3 with
-C1 on s0 and 70.9% on s1. These projections lie close to the 70% line.
-
-Two checks need no extra training. First, can C1 judge whether the one
-observed type matches the requirement? Its earlier test let it choose
-between two types. Second, switch the requirement in the attention query
-alone, then in the gate and residual together. This tests where each
-head uses the requirement while the failed walk stays fixed.
+In V3 the first key still holds the walker's deliberation, h₁ + e₁. With
+C1's requirement, the avoid slot leaked more attention to entry 1 on
+matched failures than it did with the rebuilt record, whose first key is a
+clean copy of A. [The proposal](Committed_key_proposal.md) builds the first
+key from the committed action instead, c₁ + e₁, and leaves the value at c₁.
+With both sources of the requirement, it asks whether the cost of C1 then
+falls to the rebuilt record's. The same runs also ask, with the oracle,
+whether the deliberation in the key helps at all.
 
 ## Open questions
 
 - **Does deliberation help select the step?** V3 and V4 both kept
   h₁ + e₁ in the key. The type flip shows that the favorite uses e₁ in
-  V3. How much h₁ adds beyond the observation remains open.
-- **Acquiring the two facts.** The proposed comparison still supplies
-  both type embeddings. A later test could let the walker discover the
+  V3. How much h₁ adds beyond the observation remains open, and step 12
+  suggests it may cost something when the requirement is learned. The
+  proposed test addresses both.
+- **Acquiring the two facts.** Steps 9–12 still supply both type
+  embeddings. A later test could let the walker discover the
   branch type after committing to A, then use the same operation to
   acquire the requirement. Keep the two facts separate until feedback.
 - **Commitment without discrete actions.** c₁ came free with the hard
@@ -548,34 +595,36 @@ head uses the requirement while the failed walk stays fixed.
   token actually generated, then measure how much that pairing helps the
   model revise an attempt.
 
-[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Hintable_walker_proposal.md
-[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6011
-[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6231
-[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6363
-[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6456
-[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6748
-[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6838
-[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7030
-[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7316
-[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7364
-[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7639
-[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7731
-[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Uniform_walker_objective_proposal.md
-[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7950
-[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8035
-[stochdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Stochastic_walker_proposal.md
-[stochpre]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8145
-[stoch]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8340
-[posthoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8438
-[optimum]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8515
-[owndoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Own_states_proposal.md
-[own]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8985
-[h2]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8880
-[owndiag]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9147
-[ownread]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9673
-[dcdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Deliberation_and_commitment.md
-[handoff]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9913
-[value]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9998
-[cal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8155-L8177
-[v4doc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Deliberation_and_commitment_V4.md
-[raw]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L10316
+[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/docs/Hintable_walker_proposal.md
+[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L6012
+[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L6232
+[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L6364
+[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L6457
+[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L6749
+[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L6839
+[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L7031
+[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L7317
+[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L7365
+[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L7640
+[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L7732
+[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/docs/Uniform_walker_objective_proposal.md
+[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L7951
+[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8036
+[stochdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/docs/Stochastic_walker_proposal.md
+[stochpre]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8146
+[stoch]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8341
+[posthoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8439
+[optimum]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8516
+[owndoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/docs/Own_states_proposal.md
+[own]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8986
+[h2]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8881
+[owndiag]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L9148
+[ownread]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L9674
+[dcdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/docs/Deliberation_and_commitment.md
+[handoff]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L9914
+[value]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L9999
+[cal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L8156-L8178
+[v4doc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/docs/Deliberation_and_commitment_V4.md
+[raw]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10317
+[rrdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/docs/Retained_requirement_proposal.md
+[ret]: https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10779
