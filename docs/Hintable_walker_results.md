@@ -473,19 +473,39 @@ route.
 
 Each of these is recorded in the README as produced, with its correction.
 
+## Proposed next test · V3 with a retained requirement
+
+*Plan for discussion. The four conditions have yet to run together.*
+
+V3 worked when the oracle supplied the requirement directly. Can the
+feedback head also use the requirement held in C1's learned memory?
+[The proposal](Retained_requirement_proposal.md) pairs the stage A
+reconstruction and V3 with both sources on the same walks. Compare
+the cost of replacing the oracle in each record, seed by seed. The
+primary question is whether those costs agree within one percentage
+point on average on each walker.
+
+**Equal costs and useful retries are separate findings.** Report the
+favorite's contribution when the branch is right and the swap loss
+when it is wrong. Split the change in overall success between those two
+cases. At equal costs, earlier scores suggest about 70.0% for V3 with
+C1 on s0 and 70.9% on s1. These projections lie close to the 70% line.
+
+Two checks need no extra training. First, can C1 judge whether the one
+observed type matches the requirement? Its earlier test let it choose
+between two types. Second, switch the requirement in the attention query
+alone, then in the gate and residual together. This tests where each
+head uses the requirement while the failed walk stays fixed.
+
 ## Open questions
 
-- **Proposed next test.** Keep V3 and independent merges. Replace the
-  oracle requirement with the requirement retained by C1, and run the
-  oracle alongside it on the same walks. Can the head combine a learned
-  memory of what was required with the walker's own record of what it
-  tried? C1 still reads stage A states. Sharing the merge would be a
-  separate experiment.
 - **Does deliberation help select the step?** V3 and V4 both kept
   h₁ + e₁ in the key. The type flip shows that the favorite uses e₁ in
   V3. How much h₁ adds beyond the observation remains open.
-- **The observation is injected.** A's type reaches the record as an added
-  embedding, not through the walker's own processing.
+- **Acquiring the two facts.** The proposed comparison still supplies
+  both type embeddings. A later test could let the walker discover the
+  branch type after committing to A, then use the same operation to
+  acquire the requirement. Keep the two facts separate until feedback.
 - **Commitment without discrete actions.** c₁ came free with the hard
   handoff, as a language model's sampled token would. A loop that stays
   continuous has no such record, and what should count as its commitment is
