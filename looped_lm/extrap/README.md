@@ -10443,6 +10443,33 @@ reported, not read: V3 3 of 3, V1 and V4 0 of 3.
   - **The share of donors with the same A:** 0.0009 (entry 1) and 0.0003 (h₂) on long s0, 0.0005 and 0.0010 on long s1.
   - **The identity check** reproduces the normal output bit for bit in every cell, entry and seed.
 
+### Where V4 gained on long s1
+
+*Post hoc analysis of step 8, 1 January 2027.* The [paired scores](https://github.com/DavideRossi/TinyRecursiveModels/blob/98a7293fc83114392515ab85df19a41a6a7302c7/looped_lm/extrap/README.md#L10336-L10363)
+show a larger improvement over V1 on long s1 than on long s0. V4 itself reached almost the same mean
+on both walkers, 65.6% on s0 and 65.5% on s1. **Most of the gain on long s1 came from switching away
+from the wrong branch.**
+
+For a valid first walk, one quarter of cases succeed immediately, one quarter fail with the right type
+and half fail with the wrong type. Let M and U be the matched and mismatched retry success rates. U
+already includes the one-half chance of finding the working product after switching to B. The
+[per-tree score](hint_pilot.py#L423-L433) is therefore (1 + M + 2U) / 4.
+[Invalid first walks](hint_learned.py#L1202-L1217) count as zero and are identical across variants.
+
+- The three paired V4 − V1 gains on long s1 average **6.69 percentage points**.
+- Across seeds, M ranged from 0.673 to 0.686 for V1 and 0.693 to 0.733 for V4. Even pairing the highest
+  V4 rate with the lowest V1 rate gives (0.733 − 0.673) / 4 = 0.015, or about **1.5 points** overall.
+- Allowing for rounding, the matched contribution is below 1.53 points. Thus **more than three quarters**
+  of the overall gain came from mismatches. Both hints can affect those retries, so this calculation
+  leaves each slot's share of the gain open.
+
+**V3 gained most on the other case, keeping the right branch.** On long s1, matched retry success rose
+from 69.3–73.3% in V4 to 96.0–96.7% in V3. When we disabled the favorite, matched retry success fell
+by 2.5 points on average in V4 and 26.1 in V3. Even in the two V4 runs where the key flip moved the
+favorite's probability on A by over 40 points, the favorite added only 3.5 and 3.6 points. The
+[comparison across walkers](../../docs/Hintable_walker_results.md#what-v4-recovered) separates the
+response to the observation from the ability to name the branch reliably.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.

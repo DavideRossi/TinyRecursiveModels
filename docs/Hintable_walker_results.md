@@ -2,33 +2,30 @@
 
 *Latent reasoning project · Results · 1 January 2027*
 
-**In short.** The hintable walker asks a feedback head to turn a failed
-attempt and a retained requirement into two hints for a retry: a node to
-favor and a node to avoid. Over six experiments, the head learned to avoid
-and left the favorite unused. Each architectural explanation that was
-tested proved partly true, and none was the cause. The cause was the training objective.
-It averaged the retry's success over the walker's choices before taking the
-log, and that hid the value of a hint that matters only when the walker
-would otherwise choose wrong. Moving the log inside the walker's randomness
-asks for hints that work however the walker chooses. With that one change,
-the favorite was learned in 3 of 4 cells, against 0 of 4 with the old
-objective, through a shared merge as well as through independent ones
-([result][objective]). The result carries over to a learned walker that
-tosses a coin on close calls ([step 5][stoch]). There, the new objective
-taught the favorite in 3 of 4 cells and the old one in none, and the
-favorite learned to condition on the match wherever favoring A everywhere
-cost something.
+A failed walk gives the feedback head two jobs. It has to work out
+whether the first choice was worth keeping, then name the branch to
+favor or avoid on the retry. The experiments exposed two obstacles.
 
-Three further experiments asked whether the head can read the learned
-walker's own states instead of a record rebuilt by the frozen stage A
-walker ([step 9][own], [step 10][value], [step 11][raw]). Given the states
-as recorded, it learned in no cell. The state that chose A also carries
-the option the walker turned down, and the head took its names from there.
-Replacing only that decision's value with the action the walker actually
-handed on restored the reference's performance, and the observation
-reached the favorite through the key alone. Taking only the type out of
-the deliberative value recovered little on one walker and part of the gap
-on the other, and left the head 7–8 points short of the handoff on both.
+**The objective had to reward a hint that matters only sometimes.**
+In the early experiments the head learned to avoid a node but left the
+favorite unused. Averaging success over the walker's random choices
+before taking the log hid the cost of a bad choice. The new objective
+takes the log of expected retry success for each fixed draw of the
+walker's randomness, then averages those logs. With a record rebuilt
+by the frozen stage A walker, the new objective taught the favorite in
+three of four configurations, against none with the old objective.
+That result held with both the
+[procedural walker][objective] and the [learned walker][stoch].
+
+**Recording the action helped the walker keep a good decision.** The
+next experiments replaced the rebuilt record with the learned walker's
+own states ([step 9][own]) and tested which part of the record to read
+([step 10][value], [step 11][raw]). Using the raw state that weighed A
+against B gave about 65.5% expected two-attempt success on both walkers.
+Using the embedding of the chosen branch restored the reference's
+performance, about 72.8%. [The largest difference](#what-v4-recovered)
+came when the walker had chosen the right branch and a faulty product.
+It had to keep the branch and change the leaf.
 
 ## The task
 
@@ -298,27 +295,59 @@ paired controls.
 | V4: the raw state, h₁ | 0 of 3 / 0 of 3 | 0.655–0.657 / 0.647–0.659 |
 | V3: the handoff, c₁ | 3 of 3 / 3 of 3 | 0.727–0.728 / 0.728–0.729 |
 
-- **The committed action was not redundant, even for greedy walks.** V3
-  led V4 by 7.0–8.3 points in every seed on both walkers. Removing the type
-  from the value gained 0.8–1.6 points on long s0 and 2.7–9.0 on long s1.
-  The readings: long s0 "stays near V1", long s1 "partial recovery".
-- **Predictions 3 and 4 were met; 1, 2 and 5 missed.** V4 missed the
-  primary criterion on long s1, and V3's advantage in the favorite's mass
-  on A was larger where the coin fires (by 0.14 and 0.18 on average).
-  Partial recovery held on long s1 only, in 2 of 3 seeds. V4 met the swap
-  criterion on long s1 in 1 of 3 seeds; r0 missed the line by 0.0007. The
-  reproduction check missed once: V1 on long s1 r0 differed from step 10 by
-  0.0064, on a different device. Where the device matched, V1 and V3
-  reproduced step 10 bit for bit, and no verdict depends on the miss.
-- **The head read A from the first entry only** (reported). Permuting the
-  first value across trees removed nearly all of the favorite's mass on A
-  in V4 and in V3. Permuting h₂'s value moved it by at most 0.0016. The
-  clean A at h₂ went unused again.
-- **The key route formed on long s1 only** (reported; read after the
-  fact). Flipping the type in the key moved V4's favorite mass on A by
-  about 0.01 on long s0, where that mass was the same on both kinds of
-  failure (0.40–0.42). On long s1 the flip moved it by 0.41–0.42 in two
-  seeds and 0.135 in the third. V3's flips were 0.89–0.95 on both walkers.
+- **V3 led V4 in all six paired runs**, by 7.0–8.3 percentage points.
+  Removing the type from the value gained 0.8–1.6 points on long s0 and
+  2.7–9.0 on long s1. By the rules set before training, V4 stayed near V1
+  on long s0 and recovered part of the gap on long s1.
+- **Predictions 3 and 4 held.** As predicted, V4 missed the primary
+  criterion on long s1. V3's advantage in the favorite's probability on
+  A was larger on close calls by 14 and 18 percentage points on s0
+  and s1 respectively.
+- **Predictions 1, 2 and 5 missed.** Only s1 showed partial recovery
+  in two of three seeds, and only one s1 seed passed the swap test.
+  The reproduction check missed once. On a different device, V1 on
+  long s1 r0 differed from step 10 by 0.0064. Where the device matched,
+  V1 and V3 reproduced step 10 bit for bit. No verdict depends on the
+  miss.
+- **The favorite depended on the first value.** Permuting it across trees
+  left at most 0.0025 probability on the original A on matched failures
+  for both V3 and V4. Permuting the second value, h₂, changed that
+  probability by at most 0.0016, even though a [probe][h2] could recover
+  A from h₂ almost perfectly.
+
+### What V4 recovered
+
+*Post hoc analysis of the [paired runs][raw].* The table averages the
+three head seeds per walker at H. The last two columns give the change
+in matched retry success, in percentage points, from enabling the
+favorite while holding the avoid distribution fixed.
+
+| First value | Overall s0 | Overall s1 | Favorite on matches, s0 | Favorite on matches, s1 |
+|---|---:|---:|---:|---:|
+| V1 · h₁ + e₁ | 64.5% | 58.8% | −3.5 points | −1.4 points |
+| V4 · h₁ | 65.6% | 65.5% | −1.5 points | +2.5 points |
+| V3 · c₁ | 72.8% | 72.9% | +19.4 points | +26.1 points |
+
+**V4 reached almost the same score on both walkers.** Its larger gain on
+s1 reflects how far V1 fell there. Of the 6.7 points V4 gained on s1,
+[more than three quarters](../looped_lm/extrap/README.md#where-v4-gained-on-long-s1)
+came from wrong-type retries.
+
+**The handoff helped most when A was right and A₁ faulty.** The retry
+had to keep A and try A₂. On s1, V4 succeeded on 69–73% of these retries
+and V3 on 96–97%. On close calls the gap widened to 54–59% for V4
+against 95–96% for V3.
+
+**The favorite could respond to the type and still struggle to name A.**
+On s1, flipping the type in the key changed V4's probability on A by
+41, 42 and 14 percentage points across the three seeds. Swapping the
+favorite between matches and mismatches reduced the chance of switching
+to B by 5.01, 5.38 and 1.59 points. Only one seed cleared the 5.08-point
+threshold. Two seeds showed a substantial response to the observation,
+yet even in those runs the favorite added only 3.5–3.6 points on matched
+retries. On s0, V4 assigned A about 40–42% on both kinds of failure.
+The flip moved that probability by about one point and the swap had
+almost no effect. In V3 the flip moved it by 89–95 points on both walkers.
 
 ## Lessons
 
@@ -396,15 +425,15 @@ ideal favorite adds there (a post hoc measurement). With the favorite
 disabled, the heads still differed from their baselines, so the rest of the
 head changed too.
 
-**7. A record of decisions needs the decisions themselves.** The state that
-makes a choice also holds the alternatives it weighed. On close calls it
-doesn't say reliably which one won, and a head that reads names from it
-inherits the indecision. The action actually taken names the choice
-exactly, while the state can still steer selection through the key.
-Information elsewhere in the record doesn't help unless it sits where the
-selecting key points: the clean A at h₂ went unused. Taking the observation
-out of the deliberative value was not enough either: the raw state left the
-head 7–8 points short of the handoff.
+**7. Bind the action to the evidence from that decision.** After a failed
+walk, the head has two questions to answer. Should the retry keep this
+branch? Which branch did the walker take? In V3 the first key combined
+the decision state h₁ with the observed type e₁, and the value supplied
+the action c₁. This let the head use the observation to select the same
+entry that named the branch. A was also recoverable one step later, but
+the favorite made little use of that value. Recording the action helped
+even though the first walk was greedy and the state determined the
+choice.
 
 **8. A useful hint isn't necessarily a conditional one.** A favorite that
 ignores the observation can clear the usefulness criterion. Whether it
@@ -446,9 +475,15 @@ Each of these is recorded in the README as produced, with its correction.
 
 ## Open questions
 
-- **Own states beyond the oracle.** Step 10 used the oracle requirement and
-  independent merges. C1 still produces the requirement from stage A walker
-  states, and shared merges are untested with the new value.
+- **Proposed next test.** Keep V3 and independent merges. Replace the
+  oracle requirement with the requirement retained by C1, and run the
+  oracle alongside it on the same walks. Can the head combine a learned
+  memory of what was required with the walker's own record of what it
+  tried? C1 still reads stage A states. Sharing the merge would be a
+  separate experiment.
+- **Does deliberation help select the step?** V3 and V4 both kept
+  h₁ + e₁ in the key. The type flip shows that the favorite uses e₁ in
+  V3. How much h₁ adds beyond the observation remains open.
 - **The observation is injected.** A's type reaches the record as an added
   embedding, not through the walker's own processing.
 - **Commitment without discrete actions.** c₁ came free with the hard
@@ -456,11 +491,11 @@ Each of these is recorded in the README as produced, with its correction.
   continuous has no such record, and what should count as its commitment is
   open. Step 11 suggests the deliberative state is no substitute, even when
   walks are greedy.
-- **Why the key route formed on one walker only.** With the raw
-  deliberative value it formed on long s1 but not on long s0; with the
-  handoff, on both. One account, untested: favoring A on a mismatch costs
-  10.16 points on long s1 against 2.14 on long s0, so conditioning pays more
-  there, and an unreliable name may need that extra incentive.
+- **Why did V4 respond more strongly to the type on s1?** With the
+  handoff, the favorite responded strongly on both walkers. One possible
+  explanation for the split with the raw value is that favoring A while
+  avoiding it costs 10.16 points of revisions on long s1 and only 2.14 on
+  long s0. An unreliable name may need that extra incentive.
 - **Conditioning when it costs little.** On long s0 a collision costs 0.021
   of revisions at H, and the independent favorites still put 0.26–0.34 of
   their mass on A on mismatches. How small a cost conditioning responds to
@@ -486,11 +521,12 @@ Each of these is recorded in the README as produced, with its correction.
   head's hints exactly. With unrestricted latent feedback, that inner
   expectation has to be estimated, and the log of an estimate is biased:
   carrying the objective over is a research problem in its own right. A head
-  trained under sampling also kept part of its gain when the walker decoded
-  greedily, but the change was not confined to the hint it targets. Steps
-  9 and 10 add a design point: a head reading a model's own states should
-  take its values from the committed tokens and leave the states to the
-  keys.
+  trained under sampling kept part of its gain when the walker decoded
+  greedily. Training also changed how the head used the other hint.
+  Steps 9–11 suggest a test for language models that generate discrete
+  tokens. Pair the state that produced a token with the embedding of the
+  token actually generated, then measure how much that pairing helps the
+  model revise an attempt.
 
 [proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Hintable_walker_proposal.md
 [pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6011

@@ -125,3 +125,13 @@ Then the swap, on long s1, for the variants that pass the primary criterion:
 [rule]: https://github.com/DavideRossi/TinyRecursiveModels/blob/26a0dfd3d13ae8be1f3105ca4c2ffec2ec3ef571/looped_lm/extrap/README.md#L8280-L8281
 [collision]: https://github.com/DavideRossi/TinyRecursiveModels/blob/26a0dfd3d13ae8be1f3105ca4c2ffec2ec3ef571/looped_lm/extrap/README.md#L8344-L8349
 [swapfrac]: https://github.com/DavideRossi/TinyRecursiveModels/blob/26a0dfd3d13ae8be1f3105ca4c2ffec2ec3ef571/looped_lm/extrap/README.md#L8502-L8504
+
+## Follow-up after the V4 runs
+
+*1 January 2027 · Post hoc interpretation*
+
+**Keep the evidence and the action in the same record entry.** Suppose X → A → A₁ fails. The type learned on entering A tells the head whether to keep that branch. When A was right, the head also needs its name to send the walker back to A and try A₂.
+
+In the [paired comparison](Hintable_walker_results.md#what-v4-recovered), V3 and V4 used the same first key, $h_1+e_1$. Using the committed action $c_1$ as the value (V3) raised two-attempt success by 7.0–8.3 percentage points over using the raw state $h_1$ (V4) across the six paired runs. Permuting the first value almost erased the favorite's probability on A. Permuting the second value barely changed it, even though A could be decoded there.
+
+This supports recording the action at the step that produced it, even on greedy walks. How much the deliberative state contributes to the key beyond the observation remains open.

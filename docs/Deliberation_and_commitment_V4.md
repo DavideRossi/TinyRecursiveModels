@@ -62,3 +62,11 @@ Any other pattern is recorded and examined before it is read.
 [swap]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L9784-L9800
 [probe]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8814-L8834
 [next]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L10132-L10146
+
+## Follow-up after training
+
+*1 January 2027 · Post hoc interpretation*
+
+**Most of V4's gain on long s1 came from switching branches.** Only long s1 met the rule for partial recovery. V4 reached 65.6% on s0 and 65.5% on s1, while V3 reached 72.8% and 72.9%. Wrong-type retries accounted for more than three quarters of the 6.7 points V4 gained over V1 on s1. When A was right and A₁ faulty, the favorite added only 2.5 percentage points to matched retry success on s1, against 26.1 for V3.
+
+The conditioning prediction missed. V4's swap losses on s1 were 5.01, 5.38 and 1.59 points against a 5.08-point threshold. The first two seeds responded strongly to the type flip, but only one cleared the swap threshold. See the [experiment record](https://github.com/DavideRossi/TinyRecursiveModels/blob/98a7293fc83114392515ab85df19a41a6a7302c7/looped_lm/extrap/README.md#L10316-L10444) for all five predictions and the [results overview](Hintable_walker_results.md#what-v4-recovered) for the comparison across walkers.
