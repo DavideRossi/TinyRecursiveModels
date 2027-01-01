@@ -207,9 +207,11 @@ def first_merge(c1: C1Heads, req: dict, k, variant: str) -> torch.Tensor:
     return c1.merge(o, f)
 
 
-def key_entry1(hs: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-    """The record's hop entries with A's type added to entry 1 (h1 + rms(h1) unit(k))."""
-    return torch.cat([hs[:, :1] + rms(hs[:, :1]) * _unit(k)[:, None], hs[:, 1:]], 1)
+def key_entry1(hs: torch.Tensor, k: torch.Tensor, ref: torch.Tensor = None) -> torch.Tensor:
+    """The record's hop entries with A's type added to entry 1 (h1 + rms(h1) unit(k)). ref [B, 1, W]: the entry whose
+    RMS scales the type (entry 1 itself by default; step 10's permutation passes the recipient's own)."""
+    r = hs[:, :1] if ref is None else ref
+    return torch.cat([hs[:, :1] + rms(r) * _unit(k)[:, None], hs[:, 1:]], 1)
 
 
 @torch.no_grad()

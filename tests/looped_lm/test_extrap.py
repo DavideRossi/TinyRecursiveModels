@@ -9313,6 +9313,276 @@ def test_hint_retained_runs():
         assert not x["agree"] and x["spread"] == 0.5
 
 
+def test_hint_committed_runs():
+    """Tiny runs of step 10 (hint_committed.py) with the oracle walker: V3·O and V3·C1 equal step 9's (weights, scores,
+    flips, coin splits, classes, probes, swaps); V5 and V6 differ from V3 only in entry 1's key (the features; their
+    values are V3's tensors; the initial weights but W_f); V6's normalized first key per observed type; the permutation
+    (permuted_c1's rescaling; the key's observation term kept; the identity check; the same donors for both sources;
+    the seeds; the summaries; a failing check refused); the three-way cost split adds up; resume; the report (prediction
+    1 on the same device; step 9's stage A cost); the readings, the parity marks, the opposing flags and predictions 2-6
+    on edited runs; a reproduction miss recomputed with step 9's V3 scores."""
+    import contextlib
+    import copy
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_committed as hc
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_own as ho
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_raw as hr
+    from looped_lm.extrap import hint_retained as ht
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_value as hv
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import _unit, load_walker
+    from looped_lm.extrap.frozen import rms
+    from looped_lm.extrap.retention_data import FIRST_NODE, collate
+    V3O, V3C, V5O, V5C, V6O, V6C = hc.CELLS
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        wm = hl.load_hint_walker(hwd, "cpu")[0]
+        rk = dict(walker_seeds="0", hint_walker_fmt=hwd, walker_fmt=wd, walker_step=5, num_workers=0, device="cpu",
+                  eval_bs=4)
+        fake = _oracle_stoch(_share)
+        with um.patch.object(hw, "greedy_walks", fake), um.patch.object(hpr, "greedy_walks", fake), \
+                um.patch.object(ho, "own_walks", _fake_own_walks(wm.config.width)), \
+                um.patch.object(hv, "handoff_walks", _fake_handoff_walks(wm.config.width)), \
+                contextlib.redirect_stdout(out):
+            hs.build_pools(hs.PoolConfig(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                                         run_fmt="spool_s{s}", out_dir=d, pool_size=32, pool_bs=8, check_trees=8,
+                                         score_trees=8, calib_trees=8, num_workers=0, device="cpu", walker_bs=4))
+            sp = os.path.join(d, "spool_s0")
+            ho.build_records(ho.RecordConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, **rk))
+            hv.build_handoff(hv.HandoffConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, pool_trees=24,
+                                              fit_bs=8, max_epochs=3, **rk))
+        jp = os.path.join(sp, hv.HANDOFF_JSON)
+        info = json.load(open(jp))
+        info["gate"] = True                                    # the tiny probe's verdict aside: training needs the gate
+        json.dump(info, open(jp, "w"))
+        kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
+                  probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=4, pool=sp, cutoff=0.9)
+        tkw = dict(kw, step6_fmt=os.path.join(d, "o_s{s}_r{r}"), step5_fmt=os.path.join(d, "s5_s{s}_r{r}"),
+                   step8_fmt=os.path.join(d, "r_s{s}_r{r}"), step7_fmt=os.path.join(d, "v_s{s}_r{r}"))
+        kkw = dict(kw, step9_fmt=os.path.join(d, "t_s{s}_r{r}"))
+        with contextlib.redirect_stdout(out):
+            rt = ht.train(ht.RetainedConfig(run_name="t_s0_r0", **tkw))
+            rk_ = hc.train(hc.CommittedConfig(run_name="k_s0_r0", **kkw))
+            assert hc.train(hc.CommittedConfig(run_name="k_s0_r0", **kkw)) == rk_
+            assert hc.train(hc.CommittedConfig(run_name="kcut", **kkw), stop_after=2) == {"interrupted_at": 2}
+            again = hc.train(hc.CommittedConfig(run_name="kcut", **kkw))
+        assert set(rk_["eval"]) == set(hc.CELLS) and rk_["kind"] == "committed" and rk_["device"] == "cpu"
+        assert rk_["step9_run"] == os.path.join(d, "t_s0_r0") and rk_["step6_run"] is None and rk_["step5_run"] is None
+        ck = {n: torch.load(os.path.join(d, n, "ckpt_latest.pt"), weights_only=False)["heads"]
+              for n in ("t_s0_r0", "k_s0_r0", "kcut")}
+        same = lambda x, y: set(x) == set(y) and all(torch.equal(x[p_], y[p_]) for p_ in y)  # noqa: E731
+        # V3·O and V3·C1 are step 9's, bit for bit
+        for c in (V3O, V3C):
+            assert same(ck["k_s0_r0"][c], ck["t_s0_r0"][hc.STEP9_CELL[c]]), c
+            for k in ("eval", "coin", "retry_coin", "flips", "classes", "probes_final", "swaps"):
+                assert rk_[k][c] == rt[k][hc.STEP9_CELL[c]], (c, k)
+        assert rk_["identity"] == rt["identity"] and rk_["rows"] == rt["rows"]
+        # V5 and V6 differ from V3 only in entry 1's key; their values are V3's tensors
+        assert all(hv.source(c) == "c1" for c in (V3C, V5C, V6C)) and all(hv.source(c) == "oracle" for c in (V3O, V5O, V6O))
+        assert all(c not in hv.CELLS for c in (V5O, V5C, V6O, V6C))
+        model, tt, dt, nn_, _ = load_walker(wd, "cpu", 5)
+        c1m = hp.load_c1(c1p, model, wd, "cpu", hp.C1_STEPS)
+        E = hp.name_embeddings(model)
+        P = torch.load(os.path.join(sp, "pool.pt"), weights_only=False)
+        O = torch.load(os.path.join(sp, "own.pt"), weights_only=False)
+        Cs = torch.load(os.path.join(sp, hv.HANDOFF_PT), weights_only=False)
+        idx = hl.pool_indices(0, 32, 8, 0)
+        b0 = collate([hd.episode("train", 0, int(i), tt["edges"], dt.num_targets, policy="deterministic",
+                                 failure_only=True) for i in idx])
+        b0 = hl.relabel(b0, P["nodes"][idx], P["valid"][idx])
+        b0["own_hs"], b0["own_c1"] = O["pool"]["hs"][torch.as_tensor(idx)], Cs["pool"]["c1"][torch.as_tensor(idx)]
+        fe = hp.frozen_features(model, c1m, b0, nn_, isolation(tt), dt.num_targets, False, E, conds=True)
+        F = {"stageA": fe, "own": ho.own_features(fe, b0["own_hs"], b0, E, True)}
+        f0 = hv.cell_features(F, b0, E, True, hc.CELLS)
+        c1 = b0["own_c1"].float()
+        kt = E[b0["types"] - FIRST_NODE]
+        for a in (0, 1):
+            obs = rms(c1) * _unit(kt[:, a])
+            assert torch.equal(f0[V6O]["keys"][a][:, 0], obs)
+            assert torch.equal(f0[V5O]["keys"][a][:, 0], c1 + obs)
+            assert torch.equal(f0[V5O]["keys"][a], hv.cell_features(F, b0, E, True, ("own_v2_c1e1",))["own_v2_c1e1"]
+                               ["vals"][a])
+            for c in (V5O, V5C, V6O, V6C):
+                assert torch.equal(f0[c]["keys"][a][:, 1:], f0[V3O]["keys"][a][:, 1:]), (c, a)
+                assert f0[c]["vals"][a] is f0[V3O]["vals"][a] and isinstance(f0[c]["rec"][a], hp.KV)
+                assert f0[c]["rec"][a].values is f0[V3O]["vals"][a]
+                assert not torch.equal(f0[c]["keys"][a][:, 0], f0[V3O]["keys"][a][:, 0])
+            for o_, c_ in ((V5O, V5C), (V6O, V6C)):
+                assert f0[o_]["keys"][a] is f0[c_]["keys"][a]
+        for c in hc.CELLS:
+            assert all(f0[c][k] is f0[V3O][k] for k in f0[c] if k not in ("rec", "keys", "vals"))
+        # the same initial weights but W_f
+        W = model.config.width
+        heads = {c: hm.TwinHintHeads(W) for c in hc.CELLS}
+        conf = json.load(open(os.path.join(d, "k_s0_r0", "config.json")))
+        fa = hp.frozen_features(model, c1m, b0, nn_, isolation(tt), dt.num_targets, False, E, conds=False)
+        fa_ = hv.cell_features({"stageA": fa, "own": ho.own_features(fa, b0["own_hs"], b0, E, False)}, b0, E, False,
+                               hc.CELLS)
+        assert hv.initialize(heads, 0, W, fa_, "cpu", hc.CELLS) == conf["wf_scale"]
+        for c in hc.CELLS:
+            x, y = heads[V3O].state_dict(), heads[c].state_dict()
+            assert all(torch.equal(x[p_], y[p_]) for p_ in x if "w_f" not in p_), c
+        # V6's normalized first key: the same per observed type up to the normalization's eps and rounding
+        vk = rk_["v6_key"]
+        assert vk["max_diff"] < 1e-4 * vk["max_abs"] and vk["n_types"] >= 1 and vk["rms_c1"]["min"] > 0
+        # the permutation: the rescaling, the key's observation term, the identity check, the donors, the seeds
+        C = c1
+        vi = torch.arange(0, len(C), 2)
+        pi = hr.derangement(len(vi), 3)
+        Cp = hc.permuted_c1(C, vi, pi)
+        assert torch.equal(hc.permuted_c1(C, vi, torch.arange(len(vi))), C)
+        rest = torch.ones(len(C), dtype=torch.bool)
+        rest[vi] = False
+        assert torch.equal(Cp[rest], C[rest])
+        assert torch.allclose(rms(Cp[vi]), rms(C[vi]), rtol=1e-5)
+        assert torch.allclose(_unit(Cp[vi]), _unit(C[vi[pi]]), atol=1e-5)
+        base = f0[V5O]["vals"][0]
+        key = hp.key_entry1(torch.cat([Cp[:, None], base[:, 1:]], 1), kt[:, 0], ref=base[:, :1])
+        assert torch.equal(key[:, 1:], base[:, 1:]) and torch.allclose(key[:, 0] - Cp, rms(C) * _unit(kt[:, 0]), atol=1e-5)
+        assert torch.equal(hp.key_entry1(base, kt[:, 0], ref=base[:, :1]), hp.key_entry1(base, kt[:, 0]))
+        pr = rk_["permutations"]
+        assert set(pr) == set(hc.PERMUTED)
+        for c in hc.PERMUTED:
+            x = pr[c]
+            assert x["identity_equal"] and x["n"] == rk_["n_score"] and x["source"] == hv.source(c)
+            assert [r_["seed"] for r_ in x["draws"]] == [hc.PERM_SEED + i for i in range(hc.DRAWS)]
+            assert x["normal"]["overall"] == rk_["eval"][c]["H"]["expected"]["overall"]
+            assert x["normal"]["match"] == rk_["eval"][c]["H"]["expected"]["match"]
+            for k, y in x["summary"].items():
+                vs = [r_[k] for r_ in x["draws"]]
+                assert abs(y["mean"] - sum(vs) / len(vs)) < 1e-12 and y["min"] == min(vs) and y["max"] == max(vs)
+            assert all(r_[f"{k}_abs"] >= abs(r_[k]) - 1e-12 for r_ in x["draws"] for k in
+                       (f"{sl}_{kd}" for sl in hc.SLOTS for kd in ("match", "mismatch")))
+        assert [r_["donors"] for r_ in pr[V5O]["draws"]] == [r_["donors"] for r_ in pr[V5C]["draws"]]
+        assert len({r_["donors"] for r_ in pr[V5O]["draws"]}) == hc.DRAWS
+        vis_ = torch.arange(rk_["n_score"])
+        assert pr[V5O]["draws"][0]["donors"] == hc.donors_hash(vis_, hr.derangement(len(vis_), hc.PERM_SEED))
+        bad = {V5O: {**pr[V5O], "identity_equal": False}, V5C: pr[V5C]}
+        with um.patch.object(hc, "commitment_permutations", lambda h_, f_, E_, T_, n_, s_: bad[V5O if s_ == "oracle" else V5C]), \
+                contextlib.redirect_stdout(out):
+            try:
+                hc.train(hc.CommittedConfig(run_name="kbad", **kkw))
+                raise AssertionError("refused")
+            except RuntimeError:
+                pass
+        assert not os.path.exists(os.path.join(d, "kbad", "result.json"))
+        bad_sw = {"checks": {"both_equal": False}}
+        with um.patch.object(ht, "requirement_swaps", lambda *a_, **k_: bad_sw), contextlib.redirect_stdout(out):
+            try:
+                hc.train(hc.CommittedConfig(run_name="kbad2", **kkw))
+                raise AssertionError("refused")
+            except RuntimeError:
+                pass
+        assert not os.path.exists(os.path.join(d, "kbad2", "result.json"))
+        # the three-way cost split adds up to Delta
+        for v, (o_, c_) in hc.VARIANTS.items():
+            z = hc.cost_split(rk_, o_, c_)
+            assert abs(z["residual"]) <= hc.RESIDUAL and z["delta"] == hc.overall(rk_, o_) - hc.overall(rk_, c_)
+        # resume equals uninterrupted
+        assert all(torch.allclose(ck["kcut"][k][p_], ck["k_s0_r0"][k][p_]) for k in ck["k_s0_r0"]
+                   for p_ in ck["k_s0_r0"][k])
+        # the report: prediction 1 on the same device; step 9's stage A cost
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm = hc.report([os.path.join(d, "k_s0_r0")])
+        txt = out.getvalue()
+        for s_ in ("The permutation of the commitment", "The readings", "split in three", "Against step 9's stage A",
+                   "The predictions", "V6's first key"):
+            assert s_ in txt, s_
+        x = cm["reproduction"][0]
+        assert all(x[c]["equal"] and x[c]["holds"] for c in (V3O, V3C))
+        assert cm["predictions"]["1_reproduces"]["met"] is True and cm["residual_ok"] and cm["substituted"] is None
+        h0 = cm["historical"][0]["seeds"][0]
+        assert h0["found"] and h0["same_device"]
+        assert h0["delta_A"] == hc.overall(rt, ht.AO) - hc.overall(rt, ht.AC)
+        assert h0["minus_A"]["V5"] == cm["primary"][0]["seeds"][0]["cost"]["V5"] - h0["delta_A"]
+        assert cm["predictions"]["6_swap_s1"]["met"] is None
+        # edited runs: the readings (every matching row), the parity marks (inclusive), the opposing flags (strict)
+        q_ = 0.03125
+
+        def edit(s, rep, S=None, perm=None, dev="cpu"):
+            x = copy.deepcopy(rk_)
+            x.update(seed=s, replicate=rep, run=f"e_s{s}_r{rep}", step9_run="none", device=dev)
+            for c in hc.CELLS:
+                x["eval"][c]["H"]["expected"]["overall"] = (S or {}).get(c, 0.75)
+            for c, vals in (perm or {}).items():
+                for k, v in vals.items():
+                    x["permutations"][c]["summary"][k]["mean"] = v
+            return x
+        runs = lambda S, perm=None: [edit(s, i, S, perm) for s in (0, 1) for i in range(3)]  # noqa: E731
+        with um.patch.object(hc, "PARITY", q_):
+            cm = hc.compare(runs({V5C: 0.75 + q_, V6C: 0.75 - 2 * q_}))
+            p0 = cm["primary"][0]
+            assert p0["readings"]["V5"] == ["helps", "no_removal"] and p0["readings"]["V6"] == ["other"]
+            assert p0["mean"]["V5 g_C1"] == q_ and p0["parity"]["V5 g_C1"] and not p0["parity"]["V6 g_C1"]
+            assert p0["between"] == "below" and p0["mean"]["V6-V5 C1"] == -3 * q_
+            P_ = cm["predictions"]
+            assert P_["2_oracle_parity"]["met"] and P_["3_v5_c1"]["met"] and not P_["4_v6_vs_v5"]["met"]
+            cm = hc.compare(runs({V5C: 0.75 + 2 * q_, V5O: 0.75 - q_, V6C: 0.75 + 3 * q_, V6O: 0.75 - 2 * q_}))
+            p0 = cm["primary"][0]
+            assert p0["readings"]["V5"] == ["helps", "deliberation"] and p0["readings"]["V6"] == ["deliberation"]
+            assert p0["between"] == "within" and p0["mean"]["V6 E"] == -5 * q_
+            assert not cm["predictions"]["2_oracle_parity"]["met"] and cm["predictions"]["4_v6_vs_v5"]["met"]
+            cm = hc.compare(runs({V5C: 0.75 - q_, V6C: 0.75 + q_ + q_ / 2}))
+            assert cm["primary"][0]["between"] == "above" and cm["primary"][0]["readings"]["V5"] == ["no_removal"]
+            assert not cm["predictions"]["3_v5_c1"]["met"]
+            xs = [edit(0, i, {V5C: 0.75 + v}) for i, v in enumerate((2 * q_, -2 * q_, 0.0))] + \
+                 [edit(1, i, {V5C: 0.75 + v}) for i, v in enumerate((q_, -2 * q_, 0.0))]
+            cm = hc.compare(xs)
+            assert cm["primary"][0]["opposing"]["V5 g_C1"] and not cm["primary"][1]["opposing"]["V5 g_C1"]
+            assert not cm["primary"][0]["opposing"]["V6 g_C1"]
+        # prediction 5: the drop one-sided and inclusive; |the mean signed change| per slot and kind
+        ok = {"drop_overall": 0.0078125, "favorite_match": -0.046875, "avoid_mismatch": 0.046875}
+        assert hc.compare(runs(None, {V5O: ok, V5C: ok}))["predictions"]["5_permutation"]["met"]
+        assert hc.compare(runs(None, {V5O: {"drop_overall": -0.5}, V5C: ok}))["predictions"]["5_permutation"]["met"]
+        assert not hc.compare(runs(None, {V5O: ok, V5C: {"drop_overall": 0.015625}}))["predictions"]["5_permutation"]["met"]
+        cm = hc.compare(runs(None, {V5O: ok, V5C: {"avoid_match": -0.0625}}))
+        assert not cm["predictions"]["5_permutation"]["met"]
+        assert cm["predictions"]["5_permutation"]["checks"] == {f"s0 {V5O}": True, f"s0 {V5C}": False,
+                                                                f"s1 {V5O}": True, f"s1 {V5C}": False}
+        with um.patch.object(hc, "P5_DROP", 0.0078125), um.patch.object(hc, "P5_SLOT", 0.046875):
+            assert hc.compare(runs(None, {V5O: ok, V5C: ok}))["predictions"]["5_permutation"]["met"]
+        xs = runs(None)
+        xs[1]["permutations"][V5O]["draws"][0]["donors"] = "other"
+        cm = hc.compare(xs)
+        assert not cm["permutation"][0][V5O]["donors_agree"] and cm["permutation"][1][V5O]["donors_agree"]
+        # prediction 6 follows the swap test of V5·C1 and V6·C1 on long s1
+        cm = hc.compare(runs(None))
+        s1 = lambda c: cm["secondary"][f"s1 {c}"]["met"]  # noqa: E731
+        assert cm["predictions"]["6_swap_s1"]["met"] == (s1(V5C) and s1(V6C))
+        # a reproduction miss: the verdicts recomputed with step 9's V3 scores
+        s9 = copy.deepcopy(rt)
+        s9["device"] = "other"
+        s9["eval"]["own_v3_c1"]["H"]["expected"]["overall"] = 0.75                 # V3·O as the job's: g_O unchanged
+        s9["eval"]["own_v3_ret"]["H"]["expected"]["overall"] = 0.75 - 2 * q_
+        xs = runs(None)
+        for x in xs:
+            x["step9_run"] = "t9"
+        cm = hc.compare(xs, {"step9": {"t9": s9}})
+        assert cm["predictions"]["1_reproduces"]["met"] is False
+        ch = cm["substituted"]["changed"]
+        assert ch["predictions"]["job"]["3_v5_c1"] is False and ch["predictions"]["step9"]["3_v5_c1"] is True
+        s9["eval"]["own_v3_ret"]["H"]["expected"]["overall"] = 0.75 + 0.0078125
+        cm = hc.compare(xs, {"step9": {"t9": s9}})
+        assert cm["predictions"]["1_reproduces"]["met"] is False and "predictions" not in cm["substituted"]["changed"]
+        assert not cm["historical"][0]["seeds"][0]["same_device"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

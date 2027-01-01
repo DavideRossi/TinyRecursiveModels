@@ -33,7 +33,9 @@ Step 8 (hint_raw.py) trains three of these cells and a fourth, own_v4_h1 (the ow
 h1), through train's cells and extra arguments; with their defaults, step 7's job is unchanged. Step 9
 (hint_retained.py) adds two cells that read C1's o' instead of the oracle's (SOURCE_OF): stageA_ret (stageA_ref's
 record, step 6's stageA_c1_main_indep) and own_v3_ret (own_v3_c1's keys and values); every other cell reads the
-oracle's.
+oracle's. Step 10 (hint_committed.py) adds four cells whose keys differ from own_v3_c1's at the first entry alone
+(KEYED), values (c1, h2, h3): own_v5_c1 and own_v5_ret (entry 1's key c1 + rms(c1) unit(E_A(type)), key_entry1 on c1)
+and own_v6_c1 and own_v6_ret (rms(c1) unit(E_A(type)) alone), the _ret cells with C1's o'.
 """
 import argparse
 import dataclasses
@@ -47,7 +49,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from .data import isolation
-from .exclusion import _f, load_walker
+from .exclusion import _f, _unit, load_walker
 from .frozen import frozen_readout, handoff_vector, rms, walk_ids
 from .retention_data import FIRST_NODE, collate
 from . import hint_data as hd
@@ -62,12 +64,16 @@ from . import hint_walker as hw
 
 CELLS = ("stageA_ref", "own_v1_h1e1", "own_v2_c1e1", "own_v3_c1")
 SPLIT = {"stageA_ref": False, "own_v1_h1e1": False, "own_v2_c1e1": True, "own_v3_c1": True,   # a KV record
-         "own_v4_h1": True, "stageA_ret": False, "own_v3_ret": True}
+         "own_v4_h1": True, "stageA_ret": False, "own_v3_ret": True,
+         "own_v5_c1": True, "own_v5_ret": True, "own_v6_c1": True, "own_v6_ret": True}
 VALUE_TYPED = {"stageA_ref": True, "own_v1_h1e1": True, "own_v2_c1e1": True, "own_v3_c1": False, "own_v4_h1": False,
-               "stageA_ret": True, "own_v3_ret": False}
+               "stageA_ret": True, "own_v3_ret": False,
+               "own_v5_c1": False, "own_v5_ret": False, "own_v6_c1": False, "own_v6_ret": False}
 STAGE_A = ("stageA_ref", "stageA_ret")                          # the cells on the stage A record
 SOURCE, ARM = "oracle", "main"
-SOURCE_OF = {"stageA_ret": "c1", "own_v3_ret": "c1"}             # step 9: C1's o' (hint_pilot.first_merge, variant c1)
+SOURCE_OF = {"stageA_ret": "c1", "own_v3_ret": "c1",             # step 9: C1's o' (hint_pilot.first_merge, variant c1)
+             "own_v5_ret": "c1", "own_v6_ret": "c1"}             # step 10
+KEYED = {"own_v5_c1": "v5", "own_v5_ret": "v5", "own_v6_c1": "v6", "own_v6_ret": "v6"}   # step 10: entry 1's key
 
 
 def source(cell: str) -> str:
@@ -412,7 +418,9 @@ def load_handoff(pool: str, own: dict) -> tuple:
 def cell_features(F: dict, bt: dict, E: torch.Tensor, conds: bool, cells: tuple = CELLS) -> dict:
     """{cell: features} for the cells: F {stageA: hint_pilot.frozen_features, own: hint_own.own_features}; per cell rec
     (the head's input per observed type: a tensor, or a KV for the value-split cells), keys and vals (per observed type,
-    for the flips). bt carries own_hs [B, 3, W] and own_c1 [B, W]. own_v4_h1's values are own_hs as stored."""
+    for the flips). bt carries own_hs [B, 3, W] and own_c1 [B, W]. own_v4_h1's values are own_hs as stored. Step 10's
+    cells (KEYED) take own_v3_c1's value tensors and their own keys: entry 1 c1 + e1 (V5, key_entry1 on c1) or e1 =
+    rms(c1) unit(E_A(type)) alone (V6, key_entry1's observation term), entries 2 and 3 (h2, h3)."""
     ats = (0, 1) if conds else ("a",)
     kt = E[bt["types"] - FIRST_NODE]
     ar = torch.arange(len(kt), device=kt.device)
@@ -423,10 +431,17 @@ def cell_features(F: dict, bt: dict, E: torch.Tensor, conds: bool, cells: tuple 
     if "own_v4_h1" in cells:
         raw = bt["own_hs"].float()                                                                # (h1, h2, h3)
         vals["own_v4_h1"] = {a: raw for a in ats}
+    kk = {}                                                      # step 10: (c1 + e1, h2, h3) and (e1, h2, h3)
+    if any(KEYED.get(c) == "v5" for c in cells):
+        kk["v5"] = {a: hp.key_entry1(base, pick(a)) for a in ats}
+    if any(KEYED.get(c) == "v6" for c in cells):
+        kk["v6"] = {a: torch.cat([rms(base[:, :1]) * _unit(pick(a))[:, None], base[:, 1:]], 1) for a in ats}
+    for c in KEYED:
+        vals[c] = vals["own_v3_c1"]                                                           # V3's value tensors
     out = {}
     for cell in cells:
         fe = F["stageA"] if cell in STAGE_A else F["own"]
-        keys = {a: fe["rec"][a] for a in ats}
+        keys = kk[KEYED[cell]] if cell in KEYED else {a: fe["rec"][a] for a in ats}
         if SPLIT[cell]:
             vs = vals[cell]
             out[cell] = {**fe, "rec": {a: hp.KV(keys[a], vs[a]) for a in ats}, "keys": keys, "vals": vs}

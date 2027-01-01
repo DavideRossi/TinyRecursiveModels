@@ -210,6 +210,7 @@ extrap/hint_own.py      step 6, the walker's own states: the record from the hin
 extrap/hint_value.py    step 7, the walker's committed action in the first value: the handoff job (c1, the hintable walker's own handoff after the step that decodes A, captured at inject_input on step 5's pool, score and check trees; own_handoff.pt beside own.pt; the checks against the own record and the handoff's definition; cos(E_hw(A), E_A(A)); the head-form probe for A at c1 and c1 + e1, the gate: --mode handoff, --handoff_report); one training job per walker and head seed (4 head sets, independent merges, oracle, J_new at H: step 6's stage A cell as the reference, the own keys with the values h1 + e1, c1 + e1, c1 at entry 1); step 5's scores and swap test, the key-only and value-only flips, the coin splits; the reproduction of step 6 (and step 5), the criteria, the predictions, the readings, the report: python -m looped_lm.extrap.hint_value
 extrap/hint_raw.py      step 8, does the feedback head need the committed action: step 7's training (hint_value.train) with three head sets (the own keys; values h1 + e1, c1, raw h1 at entry 1: V1, V3, V4); step 5's scores and swap test, the key-only flip, the coin splits, the value permutations on V3 and V4 (entry 1, then h2; derangements of the visited score trees, 5 seeded draws, the identity check); the paired differences, the reproduction of step 7, the criteria, predictions 1-5, the readings, the report: python -m looped_lm.extrap.hint_raw
 extrap/hint_retained.py step 9, can the walker revise a choice using a retained requirement: step 7's training (hint_value.train) with four head sets (A·O, A·C1: the stage A record with the oracle's or C1's o'; V3·O, V3·C1: V3's keys and values with either); step 5's scores and swap test, the flips, the coin splits; diagnostic 1 (C1's readout on a single type: raw scores, one threshold from the check trees, the AUC and balanced accuracy on the score trees); diagnostic 2 (the requirement swaps: query and gate-plus-residual apart, with checks); Delta_A, Delta_V3, D and the parity row, the cost split, the criteria, the reproduction of steps 6 and 8, predictions 1-5, the report: python -m looped_lm.extrap.hint_retained
+extrap/hint_committed.py step 10, what does the first key need: step 7's training (hint_value.train) with six head sets (V3, V5, V6 by the oracle's or C1's o'; entry 1's key h1 + e1, c1 + e1 or e1 alone; values (c1, h2, h3)); step 5's scores and swap test, the flips, the coin splits, step 9's requirement swaps; the permutation of the commitment in V5's key (the identity check; the drop in expected success, each slot's change on A); V6's normalized key; g_C1, g_O, E and V6 - V5 with the parity marks and readings, the three-way cost split, step 9's stage A cost, the criteria, the reproduction of step 9, predictions 1-6, the report: python -m looped_lm.extrap.hint_committed
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -11060,6 +11061,314 @@ visited score trees, 1,107 and 881 of long s1's; per seed):
 - The matched retry success is lower where the coin fires in every cell, most in V3·C1 (by 0.08–0.10 on long s0 and
   0.06–0.08 on long s1) and A·C1 (0.11–0.12 and 0.06–0.09), least in V3·O (0.01–0.03).
 
+## Hintable walker, step 10: what does the first key need?
+
+The reference is `docs/Committed_key_proposal.md` (draft 2, 1 January 2027). Code: `hint_committed.py`, which runs
+step 7's training (`hint_value.train`) over six cells. This section records the design, the scores, the permutation,
+the reported measures, the predictions and both reading tables, before any result. The passages marked "draft 2,
+verbatim" are the draft's text; only its reference-style links are written inline and its headings as bold labels.
+
+**The question** (draft 2, verbatim).
+
+After a failed walk through A, the feedback head must decide whether to keep A and try its other child, or abandon A. The requirement tells it what to look for. Which entry it reads is chosen by the keys. **Does the first key need the walker's deliberation, the action it committed to, or only the observation?**
+
+[Step 9](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10779) replaced the oracle with C1's retained requirement. V3 paid about twice what the stage A record paid: 5.05 and 4.21 points of expected overall success on average, against 2.85 and 2.08, with the difference positive in every seed. C1's memory still separates matches from mismatches almost perfectly: its frozen readout reached a [ROC AUC of 0.994–0.997](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10936-L10956) from the observed type alone. So the extra cost lies in how V3 reads the requirement, not in what C1 keeps.
+
+**Where the extra cost appeared** (draft 2, verbatim).
+
+The following is read after the fact, from step 9's recorded [retries](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10923-L10934) and [favorite-off drops](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10847-L10860).
+
+- **The largest part appeared with the favorite turned off.** With only the avoid distribution, the two oracle cells succeeded on matched retries about equally often (0.69–0.77). With C1, V3 fell to 0.62–0.67, against 0.66–0.74 for the stage A record. In overall success, that part is about 54% of V3's extra cost on long s0 and 38% on long s1. Mismatched retries account for about 30% on each walker, and the favorite's own contribution on matched retries for the rest.
+- **The avoid slot switches through attention in both records.** On mismatched failures its h₁ head attends to entry 1; on matched failures it shouldn't. In V3·C1 that head put 0.076–0.099 of its attention on entry 1 on matched failures, against 0.018–0.046 in A·C1 ([attention](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10988-L11019)). With the oracle the leaks were 0.015–0.033 in V3 and 0.005–0.012 in the stage A record. Entry 1's value in V3 is the clean action c₁, so a leak there tells the avoid slot to avoid A on a retry that should keep it.
+- **The two C1 cells differ in their first key.** Attention depends only on the query and the keys. Both C1 cells build the query from C1's o′, but their first keys differ. The stage A record's h₁ is a clean copy of A. V3's h₁ is the walker's deliberation, from which B, the branch it turned down, [reads at 0.73 and 0.61](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L9674).
+
+**A possible account, untested.** The switch needs a margin between the query and the key. The oracle's query is strong enough to switch cleanly over either key. C1's softer query switches cleanly over a clean key but leaks over a deliberative one.
+
+**Three first keys** (draft 2, verbatim).
+
+| Variant | First key | First value | Requirement sources |
+|---|---|---|---|
+| V3 | $h_1+e_1$ · deliberation and observation | $c_1$ | Oracle and C1 |
+| **V5** | $c_1+e_1$ · commitment and observation | $c_1$ | Oracle and C1 |
+| **V6** | $e_1$ · observation alone | $c_1$ | Oracle and C1 |
+
+V5 adds $e_1$ to $c_1$ as V3 adds it to $h_1$: $c_1+\mathrm{rms}(c_1)\,\mathrm{unit}(E(\text{type}))$. V6 uses V5's observation term alone, with the same key normalization. After the head's normalization, V6's first key is the same for every tree with the same observed type. Both new keys omit the walker's deliberation at the first decision. Both keep the actual handoff $c_1$ as the value and all the walker's later states.
+
+Six head sets per job: V3, V5 and V6, each with the oracle and with C1. V3 is the paired control. Everything else follows [step 9's protocol](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10474-L10599): the keys of entries 2 and 3, the outcome entry, independent merges, the main arm, $J_{\mathrm{new}}$ at $H=0.99$, the batches, the initialization procedure, 10,000 steps, and C1's o′ recomputed by its frozen merge. Six jobs, long s0 and s1 with three head seeds each, on any GPU with the device recorded. Step 9's stage A scores serve as historical references, with device differences flagged.
+
+**The head sets.** Six per job, all with independent merges, the main arm, J_new at H = 0.99, values (c₁, h₂, h₃)
+and the keys of entries 2 and 3 (h₂, h₃):
+
+| Cell | Label | Entry 1's key | o′ | Reproduces |
+|---|---|---|---|---|
+| `own_v3_c1` | V3·O | h₁ + rms(h₁)·unit(E_A(type)) | the oracle's | step 9's V3·O |
+| `own_v3_ret` | V3·C1 | the same | C1's | step 9's V3·C1 |
+| `own_v5_c1` | V5·O | c₁ + rms(c₁)·unit(E_A(type)) | the oracle's | new |
+| `own_v5_ret` | V5·C1 | the same | C1's | new |
+| `own_v6_c1` | V6·O | rms(c₁)·unit(E_A(type)) | the oracle's | new |
+| `own_v6_ret` | V6·C1 | the same | C1's | new |
+
+- **V5's first key** is `hint_pilot.key_entry1` applied to c₁, as it is applied to h₁ in V3. It equals step 7's V2
+  value, bit for bit.
+- **V6's first key** is V5's observation term alone, rms(c₁)·unit(E_A(type)). The head's `fb_norm` normalizes each
+  key entry, so the scale rms(c₁) drops out, apart from the norm's eps (1e-5) and rounding.
+- **C1's o′** is recomputed in every batch and every scored set from C1's frozen merge (`--c1 blrC_c1_main_s{s}`) and
+  the requirement walk, through `hint_pilot.first_merge`, as in steps 5–9.
+- **The handoff c₁** is step 7's stored one (`own_handoff.pt` in the pool), loaded through `load_handoff`.
+- **Everything else is step 9's:**
+  - the score and check trees;
+  - the batches (`PoolStream(seed, head seed)`);
+  - the initialization: per cell, `torch.manual_seed(head seed)`, then W_f scaled on the step-0 batch with the
+    cell's own input, so every cell starts from V3·O's weights except W_f;
+  - 10,000 steps of 128, AdamW at lr 1e-3, warmup 200, weight decay 0.1, betas (0.9, 0.95), the clip at 1.0;
+  - the checks at step 100 and every 500, the probes every 2,000; resume from the checkpoint.
+- Step 9's stage A cells are not rerun. Their scores are historical references, read from step 9's jobs
+  (`blrT_s{s}_r{r}`).
+
+**How V5 and V6 enter the code,** with every existing cell unchanged:
+- `hint_value.py`:
+  - `SPLIT`, `VALUE_TYPED` and `SOURCE_OF` get entries for the four new cells. They are `KV` cells whose values carry
+    no type, and the `_ret` cells read C1's o′.
+  - `KEYED` maps each new cell to its first key. `cell_features` builds V5's and V6's keys only when such a cell is in
+    the job, as it builds V4's values. The `_ret` cells share their oracle twin's tensors, and all four take V3's value
+    tensors. V3's keys still come from the own record's features.
+- `hint_pilot.key_entry1` takes an optional `ref`, the entry whose RMS scales the type. It defaults to entry 1 itself,
+  so every existing call computes what it did. The permutation passes the recipient's own c₁.
+- `hint_committed.py`: the configuration (`step9_fmt`, the run names), the swaps, the permutation and V6's key check
+  through the `extra` hook, the scores, the cost splits, the criteria, the reproduction, predictions 1–6, the readings
+  and the report.
+
+**The one-time check of the old code against the new.** Three tiny runs were trained with the committed code
+(`looped_lm` as of `daa5949`) and with the new code, from the same pool, on the tests' oracle walker on CPU:
+- a four-cell step-7 run;
+- a three-cell step-8 run;
+- a four-cell step-9 run.
+
+For all three, **result.json (apart from the run name), every weight and config.json are equal, bit for bit.**
+
+**The tests** (`test_hint_committed_runs`) check, on one tiny job:
+- V3·O and V3·C1 equal step 9's code's cells bit for bit: the weights, the scores, the flips, the coin splits, the
+  classes, the probes and the swaps.
+- V5 and V6 differ from V3 only in entry 1's key. Entries 2 and 3 of their keys equal V3's. Their values are V3's
+  value tensors. Entry 1 is exactly c₁ + rms(c₁)·unit(E) for V5 and rms(c₁)·unit(E) for V6. Every cell starts from
+  V3·O's weights except W_f.
+- V6's normalized first key is the same for every tree with the same observed type, within a tolerance.
+- The permutation: the rescaling, the key's observation term kept, the identity check, the same donors for both
+  sources, the seeds and the summaries. A failing identity check or swap check writes no result.
+- The three-way cost split adds up, resume equals an uninterrupted run, and the report prints.
+- On edited runs: every matching reading row, the parity band inclusive, the opposing flags strict, predictions 2–6,
+  and a reproduction miss recomputed with step 9's V3 scores.
+
+**Reproducing step 9 with six head sets.** Bit-for-bit reproduction is possible on the same device:
+- Each cell is reseeded before its initialization, and its W_f scale depends only on its own step-0 input.
+- The batches don't depend on the cells, the frozen features are computed once per batch, and each cell has its own
+  optimizer and loss. Training draws on no global RNG.
+- The number of head sets already made no difference: step 9's V3·O (four head sets) equals step 8's (three) bit for
+  bit on the two jobs that ran on step 8's device.
+- The tests check it directly, against step 9's code on the same pool.
+
+Whether a job can match bit for bit depends on its device. Step 9's jobs ran on:
+
+| job | step 9 (V3·O, V3·C1) |
+|---|---|
+| s0 r0 | L40S |
+| s0 r1 | L40S |
+| s0 r2 | L40S |
+| s1 r0 | L40S |
+| s1 r1 | L40S |
+| s1 r2 | H100 NVL |
+
+The jobs run on any GPU, so a job on another device is compared within the 0.005 tolerance.
+
+**Training.** One job per walker and replicate, six in all (`blrK_s{s}_r{r}`). The head seed is s + 100 r. Any GPU
+(`${PART:-l40s}`), each job's device recorded.
+
+**The scores,** on each run's final weights and the score trees' visited trees:
+- **S per cell:** expected overall at H (step 5's scores; greedy reported).
+- **Per seed, for v in {V5, V6}:** g_C1 = S_v·C1 − S_V3·C1, g_O = S_v·O − S_V3·O, and E = g_O − g_C1.
+- **V6 − V5 per seed,** under each source: S_V6·O − S_V5·O and S_V6·C1 − S_V5·C1.
+- **Means per walker,** from unrounded values. A mean within ±0.01, inclusive, is parity.
+- **Opposing seed effects** are flagged for each of these quantities on a walker when at least one seed is above
+  +0.01 and another below −0.01.
+- **Usefulness:** `hint_value.meets` per cell, in at least two of three seeds. Margins within 0.004 of either line are
+  flagged (`hint_own.margins`), and the report gives them exactly.
+- **The swap test:** `hint_value.swap_meets` in every seed of every cell, read on long s1 and reported on long s0.
+- **Against step 9's stage A cost** (reported, a comparison across jobs): each variant's cost of C1, Δ_v = S_v·O −
+  S_v·C1, against Δ_A = S_A·O − S_A·C1 in step 9's job of the same walker and replicate. Per seed and mean, with both
+  jobs' devices; a different device is flagged.
+
+**The cost split,** per variant (V3, V5, V6) and seed, and for step 9's stage A cells:
+- Δ = S_O − S_C1 = q·ΔM_off/4 + q·Δdrop/4 + q·ΔU/2. The three terms are:
+  - matched retries with the favorite off (`fav_off.match`);
+  - the favorite's contribution on matched retries (`drop_match`, M − M_off);
+  - mismatched retries (`expected.mismatch`).
+- q = n_score / (n_score + n_invalid), as in step 9.
+- The check is |Δ − the sum| ≤ 1e-12, because the terms are rounded separately. The largest residual is reported.
+
+**Permute the commitment in V5's key** (draft 2, verbatim).
+
+At evaluation, freeze the trained V5 heads for both requirement sources and change **only the action in the first key**.
+
+1. Reuse [step 8's permutation procedure](https://github.com/DavideRossi/TinyRecursiveModels/blob/833e1a7f6d1f8dcce12f93fc9f614bab0ba42c38/looped_lm/extrap/README.md#L10220-L10233) across the visited score trees: five derangements, with the same donors across conditions and replicates. Each tree receives another tree's commitment, rescaled to the recipient's original commitment RMS.
+2. Keep the recipient's observation term, first value, requirement and the rest of the record fixed. Verify that the identity permutation reproduces both hint distributions exactly; otherwise the job writes no result.
+3. Report normal minus permuted expected success, and the change in each slot's probability on the original A. Split retries by match and mismatch. Give the mean and range across draws, and the share of donors naming the same A.
+
+V6 tests whether the head can learn without the action in the key. The permutation tests whether a trained V5 uses the action's identity. A drop would suggest that V5 relies on consistency between the key and the rest of the record.
+
+**The permutation procedure** (the draft's three points, in the code):
+1. **Across which trees:** all the score trees' visited trees, gathered across the evaluation batches and permuted as
+   one set. V5's commitment carries no type, so the same permutation applies in all four conditions.
+2. **The permutation:** a derangement (`hint_raw.derangement`, step 8's), so no tree keeps its own commitment.
+3. **Seeds and draws:** 5 draws, each from a CPU generator seeded 10000 + draw. V5·O and V5·C1 get the same
+   permutations, and so do the three replicates of a walker. Each draw's donors are recorded as a hash of (recipients,
+   donors), and the report checks that the replicates agree.
+4. **The new first key:** c₁[donor] · (rms(c₁[recipient]) / rms(c₁[donor])) + rms(c₁[recipient])·unit(E_A(type)).
+   The scale is computed first, so it is exactly 1 under the identity. The values, entries 2 and 3, the outcome entry,
+   o′ and the tree are the recipient's own.
+5. **Reported per source, per draw, with the mean, min and max over the draws:**
+   - the drop in expected success at H (normal − permuted), overall and split into matched and mismatched retries;
+   - each slot's change in probability on the tree's original A (permuted − normal), by kind: the mean, and beside it
+     the mean absolute change per tree and condition;
+   - the share of donors naming the same A.
+6. **The check:** the identity permutation, through the same gather, rescaling, `key_entry1` and `KV`, gives both
+   slots' class probabilities and argmax classes as the normal evaluation does, bit for bit. If it doesn't, the job
+   writes no result.
+
+**Reported, per cell** (not read):
+- the matched retry success with the favorite off;
+- the avoid slot's mass on A on matched failures, the direct measure of the leak;
+- the attention on entry 1 per merge copy (favorite, disfavorite) and feedback head, by kind, with the h1 head
+  marked;
+- the three-way cost split above, per variant, with its check;
+- the requirement swaps (query alone, gate and residual alone, both) with step 9's three checks: "original" equals the
+  normal output and "both" the opposite requirement's, bit for bit, and the gate-only row leaves the attention
+  unchanged. If a check fails, the job writes no result;
+- the key-only flip in every cell, with the check that flipping both equals the other observed type, and the coin
+  split;
+- V6's first key after the favorite copy's `fb_norm`: the largest difference between two visited trees with the same
+  observed type, and the range of rms(c₁).
+
+Step 9's diagnostic 1 (C1 on a single type) is not rerun. It doesn't depend on the head sets.
+
+**What counts as a result** (draft 2, verbatim).
+
+**Reproduction.** V3·O and V3·C1 reproduce step 9: bit for bit where the device matches, within 0.005 in expected overall success otherwise. Flag any miss and check whether it changes a conclusion.
+
+**The gains.** Let $S$ be expected two-attempt success at H. For each new variant $v$ (V5 and V6), within each job and seed:
+
+$$
+g_{C1}=S_{v,C1}-S_{V3,C1},\qquad g_O=S_{v,O}-S_{V3,O},\qquad E=g_O-g_{C1}.
+$$
+
+$g_{C1}$ and $E$ are the primary reads. $E$ equals the change in the cost of C1 relative to V3: a negative $E$ means $v$ pays less for C1. $g_{C1}$ comes first because a smaller cost could also come from a weaker oracle score. Also compare V6 with V5 directly, under each requirement source. Report every per-seed value and each walker's mean, from unrounded values. A mean within ±1 point (inclusive) counts as parity. Flag opposing seed effects: one seed above +1 point and another below −1.
+
+**Usefulness and conditioning,** as in step 9, for every cell. The swap test is read on long s1.
+
+**Reported:**
+
+- each variant's cost of C1 against step 9's stage A cost, as a historical comparison across jobs;
+- matched retry success with the favorite off, per cell;
+- the avoid slot's mass on A on matched failures, per cell: the direct measure of the leak;
+- attention on entry 1 per merge copy and feedback head, by kind;
+- each cost split three ways: matched retries with the favorite off, the favorite's contribution on matched retries, and mismatched retries;
+- the requirement swaps (query alone, gate and residual alone, both), with step 9's checks;
+- the key-only flip in every cell, and the coin split.
+
+**Predictions before training** (draft 2, verbatim).
+
+1. **Reproduction.** V3·O and V3·C1 reproduce step 9.
+2. **Oracle parity.** For V5 and for V6, the mean of $g_O$ lies within ±1 point on both walkers.
+3. **V5 helps with C1.** The mean of V5's $g_{C1}$ is at least +1 point on both walkers.
+4. **V6 at least matches V5 with C1.** The mean of $S_{V6,C1}-S_{V5,C1}$ is at least −1 point on both walkers. This is the prediction held with the lowest confidence.
+5. **The permutation has little effect.** For V5 under both sources, the mean drop in expected success is at most 1 point, and each slot's probability on the original A changes by at most 0.05 on average, on both walkers.
+6. **Conditioning.** V5·C1 and V6·C1 pass the swap test on long s1.
+
+No prediction is made on the usefulness verdicts.
+
+**Readings, fixed now** (draft 2, verbatim).
+
+Per walker and per new variant:
+
+| Result | Reading |
+|---|---|
+| $g_{C1}$ at least +1 point, $g_O$ within ±1 | Removing the deliberation from the first key helps with the retained requirement and costs nothing with the exact one. |
+| $g_{C1}$ within ±1 point | This key does not remove V3's extra cost with C1. |
+| $g_O$ at most −1 point | The deliberation in the key helped with the exact requirement. Any gain with C1 is read against that loss, through $E$. |
+
+Between the two new keys, with C1:
+
+| Result | Reading |
+|---|---|
+| V6 within ±1 point of V5 | The first key needs the observation, not the identity of the action. |
+| V6 more than 1 point below V5 | The action's identity in the key helps. |
+| V6 more than 1 point above V5 | The observation alone makes a stronger key, possibly because it has the whole key to itself. |
+
+If the permutation breaks prediction 5, V5 uses the action's identity in its key. If neither V5 nor V6 gains with C1, the cause of V3's extra cost lies elsewhere, most likely in how the query reads C1's requirement. The favorite's value route (V2 with C1) or a different query input would come next.
+
+Any other pattern is recorded and examined before it is read.
+
+**Scope.** V6 gives the observation the entire key, so a win could reflect a stronger type signal. Both new keys give up the walker's states at the first decision and keep them at the later ones. If either works, the next question is whether the walker can acquire the observation itself after committing. The experiment still supplies it, along with the requirement's type.
+
+**The draft's numbers against the records** (step 9's six jobs, `blrT_s{s}_r{r}`):
+- The mean costs of C1 are Δ_V3 = +0.0505 and +0.0421 against Δ_A = +0.0285 and +0.0208, on long s0 and s1. D is
+  positive in every seed (+0.0187 to +0.0277). Diagnostic 1's ROC AUC is 0.9966 on long s0 and 0.9943 on long s1.
+- Matched retry success with the favorite off: A·O 0.759–0.766 and 0.695–0.697, V3·O 0.746–0.757 and 0.693–0.699;
+  A·C1 0.721–0.736 and 0.656–0.669; V3·C1 0.670 on every long s0 seed and 0.620–0.637 on long s1.
+- D split in three, as above (the mean over seeds of V3's split minus A's):
+  - long s0, D = +0.0220: favorite off +0.0119 (54%), the favorite on matched retries +0.0034 (15%), mismatched
+    +0.0067 (31%);
+  - long s1, D = +0.0213: favorite off +0.0081 (38%), the favorite on matched retries +0.0068 (32%), mismatched
+    +0.0064 (30%).
+- The disfavorite's h1 head's attention on entry 1 on matched failures: V3·C1 0.076–0.099, A·C1 0.018–0.046, V3·O
+  0.015–0.033, A·O 0.005–0.012.
+- B reads from the own h₁ at 0.7288 on long s0 and 0.6121 on long s1 (step 6's revised reading). The draft's link
+  points at that section's heading, a few lines above the numbers.
+
+**Decisions settled with the plan's approval:**
+1. **Prediction 5's slot bound** is read per slot (favorite, avoid) and per kind (matched, mismatched). The absolute
+   value of the mean signed change in probability on the original A, averaged over trees, draws and replicates, must
+   be at most 0.05. The mean absolute per-tree change is reported beside it, outside the prediction.
+2. **Prediction 5's drop** is one-sided (a rise passes). The mean drop in expected overall at H, averaged over
+   replicates and draws, must be at most 0.01. It is checked per source and walker, and all four checks must pass,
+   together with the slot bounds.
+3. **The first reading table:** every row that matches is printed. When none does, "Any other pattern is recorded and
+   examined before it is read."
+4. **Diagnostic 1 is dropped.**
+5. **The donors:** if the donor hashes disagree across the replicates of a walker, it is flagged, and each job keeps
+   its own donors.
+
+Also settled:
+- **If a reproduction check misses,** the miss is recorded as produced, and the verdicts are recomputed with step 9's
+  V3 scores in place of the job's. The report lists every verdict that changes.
+- **Prediction 1** holds when V3·O and V3·C1 reproduce step 9's in all six jobs: bit for bit where the device names
+  match exactly, otherwise within 0.005 in expected overall at H.
+- **Prediction 2** holds when all four means of g_O (V5 and V6, both walkers) lie within ±0.01.
+- **Prediction 3** holds when the mean of V5's g_C1 is at least +0.01 on both walkers. **Prediction 4** holds when the
+  mean of S_V6·C1 − S_V5·C1 is at least −0.01 on both walkers.
+- **Prediction 6** holds when V5·C1 and V6·C1 each meet the swap test on long s1 in at least two of three seeds.
+- **The second reading table** uses the mean of S_V6·C1 − S_V5·C1: within ±0.01 inclusive, more than 0.01 below, or
+  more than 0.01 above.
+- **Thresholds:** "at least" and "at most" are inclusive, "above", "below" and "more than" are strict, and the parity
+  band is inclusive at ±0.01.
+- **The reading tables** are read on the means per walker, for each new variant.
+
+**Commands.** No bench. Step 9 trained four head sets in 25–31 minutes per job (median step 139–180 ms); step 8's
+three took 23–37. The frozen features dominate each step, and the swaps and permutations add forward passes only.
+Estimated time per job: 30–50 minutes.
+
+```bash
+for s in 0 1; do
+    for r in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrK_s${s}_r${r} --time=02:00:00 slurm/extrap.sbatch hint_committed \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+            --pool checkpoints/extrap/blrSpool_s$s --seed $s --replicate $r --run_name blrK_s${s}_r${r}
+    done
+done
+# after the fetch (CPU; step 9's runs blrT_s?_r? in place): the runs, the scores, the readings, the cost splits, the
+# permutation, the criteria, the reproduction, predictions 1-6
+python -m looped_lm.extrap.hint_committed --report checkpoints/extrap/blrK_s?_r?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -11835,3 +12144,15 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     interrupted run resumed equals an uninterrupted one. The report: prediction 1 and the reported comparisons on the
     same device. On edited runs: the parity rows inclusive at the band, the opposing flag strict, prediction 5 signed
     and strict, predictions 3 and 4 on long s1, the seeds passing both, diagnostic 1's agreement across replicates.
+  - what does the first key need (`hint_committed.py`): with the oracle walker, one training job next to step 9's.
+    V3·O and V3·C1 equal step 9's code's cells bit for bit (weights, scores, flips, coin splits, classes, probes,
+    swaps). V5 and V6 differ from V3 only in entry 1's key: entries 2 and 3 of the keys equal V3's, the values are
+    V3's value tensors, entry 1 is exactly c₁ + rms(c₁)·unit(E) or rms(c₁)·unit(E), and every cell starts from V3·O's
+    weights but W_f. V6's normalized first key is the same per observed type within a tolerance. The permutation:
+    `permuted_c1` rescales the donor to the recipient's RMS and keeps the other rows, the identity gives c₁ back bit
+    for bit, the key keeps the recipient's observation term, the identity check holds, both sources get the same
+    donors and seeds, the summaries match the draws; a failing identity or swap check writes no result. The three-way
+    cost split adds up. An interrupted run resumed equals an uninterrupted one. The report: prediction 1 on the same
+    device, step 9's stage A cost. On edited runs: every matching reading row (two rows at once, none), the second
+    table's rows, the parity band inclusive, the opposing flags strict, predictions 2-6 (prediction 5 one-sided in the
+    drop, inclusive at its bounds), the donors' agreement, and a reproduction miss recomputed with step 9's V3 scores.
