@@ -8964,7 +8964,7 @@ def test_hint_raw_runs():
         # a permutation computed by hand: entry 1 of V4, draw 0, on the score trees
         sets_ = {}
 
-        def grab(heads_, cell_feats, E_, res):
+        def grab(heads_, cell_feats, E_, res, ctx=None):
             sets_["f"], sets_["h"] = {c: cell_feats(c) for c in hr.CELLS}, heads_
             return {}
         with contextlib.redirect_stdout(out):
@@ -9057,6 +9057,260 @@ def test_hint_raw_runs():
         s1v4 = cm["criterion"][f"s1 {hr.V4}"]
         assert cm["predictions"]["3_v4_misses_s1"]["met"] == (not s1v4["met"])
         assert cm["predictions"]["5_secondary_v4"]["met"] == cm["secondary"][f"s1 {hr.V4}"]["met"]
+
+
+def test_hint_retained_runs():
+    """Tiny runs of step 9 (hint_retained.py) with the oracle walker: A·O and A·C1 equal step 6's stage A cells
+    (stageA_oracle_main_indep, stageA_c1_main_indep; weights, scores, coin splits, W_f scales) and step 5's at H; V3·O
+    equals step 8's V3 and step 7's variant 3; A·O and V3·O in a two-cell job equal the four-cell job's; V3·C1 differs
+    from V3·O only in o' (the features, the initial weights but W_f, V3·O's weights on V3·C1's features with the oracle's
+    o'); diagnostic 1 (the threshold by hand, ties to the smallest; the AUC; the file written before the score trees'
+    scores; the two-candidate readout); diagnostic 2 (the checks, the gate-only row, "both" against the other kind, a
+    failing check refused); the cost split adds up; resume; the report (prediction 1 on the same device); the parity
+    rows, the opposing flag, prediction 5 and diagnostic 1's agreement on edited runs."""
+    import contextlib
+    import copy
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_own as ho
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_raw as hr
+    from looped_lm.extrap import hint_retained as ht
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_value as hv
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention_data import collate
+    AO, AC, VO, VC = ht.AO, ht.AC, ht.VO, ht.VC
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        wm = hl.load_hint_walker(hwd, "cpu")[0]
+        rk = dict(walker_seeds="0", hint_walker_fmt=hwd, walker_fmt=wd, walker_step=5, num_workers=0, device="cpu",
+                  eval_bs=4)
+        fake = _oracle_stoch(_share)
+        with um.patch.object(hw, "greedy_walks", fake), um.patch.object(hpr, "greedy_walks", fake), \
+                um.patch.object(ho, "own_walks", _fake_own_walks(wm.config.width)), \
+                um.patch.object(hv, "handoff_walks", _fake_handoff_walks(wm.config.width)), \
+                contextlib.redirect_stdout(out):
+            hs.build_pools(hs.PoolConfig(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                                         run_fmt="spool_s{s}", out_dir=d, pool_size=32, pool_bs=8, check_trees=8,
+                                         score_trees=8, calib_trees=8, num_workers=0, device="cpu", walker_bs=4))
+            sp = os.path.join(d, "spool_s0")
+            ho.build_records(ho.RecordConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, **rk))
+            hv.build_handoff(hv.HandoffConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, pool_trees=24,
+                                              fit_bs=8, max_epochs=3, **rk))
+        jp = os.path.join(sp, hv.HANDOFF_JSON)
+        info = json.load(open(jp))
+        info["gate"] = True                                    # the tiny probe's verdict aside: training needs the gate
+        json.dump(info, open(jp, "w"))
+        kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
+                  probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=4, pool=sp, cutoff=0.9)
+        s5f, s6f = os.path.join(d, "s5_s{s}_r{r}"), os.path.join(d, "o_s{s}_r{r}")
+        tkw = dict(kw, step6_fmt=s6f, step5_fmt=s5f, step8_fmt=os.path.join(d, "r_s{s}_r{r}"),
+                   step7_fmt=os.path.join(d, "v_s{s}_r{r}"))
+        seen = []
+        real_scores = ht.single_scores
+
+        def spy(c1, feats, E_):
+            seen.append(os.path.exists(os.path.join(d, "t_s0_r0", ht.THRESHOLD_JSON)))
+            return real_scores(c1, feats, E_)
+        with contextlib.redirect_stdout(out):
+            s5 = hs.train(hs.StochConfig(run_name="s5_s0_r0", cutoffs="0.7,0.9",
+                                         **{k: v for k, v in kw.items() if k != "cutoff"}))
+            ro = ho.train(ho.OwnConfig(run_name="o_s0_r0", step5_fmt=s5f, **kw))
+            r7 = hv.train(hv.ValueConfig(run_name="v_s0_r0", step6_fmt=s6f, step5_fmt=s5f, **kw))
+            r8 = hr.train(hr.RawConfig(run_name="r_s0_r0", step7_fmt=os.path.join(d, "v_s{s}_r{r}"), **kw))
+            with um.patch.object(ht, "single_scores", spy):
+                rt = ht.train(ht.RetainedConfig(run_name="t_s0_r0", **tkw))
+            assert ht.train(ht.RetainedConfig(run_name="t_s0_r0", **tkw)) == rt
+            assert ht.train(ht.RetainedConfig(run_name="tcut", **tkw), stop_after=2) == {"interrupted_at": 2}
+            again = ht.train(ht.RetainedConfig(run_name="tcut", **tkw))
+            two = hv.train(ht.RetainedConfig(run_name="two", **tkw), cells=(AO, VO))
+        assert seen == [False, True]                           # the threshold's file before the score trees' scores
+        assert set(rt["eval"]) == set(ht.CELLS) and rt["kind"] == "retained" and rt["device"] == "cpu"
+        assert rt["step6_run"] == os.path.join(d, "o_s0_r0") and rt["step8_run"] == os.path.join(d, "r_s0_r0")
+        ck = {n: torch.load(os.path.join(d, n, "ckpt_latest.pt"), weights_only=False)["heads"]
+              for n in ("t_s0_r0", "o_s0_r0", "v_s0_r0", "r_s0_r0", "two", "tcut")}
+        same = lambda x, y: set(x) == set(y) and all(torch.equal(x[p_], y[p_]) for p_ in y)  # noqa: E731
+        # A·O and A·C1 are step 6's stage A cells, and step 5's at H
+        conf = json.load(open(os.path.join(d, "t_s0_r0", "config.json")))
+        conf6 = json.load(open(os.path.join(d, "o_s0_r0", "config.json")))
+        for c, c6 in ht.STEP6_CELL.items():
+            assert same(ck["t_s0_r0"][c], ck["o_s0_r0"][c6]), c
+            for q in ("H", "greedy"):
+                assert rt["eval"][c][q] == ro["eval"][c6][q], (c, q)
+            assert rt["coin"][c] == ro["coin"][c6]
+            assert rt["eval"][c]["H"] == s5["eval"][ht.STEP5_CELL[c]]["H"]
+        assert conf["wf_scale"][AO] == conf6["wf_scale"]["stageA_oracle_main"]
+        assert conf["wf_scale"][AC] == conf6["wf_scale"]["stageA_c1_main"]
+        # V3·O is step 8's V3 and step 7's variant 3
+        for n, rr in (("r_s0_r0", r8), ("v_s0_r0", r7)):
+            assert same(ck["t_s0_r0"][VO], ck[n][VO]), n
+            for k in ("eval", "coin", "retry_coin", "flips", "classes"):
+                assert rt[k][VO] == rr[k][VO], (n, k)
+        # the reference cells in a two-cell job equal the four-cell job's
+        for c in (AO, VO):
+            assert same(ck["two"][c], ck["t_s0_r0"][c]), c
+            for k in ("eval", "coin", "retry_coin", "flips", "classes", "probes_final"):
+                assert two[k][c] == rt[k][c], (c, k)
+        assert two["identity"] == rt["identity"] and two["rows"] == rt["rows"]
+        # V3·C1 differs from V3·O only in o': the features, the initial weights but W_f
+        model, tt, dt, nn_, _ = load_walker(wd, "cpu", 5)
+        c1m = hp.load_c1(c1p, model, wd, "cpu", hp.C1_STEPS)
+        E = hp.name_embeddings(model)
+        P = torch.load(os.path.join(sp, "pool.pt"), weights_only=False)
+        O = torch.load(os.path.join(sp, "own.pt"), weights_only=False)
+        Cs = torch.load(os.path.join(sp, hv.HANDOFF_PT), weights_only=False)
+        idx = hl.pool_indices(0, 32, 8, 0)
+        b0 = collate([hd.episode("train", 0, int(i), tt["edges"], dt.num_targets, policy="deterministic",
+                                 failure_only=True) for i in idx])
+        b0 = hl.relabel(b0, P["nodes"][idx], P["valid"][idx])
+        b0["own_hs"], b0["own_c1"] = O["pool"]["hs"][torch.as_tensor(idx)], Cs["pool"]["c1"][torch.as_tensor(idx)]
+        fe = hp.frozen_features(model, c1m, b0, nn_, isolation(tt), dt.num_targets, False, E, conds=False)
+        f0 = hv.cell_features({"stageA": fe, "own": ho.own_features(fe, b0["own_hs"], b0, E, False)}, b0, E, False,
+                              ht.CELLS)
+        assert set(f0) == set(ht.CELLS) and hv.source(VC) == hv.source(AC) == "c1"
+        assert hv.source(VO) == hv.source(AO) == "oracle" and all(hv.source(c) == "oracle" for c in hv.CELLS)
+        for o_, c_ in ((VO, VC), (AO, AC)):
+            x, y = f0[o_], f0[c_]
+            assert set(x) == set(y) and all(x[k] is y[k] for k in x if k not in ("rec", "keys", "vals"))
+            assert all(torch.equal(x[k]["a"], y[k]["a"]) for k in ("keys", "vals"))
+            xo, xr = hp.headset_input(x, hv.source(o_), hv.ARM, "r", "a")
+            yo, yr = hp.headset_input(y, hv.source(c_), hv.ARM, "r", "a")
+            assert type(xr) is type(yr) and (torch.equal(xr, yr) if torch.is_tensor(xr)
+                                              else torch.equal(xr.keys, yr.keys) and torch.equal(xr.values, yr.values))
+            assert torch.equal(xo, fe["o1"][("oracle", "r")]) and torch.equal(yo, fe["o1"][("c1", "r")])
+            assert not torch.equal(xo, yo)
+        assert isinstance(f0[VC]["rec"]["a"], hp.KV) and torch.is_tensor(f0[AC]["rec"]["a"])
+        W = model.config.width
+        heads = {c: hm.TwinHintHeads(W) for c in ht.CELLS}
+        assert hv.initialize(heads, 0, W, f0, "cpu", ht.CELLS) == conf["wf_scale"]
+        for o_, c_ in ((VO, VC), (AO, AC)):
+            x, y = heads[o_].state_dict(), heads[c_].state_dict()
+            assert all(torch.equal(x[p_], y[p_]) for p_ in x if "w_f" not in p_)
+        # V3·O's trained weights on V3·C1's score features with the oracle's o' give V3·O's output
+        sets_ = {}
+
+        def grab(heads_, cell_feats, E_, res, ctx):
+            sets_["f"], sets_["h"], sets_["ctx"] = {c: cell_feats(c) for c in ht.CELLS}, heads_, ctx
+            return {}
+        with contextlib.redirect_stdout(out):
+            hv.train(ht.RetainedConfig(run_name="grab", **tkw), cells=ht.CELLS, extra=grab)
+        hvo = sets_["h"][VO]
+        a_ = hs.head_outputs(hvo, sets_["f"][VO], "oracle", hv.ARM, E)
+        b_ = hs.head_outputs(hvo, sets_["f"][VC], "oracle", hv.ARM, E)
+        assert all(torch.equal(x, y) for x, y in zip(a_, b_))
+        # diagnostic 1: the threshold by hand (ties to the smallest), the balanced accuracy, the AUC, the scale
+        S = torch.tensor([[3.0, 1.0, 0.0, 2.0], [5.0, 4.0, 4.0, 6.0]], dtype=torch.float64)   # matched: columns 0, 3
+        th = ht.choose_threshold(S)
+        assert th == {"threshold": 2.0, "balanced_accuracy": 0.75, "n_candidates": 7, "n_tied": 2}
+        ev = ht.evaluate_single(S, 2.0)
+        assert ev["tpr"] == 1.0 and ev["tnr"] == 0.5 and ev["balanced_accuracy"] == 0.75 and ev["auc"] == 0.75
+        assert ev["within_tree"] == 1.0 and ht.evaluate_single(S, 5.0)["balanced_accuracy"] == 0.75
+        st = rt["single_type"]
+        assert json.load(open(os.path.join(d, "t_s0_r0", ht.THRESHOLD_JSON))) == {k: st[k] for k in ("threshold", "check")}
+        assert abs(st["two_candidate"]["accuracy"] - rt["identity"]["c1_readout"]["c1"]) < 1e-9
+        assert st["two_candidate"]["n"] == 2 * rt["n_score"] and st["score"]["n"] == rt["n_score"]
+        sc = ht.single_scores(c1m, sets_["f"][AO], E)
+        assert torch.equal(sc["scores"], ht.single_scores(c1m, sets_["f"][VC], E)["scores"])
+        ck_ = ht.single_scores(c1m, sets_["ctx"]["check"](AO), E)
+        assert ht.choose_threshold(ck_["scores"]) == st["threshold"]
+        assert ht.evaluate_single(sc["scores"], st["threshold"]["threshold"]) == st["score"]
+        # diagnostic 2: the checks; the gate-only row leaves the attention; "both" gives the other kind's normal mass
+        for c in ht.CELLS:
+            x = rt["swaps"][c]
+            assert all(x["checks"].values()) and x["n"] == rt["n_score"]
+            assert all(v == 0.0 for kind in ("match", "mismatch") for row in x[kind]["change"]["gate"]["attention"]
+                       for v in row)
+            assert abs(x["match"]["fav_A"] - rt["flips"][c]["match"]["normal"]) < 1e-12
+            assert abs(x["match"]["change"]["both"]["fav_A"] - (x["mismatch"]["fav_A"] - x["match"]["fav_A"])) < 1e-12
+            assert abs(x["mismatch"]["change"]["both"]["fav_A"] - (x["match"]["fav_A"] - x["mismatch"]["fav_A"])) < 1e-12
+        h_ = sets_["h"][VC]
+        with torch.no_grad():
+            bt_, fe_ = sets_["f"][VC][0]
+            o_, ot_, rec_ = fe_["o1"][("c1", 0)], fe_["o1"][("c1", 1)], fe_["rec"][0]
+            o2, at = ht.split_merge(h_, o_, o_, rec_)
+            assert torch.equal(o2, h_.merge(o_, rec_)) and torch.equal(at, h_.merge(o_, rec_, return_attn=True)[1])
+            assert torch.equal(ht.split_merge(h_, ot_, o_, rec_)[1], h_.merge(ot_, rec_, return_attn=True)[1])
+        bad = {"checks": {"both_equal": False}}
+        with um.patch.object(ht, "requirement_swaps", lambda *a_, **k_: bad), contextlib.redirect_stdout(out):
+            try:
+                ht.train(ht.RetainedConfig(run_name="tbad", **tkw))
+                raise AssertionError("refused")
+            except RuntimeError:
+                pass
+        assert not os.path.exists(os.path.join(d, "tbad", "result.json"))
+        # the cost split adds up to Delta
+        for rec in ht.RECORDS:
+            z = ht.cost_split(rt, rec)
+            assert abs(z["residual"]) <= ht.RESIDUAL and z["q"] == rt["n_score"] / (rt["n_score"] + rt["n_invalid"])
+        # resume equals uninterrupted
+        assert all(torch.allclose(ck["tcut"][k][p_], ck["t_s0_r0"][k][p_]) for k in ck["t_s0_r0"]
+                   for p_ in ck["t_s0_r0"][k])
+        assert again["eval"][VC] == rt["eval"][VC]
+        # the report: prediction 1 on the same device; the reported comparisons
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm = ht.report([os.path.join(d, "t_s0_r0")])
+        txt = out.getvalue()
+        for s_ in ("Diagnostic 1", "Diagnostic 2", "The primary comparison", "Where the cost falls", "Composition"):
+            assert s_ in txt, s_
+        x = cm["reproduction"][0]
+        assert all(x[c]["equal"] and x[c]["holds"] for c in (AO, AC, VO))
+        assert all(y["equal"] and y["holds"] for y in x["reported"].values())
+        assert cm["predictions"]["1_reproduces"]["met"] is True and cm["residual_ok"]
+        assert cm["predictions"]["3_swap_s1"]["met"] is None and cm["composition"]["both_s1"] is None
+        # edited runs: the parity rows (inclusive at ±PARITY), the opposing flag (strict), prediction 5 (strict)
+
+        def edit(s, rep, vc, ac=0.75, m=(0.75, 0.75), u=(0.5, 0.5)):
+            x = copy.deepcopy(rt)
+            x.update(seed=s, replicate=rep, run=f"e_s{s}_r{rep}", step6_run="none", step8_run="none",
+                     step7_run="none", step5_run="none")
+            for c, v in ((AO, 0.75), (AC, ac), (VO, 0.75), (VC, vc)):
+                x["eval"][c]["H"]["expected"]["overall"] = v
+            x["eval"][VO]["H"]["expected"].update(match=m[0], mismatch=u[0])
+            x["eval"][VC]["H"]["expected"].update(match=m[1], mismatch=u[1])
+            return x
+        q_ = 0.03125
+        with um.patch.object(ht, "PARITY", q_):
+            cm = ht.compare([edit(0, i, 0.75 - q_) for i in range(3)] + [edit(1, i, 0.75 - 2 * q_) for i in range(3)])
+            assert cm["primary"][0]["row"] == "parity" and cm["primary"][0]["mean"]["D"] == q_
+            assert cm["primary"][1]["row"] == "more" and not cm["predictions"]["2_parity"]["met"]
+            cm = ht.compare([edit(0, i, 0.75 + q_) for i in range(3)] + [edit(1, i, 0.75 + 2 * q_) for i in range(3)])
+            assert cm["primary"][0]["row"] == "parity" and cm["primary"][1]["row"] == "less"
+            assert cm["primary"][1]["reading"] == "V3 pays less for replacing the oracle"
+            cm = ht.compare([edit(0, i, v) for i, v in enumerate((0.75 - 2 * q_, 0.75 + 2 * q_, 0.75))]
+                            + [edit(1, i, v) for i, v in enumerate((0.75 - q_, 0.75 + 2 * q_, 0.75))])
+            assert cm["primary"][0]["opposing"] and cm["primary"][0]["row"] == "parity"
+            assert not cm["primary"][1]["opposing"] and cm["predictions"]["2_parity"]["met"]
+        ms = lambda m, u: [edit(s, i, 0.75, m=m, u=u) for s in (0, 1) for i in range(3)]  # noqa: E731
+        assert ht.compare(ms((0.75, 0.5), (0.5, 0.5)))["predictions"]["5_matched_cost"]["met"]
+        assert not ht.compare(ms((0.5, 0.5), (0.75, 0.5)))["predictions"]["5_matched_cost"]["met"]
+        assert not ht.compare(ms((0.75, 0.5), (0.625, 0.5)))["predictions"]["5_matched_cost"]["met"]   # equal: strict
+        cm = ht.compare(ms((0.75, 0.75), (0.5, 0.5)))
+        assert cm["predictions"]["1_reproduces"]["met"] is None and cm["single_type"][0]["agree"]
+        s1vc = cm["criterion"][f"s1 {VC}"]
+        assert cm["predictions"]["4_useful_s1"]["met"] == s1vc["met"]
+        assert cm["predictions"]["3_swap_s1"]["met"] == cm["secondary"][f"s1 {VC}"]["met"]
+        assert cm["composition"]["both_s1"] == [i for i in range(3) if s1vc["meets"][i]
+                                                and cm["secondary"][f"s1 {VC}"]["meets"][i]]
+        rs = ms((0.75, 0.75), (0.5, 0.5))
+        rs[1]["single_type"] = copy.deepcopy(rs[1]["single_type"])
+        rs[1]["single_type"]["threshold"]["threshold"] += 0.5
+        x = ht.compare(rs)["single_type"][0]
+        assert not x["agree"] and x["spread"] == 0.5
 
 
 if __name__ == "__main__":

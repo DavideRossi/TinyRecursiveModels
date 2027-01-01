@@ -209,6 +209,7 @@ extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X r
 extrap/hint_own.py      step 6, the walker's own states: the record from the hintable walker's own greedy first walk (iterations 2-4 by role: h1 decodes A, h2 has E(A) as input, h3 E(A1)); one record job for the walkers (own.pt beside step 5's pool, the check against step 5's first walks and paths, the pre-check for both records and the gate: --mode record, --precheck; the revised gate and condition: --mode revise, --revised; the diagnostic and the decision rule: --mode diagnose, --diagnosed; A at h2: --mode diagnose_h2, --diagnosed_h2; the diagnostic on the training runs' final weights, the mass on A2 by the own walker's margin at A, the amendment's decision rule, the head-form probe for B at h1: --mode inspect, --inspected); one training job per walker and head seed (14 head sets: {stage A, own} x {shared, independent} x {oracle, C1} under J_new at H, the own record's controls); step 5's scores at H, the favorite's mass on A split by the coin, greedy execution reported; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_own
 extrap/hint_value.py    step 7, the walker's committed action in the first value: the handoff job (c1, the hintable walker's own handoff after the step that decodes A, captured at inject_input on step 5's pool, score and check trees; own_handoff.pt beside own.pt; the checks against the own record and the handoff's definition; cos(E_hw(A), E_A(A)); the head-form probe for A at c1 and c1 + e1, the gate: --mode handoff, --handoff_report); one training job per walker and head seed (4 head sets, independent merges, oracle, J_new at H: step 6's stage A cell as the reference, the own keys with the values h1 + e1, c1 + e1, c1 at entry 1); step 5's scores and swap test, the key-only and value-only flips, the coin splits; the reproduction of step 6 (and step 5), the criteria, the predictions, the readings, the report: python -m looped_lm.extrap.hint_value
 extrap/hint_raw.py      step 8, does the feedback head need the committed action: step 7's training (hint_value.train) with three head sets (the own keys; values h1 + e1, c1, raw h1 at entry 1: V1, V3, V4); step 5's scores and swap test, the key-only flip, the coin splits, the value permutations on V3 and V4 (entry 1, then h2; derangements of the visited score trees, 5 seeded draws, the identity check); the paired differences, the reproduction of step 7, the criteria, predictions 1-5, the readings, the report: python -m looped_lm.extrap.hint_raw
+extrap/hint_retained.py step 9, can the walker revise a choice using a retained requirement: step 7's training (hint_value.train) with four head sets (A·O, A·C1: the stage A record with the oracle's or C1's o'; V3·O, V3·C1: V3's keys and values with either); step 5's scores and swap test, the flips, the coin splits; diagnostic 1 (C1's readout on a single type: raw scores, one threshold from the check trees, the AUC and balanced accuracy on the score trees); diagnostic 2 (the requirement swaps: query and gate-plus-residual apart, with checks); Delta_A, Delta_V3, D and the parity row, the cost split, the criteria, the reproduction of steps 6 and 8, predictions 1-5, the report: python -m looped_lm.extrap.hint_retained
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -10470,6 +10471,311 @@ favorite's probability on A by over 40 points, the favorite added only 3.5 and 3
 [comparison across walkers](../../docs/Hintable_walker_results.md#what-v4-recovered) separates the
 response to the observation from the ability to name the branch reliably.
 
+## Hintable walker, step 9: can the walker revise a choice using a retained requirement?
+
+The reference is `docs/Retained_requirement_proposal.md` (draft 2, 1 January 2027). Code: `hint_retained.py`, which
+runs step 7's training (`hint_value.train`) over four cells. This section records the design, the scores, the cost
+split, both diagnostics, the flips, the predictions and the parity table, before any result. The passages marked
+"draft 2, verbatim" are the draft's text; only its reference-style links are written inline and its headings as bold
+labels.
+
+**The question** (draft 2, verbatim).
+
+After X → A → A₁ fails, the head must decide whether to keep A and avoid A₁, or avoid A and switch branches. [V3](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L10316-L10363) passed on both walkers with an oracle supplying the required type. **Does replacing the oracle with C1's learned memory cost V3 more than it costs the stage A reconstruction?**
+
+We will also check whether the favorite still helps and responds to the requirement. Two records can incur the same cost while supporting very different retry behavior.
+
+**Four conditions in six jobs** (draft 2, verbatim).
+
+| Failed walk's record | Oracle requirement | Retained requirement |
+|---|---|---|
+| Stage A reconstruction | A·O | A·C1 |
+| Walker's own record, V3 | V3·O | **V3·C1** |
+
+Only V3·C1 is new. The [oracle](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L5873-L5881) adds the required type's embedding directly to the outer state. C1 uses a separate stage A walk. The experiment adds the required type to a visited step and C1's frozen merge produces the retained state $o'$. Both records still receive A's observed type after commitment.
+
+In V3 the first key uses the decision state plus the observation, $h_1+e_1$. Its value is the actual handoff $c_1$. Later entries stay unchanged. [Earlier flips](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L10090-L10103) showed that the stage A favorite with the oracle used the observation in the value. [Attention with C1](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L9323-L9374) suggests a similar route. We will test that directly.
+
+Follow [step 8](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L10149-L10217). Use long s0 and s1 with three head seeds each. Train four independent head sets per job on the same trees and batches, with paired seeds and the same initialization procedure as before. Keep the walkers and C1 frozen. Keep the greedy first attempt, independent merges for the two slots, the main arm, 10,000 steps and $J_{\mathrm{new}}$ at $H=0.99$.
+
+**The head sets.** Four per job, all with independent merges, the main arm, J_new at H = 0.99:
+
+| Cell | Label | Record and path | o′ | Reproduces |
+|---|---|---|---|---|
+| `stageA_ref` | A·O | the stage A record, tensor (the original head) | the oracle's | step 6's `stageA_oracle_main_indep` |
+| `stageA_ret` | A·C1 | the stage A record, tensor (the original head) | C1's | step 6's `stageA_c1_main_indep` |
+| `own_v3_c1` | V3·O | the own keys (h₁ + e₁, h₂, h₃), values (c₁, h₂, h₃), `KV` | the oracle's | step 8's V3 |
+| `own_v3_ret` | V3·C1 | V3·O's keys and values, the same tensors, `KV` | C1's | new |
+
+- **C1's o′** is recomputed in every batch and every scored set, as in steps 5–8. It comes from C1's frozen merge
+  (`--c1 blrC_c1_main_s{s}`) and the requirement walk, through `hint_pilot.first_merge` with variant c1. It is not
+  stored in step 5's pool.
+- **The pool** supplies the trees, the own record and step 7's stored handoff c₁ (`own_handoff.pt`). Training loads
+  the handoff through `load_handoff`, which refuses a handoff whose checks weren't exact or whose gate failed.
+- **Everything else is step 7's:**
+  - the score and check trees;
+  - the batches (`PoolStream(seed, head seed)`);
+  - the initialization: per cell, `torch.manual_seed(head seed)`, then W_f scaled on the step-0 batch with the
+    cell's own input, so A·C1 starts from A·O's weights except W_f, and V3·C1 from V3·O's;
+  - 10,000 steps of 128, AdamW at lr 1e-3, warmup 200, weight decay 0.1, betas (0.9, 0.95), the clip at 1.0;
+  - the checks at step 100 and every 500, the probes every 2,000; resume from the checkpoint.
+
+**How the new cells enter the code,** with every existing cell unchanged:
+- `hint_value.py`:
+  - `SOURCE_OF` maps `stageA_ret` and `own_v3_ret` to C1's o′. `source(cell)` returns the oracle for every other
+    cell.
+  - Everything that chose o′ by the fixed oracle source now asks `source(cell)`: the initialization, the training
+    loop, the checks, the probes, the final scoring and the flips (`flips` takes the source, defaulting to the
+    oracle).
+  - `cell_features` builds `stageA_ret` from the stage A features and `own_v3_ret` from V3·O's value tensors.
+    `SPLIT` and `VALUE_TYPED` have entries for both.
+  - The `extra` hook also receives a context: C1's frozen merge, the check trees' features, and the run directory.
+    `hint_raw.py`'s hook accepts it and ignores it.
+- `hint_retained.py`: the configuration (`step8_fmt`, `step7_fmt`, the run names), both diagnostics through the hook,
+  the scores, the cost split, the criteria, the reproduction, predictions 1–5 and the report.
+
+**The one-time check of the old code against the new.** Before the change, two tiny runs were each trained twice with
+the committed code (`hint_value.py` and `hint_raw.py` as of `b42c4a5`), on the tests' oracle walker on CPU:
+- a four-cell step-7 run;
+- a three-cell step-8 run.
+
+Each pair was identical. After the change, the same two runs with the new code were compared with them. For both,
+**result.json (apart from the run name), every weight and config.json are equal, bit for bit.**
+
+**Reproducing steps 6 and 8 with four head sets.** Bit-for-bit reproduction is possible on the same device:
+- Each cell is reseeded before its initialization, and its W_f scale depends only on its own step-0 input.
+- The batches don't depend on the cells, the frozen features are computed once per batch, and each cell has its own
+  optimizer and loss. Training draws on no global RNG.
+- The number of head sets already made no difference: step 7 (four head sets) matched step 6 (14) bit for bit, and
+  step 8 (three) matched step 7 on the same devices.
+- The tests check it directly: A·O and A·C1 equal `hint_own.train`'s two stage A cells, trained on the same pool. V3·O
+  equals step 8's V3 and step 7's variant 3. A·O and V3·O trained in a two-cell job equal the four-cell job's.
+
+Whether a job can match bit for bit depends on its device. The earlier jobs ran on:
+
+| job | step 6 (A·O, A·C1) | step 8 (V3·O) | step 7 (V3·O, reported) | step 5 (A·O, A·C1, reported) |
+|---|---|---|---|---|
+| s0 r0 | A100 80GB PCIe | L40S | A100 80GB PCIe | L40S |
+| s0 r1 | A100-PCIE-40GB | A100-PCIE-40GB | H100 NVL | A100-PCIE-40GB |
+| s0 r2 | A100-PCIE-40GB | H100 NVL | H100 NVL | L40S |
+| s1 r0 | A100-PCIE-40GB | H100 NVL | A100 80GB PCIe | L40S |
+| s1 r1 | A100 80GB PCIe | L40S | L40S | A100 80GB PCIe |
+| s1 r2 | A100-PCIE-40GB | A100-PCIE-40GB | H100 NVL | L40S |
+
+- All three reference cells can match bit for bit only for s0 r1 and s1 r2, on an A100-PCIE-40GB.
+- On s0 r0, an A100 80GB PCIe matches both stage A cells and, reported only, V3·O against step 7.
+- For s0 r2, s1 r0 and s1 r1, no single device matches both step 6 and step 8.
+- The jobs run on any GPU, so most comparisons will use the 0.005 tolerance, which is unchanged. The note recorded
+  after step 8 applies: the tolerance was calibrated on stage A cells that learned. A·C1 learned in step 6, and its
+  three seeds spread by 0.0041 on long s0 and 0.0014 on long s1.
+
+**Training.** One job per walker and replicate, six in all (`blrT_s{s}_r{r}`). The head seed is s + 100 r. Any GPU
+(`${PART:-l40s}`), each job's device recorded.
+
+**The scores,** on each run's final weights and the score trees' visited trees:
+- **S per cell:** expected overall at H (step 5's scores; greedy reported).
+- **Per seed:** Δ_A = S_A·O − S_A·C1, Δ_V3 = S_V3·O − S_V3·C1, and D = Δ_V3 − Δ_A. The three paired values of each
+  are reported, with their means per walker, computed from unrounded values.
+- **The parity row** per walker, from the mean of D:
+  - within ±0.01 inclusive: parity;
+  - above +0.01: V3 pays more;
+  - below −0.01: V3 pays less.
+- **Opposing seed effects** are flagged on a walker when at least one seed's D is above +0.01 and another's is below
+  −0.01.
+- **Usefulness:** `hint_value.meets` per cell, in at least two of three seeds. Margins within 0.004 of either line are
+  flagged (`hint_own.margins`).
+- **The swap test:** `hint_value.swap_meets` in every seed of every cell, read on long s1 and reported on long s0.
+- **Composition:** whether V3·C1 is useful on both walkers and passes the s1 swap test, and the long s1 seeds where it
+  passes both.
+
+**The cost split,** per record (A, V3) and seed:
+- ΔM and ΔU are oracle minus C1 in `expected.match` and `expected.mismatch` at H.
+- q = n_score / (n_score + n_invalid), the visited valid trees' share of the scoring denominator. It is the same for
+  every cell in a job.
+- The matched contribution is q·ΔM/4 and the mismatched q·ΔU/2.
+- `hint_pilot.per_tree` gives ¼ + M/4 + U/2 per tree, so the two contributions add up to Δ. The check is
+  |Δ − (q·ΔM/4 + q·ΔU/2)| ≤ 1e-12, because the terms are rounded separately. The largest residual is reported.
+
+**Diagnostic 1, C1 on a single type** (no training):
+- **The raw scores.** On each visited valid tree, C1's frozen readout is given only the observed type. For each of the
+  four (requirement r, observed type a) pairs, it scores C1's o′ for r against the embedding of type a, before the
+  softmax.
+- **The threshold** is chosen in the job, from the check trees alone (1,000 per walker; their visited valid trees).
+  - The candidates are the observed check-set scores.
+  - The threshold is the candidate with the highest balanced accuracy, with a match predicted at or above it. Ties go
+    to the smallest threshold.
+  - It is written to `c1_threshold.json` in the run directory before the score trees' single-type scores are
+    computed.
+  - It doesn't depend on the head seed. The report checks that the three replicates of a walker agree, with equality
+    expected on the same device, and gives the spread otherwise.
+- **On the score trees:**
+  - the ROC AUC pooled over the trees, ties counting a half;
+  - the balanced accuracy at the frozen threshold, with its true positive and negative rates;
+  - the scale of the scores across trees, always reported: the share of trees whose two matched scores both exceed both
+    mismatched ones; the SD over trees of a tree's mean score; the median and SD of a tree's matched minus mismatched
+    mean.
+- **The two-candidate check** is kept: `set_checks`' readout, and how often the raw scores give the same decision.
+
+**Diagnostic 2, the requirement swaps** (no training), in every cell, on the score trees' visited trees and all four
+conditions:
+- o′ is the cell's o′ for requirement r, and õ′ its o′ for 1 − r. The record, the observed type and the weights are
+  the same.
+- In each merge copy, the feedback and the attention come from the query input. Then o″ = s + gate(s, f)·W_f f, where
+  s is the state supplied to the gate and the residual. This is `Merge.merge` with its two inputs apart.
+- The four rows:
+  - original: query o′, gate and residual o′;
+  - query only: õ′, o′;
+  - gate and residual only: o′, õ′;
+  - both: õ′, õ′.
+- **The checks:**
+  - "Original" equals the normal output, and "both" the ordinary opposite-requirement output, bit for bit in the
+    log-probabilities.
+  - The gate-only row leaves the attention unchanged.
+  - If any check fails, the job writes no result.
+- **Reported** by the kind of the original condition (matched, mismatched):
+  - the favorite's mass on A, and its change from the original in each row;
+  - the attention on entry 1 for each of the four series (two merge copies, favorite and disfavorite, by two feedback
+    heads), and its change in each row.
+  - The h1 head of each copy is marked: the head with the larger original attention on entry 1 over all four
+    conditions.
+
+**The flips and the coin split,** as in steps 7 and 8, each cell with its own o′:
+- the key-only flip in every cell, and the value-only flip in A·O and A·C1, whose values carry the type;
+- the check that flipping both equals the other observed type;
+- the favorite's mass on A and the matched retry success, split by whether the coin fires under (empty, A₁) at H.
+
+**What counts as a result** (draft 2, verbatim).
+
+**Reproduction.** Compare A·O and A·C1 with [step 6](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L8997-L9010), and V3·O with [step 8](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L10316-L10363). Expect bit-for-bit reproduction on matching devices. Otherwise allow 0.005 in expected overall success. Flag misses and check whether they change any conclusion.
+
+**Primary comparison.** Let $S$ be expected two-attempt success at H. Within each job compute
+
+$$
+\Delta_A=S_{A,O}-S_{A,C1},\qquad
+\Delta_{V3}=S_{V3,O}-S_{V3,C1},\qquad
+D=\Delta_{V3}-\Delta_A.
+$$
+
+Report all three paired values of each quantity and their means separately for each walker. Use unrounded values to classify the mean of $D$. Flag opposing seed effects that cancel in the mean.
+
+| Mean difference in C1 cost | Interpretation |
+|---|---|
+| Within ±1 percentage point, inclusive | Practical parity on this walker |
+| Above +1 point | V3 pays more for replacing the oracle |
+| Below −1 point | V3 pays less for replacing the oracle |
+
+**Usefulness.** For each condition and walker, at least two of three seeds must each reach 70% overall and lose at least $G/2$ on matched retries when the favorite is disabled. $G$ is the gain from adding “favor A” to “avoid A₁”. The drop thresholds are 10.64 points on s0 and 13.82 on s1. Flag margins within 0.4 points of either line.
+
+**Conditioning.** Run the [favorite swap](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/hint_stoch.py#L582-L611) in every seed. For the same failed walk and observed type, exchange the full favorite distributions between opposite requirements. Keep each avoid distribution fixed. On s1, at least two seeds must lose 5.08 points or more in the probability of reaching either B leaf on mismatches. This is half the collision cost of favoring A while avoiding it. Report s0 separately.
+
+Report parity, usefulness and conditioning separately. To assess composition, show whether V3·C1 retains a useful favorite on both walkers and passes the s1 swap test. List the seeds that pass both checks on s1. A parity result alone leaves that question open.
+
+**Two diagnostics without further training** (draft 2, verbatim).
+
+*Can C1 recognize a single observed type?*
+
+C1's [frozen readout](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/retention.py#L185-L188) chose the required type from two candidates on [99.9–100% of visited pilot trees](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L6030-L6032). A correct ranking within each tree can coexist with overlapping match and mismatch scores across trees.
+
+Keep the two-candidate check. For each visited tree, evaluate all four requirement and observation pairs. Give the frozen readout only the observed type and retain its **raw score before softmax**. A one-candidate softmax always returns one.
+
+Choose one threshold per walker on the check set to maximize balanced accuracy. Predict a match at or above the threshold. Freeze it before evaluation. Report the threshold, ROC AUC pooled across score trees, and balanced accuracy on that same score set. If ranking is strong but the fixed threshold performs poorly, check for variation in the scale of the scores across trees.
+
+*Where does the head use the requirement?*
+
+For every condition, pair the two requirements on the same failed walk with the same observed type. Let $o'$ be the original state and $\tilde{o}'$ its counterpart. Keep the record, outcome and weights fixed. Run both directions through the [feedback head](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/hint_pilot.py#L270-L298).
+
+| Evaluation | Query input | State supplied to gate and residual |
+|---|---|---|
+| Original | $o'$ | $o'$ |
+| Query only | $\tilde{o}'$ | $o'$ |
+| Gate and residual only | $o'$ | $\tilde{o}'$ |
+| Both | $\tilde{o}'$ | $\tilde{o}'$ |
+
+Recompute attention and feedback for the selected query. Always feed the resulting feedback into the gate. The last row must reproduce the ordinary opposite-requirement output. Report changes from the original in each head's attention on entry 1 and the favorite's probability on A, separately for matches and mismatches. If the query swap alone reproduces most of the full change, the query carries much of the effect. A large response to the complementary swap points to the gate or residual. The effects can interact.
+
+Keep the complementary observation flips with the requirement fixed. Flip the type in the key alone in all four conditions and in the value alone for stage A. Report the favorite's probability on A by failure kind, and split matched probability and retry success by whether the coin fires under (empty, A₁).
+
+**Where the cost falls** (draft 2, verbatim).
+
+For each record, let $\Delta M$ and $\Delta U$ be oracle minus C1 in matched and mismatched retry success. $U$ already includes the one-half chance of finding the working leaf under B. The [per-tree score](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/hint_pilot.py#L423-L433) is $(1+M+2U)/4$. To reconcile the two contributions with [overall scoring](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/hint_learned.py#L1202-L1217), multiply each by $q$, the share of visited valid trees in the scoring denominator.
+
+$$
+\Delta=q\,\Delta M/4+q\,\Delta U/2,\qquad
+q=\frac{N_{\mathrm{visited}}}{N_{\mathrm{visited}}+N_{\mathrm{invalid}}}.
+$$
+
+**Predictions before training** (draft 2, verbatim).
+
+The last column is a projection assuming **equal costs**, calculated as V3·O − A·O + A·C1 from the published per-seed scores in steps 6 and 8. Round only after averaging. The new comparison will use the controls trained in the same jobs.
+
+| Walker | A·O | A·C1 | V3·O | V3·C1 projection |
+|---|---:|---:|---:|---:|
+| long s0 | 72.7% | 69.9% | 72.8% | 70.0% |
+| long s1 | 72.2% | 70.3% | 72.9% | 70.9% |
+
+1. The three reference conditions reproduce their earlier results.
+2. Expect parity on both walkers, with low to moderate confidence. The clean handoff may give V3 a small advantage within that band.
+3. V3·C1 passes the s1 swap test. Confidence is moderate. The earlier [independent C1 heads](https://github.com/DavideRossi/TinyRecursiveModels/blob/dc8b124b6eeed1fdb5b7f53b5d68516549c53679/looped_lm/extrap/README.md#L8366-L8403) lost 0.77–0.82 of the collision cost there.
+4. V3·C1 passes the usefulness criterion on s1. Expect a borderline result on s0, with no pass or fail prediction there.
+5. For V3, the matched contribution to the cost exceeds the mismatched contribution on average on each walker.
+
+**Scope.** This tests whether learned retention and revision work together. The experiment still supplies both type embeddings. A later test could let the walker acquire the branch type after committing, then use the same operation to acquire the requirement. Sharing the merges is a separate question.
+
+**The draft's numbers against the records:**
+- The projection table matches steps 6 and 8's per-seed scores. The unrounded means per walker, in percent:
+
+  | Walker | A·O | A·C1 | V3·O | V3·C1 projection |
+  |---|---:|---:|---:|---:|
+  | long s0 | 72.67 | 69.87 | 72.77 | 69.97 |
+  | long s1 | 72.23 | 70.29 | 72.88 | 70.93 |
+
+- G/2 is 0.1064 on long s0 and 0.1382 on long s1. C/2 is 0.0508 on long s1 and 0.0107 on long s0 (step 6's score
+  trees).
+- In step 6, A·C1 met the usefulness criterion on long s0 in one of three seeds: expected overall 0.6972, 0.7013 and
+  0.6976.
+
+**Decisions settled with the plan's approval:**
+1. **C1's o′** is recomputed from `blrC_c1_main_s{s}` and the requirement walk, as in steps 5–8. It is not stored in
+   step 5's pool.
+2. **Diagnostic 1's threshold** is computed in the job on the check set and recorded before the score set is touched,
+   with the check that the replicates agree.
+3. **The threshold candidates** are the observed check-set scores; ties go to the smallest threshold.
+4. **The opposing-effects flag** fires when at least one seed's D is above +0.01 and another's is below −0.01.
+5. **Diagnostic 2's attention** is reported in all four series (two copies by two feedback heads), with the h1 head
+   marked.
+6. **Prediction 5 is signed and strict:** on each walker, the mean over seeds of V3's matched contribution must exceed
+   the mean of its mismatched contribution.
+7. **Reported only, outside prediction 1:** V3·O against step 7 (`blrV`), and A·O and A·C1 against step 5 (`blrS`)
+   where the device matches.
+
+Also settled:
+- **If a reproduction check misses,** the miss is recorded as produced, with a computation of whether it changes any
+  verdict, as in step 8.
+- **Prediction 1** holds when A·O and A·C1 reproduce step 6 and V3·O reproduces step 8, in all six jobs: bit for bit
+  where the device names match exactly, otherwise within 0.005 in expected overall at H.
+- **Prediction 2** holds when the parity row is "parity" on both walkers.
+- **Prediction 3** holds when V3·C1 meets the swap test on long s1 in at least two of three seeds.
+- **Prediction 4** holds when V3·C1 meets the usefulness criterion on long s1 in at least two of three seeds. Long s0
+  is reported without a prediction.
+- **Thresholds:** "at least" is inclusive, "above" and "below" are strict, and the parity band is inclusive at ±0.01.
+
+**Commands.** No bench. Step 7 trained four head sets in 29–34 minutes per job (197 ms per step on an A100 80GB, 175
+on an L40S). Step 9 trains four as well, and the diagnostics add forward passes only. Estimated time per job: about 35
+minutes.
+
+```bash
+for s in 0 1; do
+    for r in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrT_s${s}_r${r} --time=02:00:00 slurm/extrap.sbatch hint_retained \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+            --pool checkpoints/extrap/blrSpool_s$s --seed $s --replicate $r --run_name blrT_s${s}_r${r}
+    done
+done
+# after the fetch (CPU): the runs, both diagnostics, the scores, the cost split, the criteria, the reproduction,
+# predictions 1-5
+python -m looped_lm.extrap.hint_retained --report checkpoints/extrap/blrT_s?_r?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -11232,3 +11538,16 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     (prediction 1 on the same device); on edited runs, the readings (approaches, stays near, partial, both: another
     pattern; signed), "at least" inclusive and "below" strict at exact thresholds, prediction 2's counts, prediction 4
     averaged over seeds, predictions 3 and 5 on long s1.
+  - can the walker revise a choice using a retained requirement (`hint_retained.py`): with the oracle walker, one
+    training job. A·O and A·C1 equal `hint_own.train`'s stage A oracle and C1 cells on the same pool (weights, scores,
+    coin splits, W_f scales) and step 5's at H. V3·O equals step 8's V3 and step 7's variant 3. A·O and V3·O trained in
+    a two-cell job equal the four-cell job's (weights, scores, flips, coin splits, classes, probes). V3·C1 and A·C1
+    differ from V3·O and A·O only in o′: the same features otherwise, the same initial weights but W_f, and V3·O's
+    weights on V3·C1's features with the oracle's o′ give V3·O's output. Diagnostic 1: the threshold by hand (ties to
+    the smallest), the balanced accuracy, the AUC and the scale on a hand-made example; the threshold's file written
+    before the score trees' scores are computed; the two-candidate readout equal to `set_checks`'. Diagnostic 2: the
+    checks hold, the gate-only row leaves the attention unchanged, "both" moves the favorite's mass on A to the other
+    kind's, `split_merge` with equal inputs is `merge`; a failing check writes no result. The cost split adds up. An
+    interrupted run resumed equals an uninterrupted one. The report: prediction 1 and the reported comparisons on the
+    same device. On edited runs: the parity rows inclusive at the band, the opposing flag strict, prediction 5 signed
+    and strict, predictions 3 and 4 on long s1, the seeds passing both, diagnostic 1's agreement across replicates.

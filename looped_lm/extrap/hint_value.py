@@ -30,7 +30,10 @@ flip (every cell) and the value-only flip (the cells whose value carries the typ
 favorite's mass on A and of the matched retry success.
 
 Step 8 (hint_raw.py) trains three of these cells and a fourth, own_v4_h1 (the own keys; values (h1, h2, h3), the raw
-h1), through train's cells and extra arguments; with their defaults, step 7's job is unchanged.
+h1), through train's cells and extra arguments; with their defaults, step 7's job is unchanged. Step 9
+(hint_retained.py) adds two cells that read C1's o' instead of the oracle's (SOURCE_OF): stageA_ret (stageA_ref's
+record, step 6's stageA_c1_main_indep) and own_v3_ret (own_v3_c1's keys and values); every other cell reads the
+oracle's.
 """
 import argparse
 import dataclasses
@@ -59,9 +62,17 @@ from . import hint_walker as hw
 
 CELLS = ("stageA_ref", "own_v1_h1e1", "own_v2_c1e1", "own_v3_c1")
 SPLIT = {"stageA_ref": False, "own_v1_h1e1": False, "own_v2_c1e1": True, "own_v3_c1": True,   # a KV record
-         "own_v4_h1": True}
-VALUE_TYPED = {"stageA_ref": True, "own_v1_h1e1": True, "own_v2_c1e1": True, "own_v3_c1": False, "own_v4_h1": False}
+         "own_v4_h1": True, "stageA_ret": False, "own_v3_ret": True}
+VALUE_TYPED = {"stageA_ref": True, "own_v1_h1e1": True, "own_v2_c1e1": True, "own_v3_c1": False, "own_v4_h1": False,
+               "stageA_ret": True, "own_v3_ret": False}
+STAGE_A = ("stageA_ref", "stageA_ret")                          # the cells on the stage A record
 SOURCE, ARM = "oracle", "main"
+SOURCE_OF = {"stageA_ret": "c1", "own_v3_ret": "c1"}             # step 9: C1's o' (hint_pilot.first_merge, variant c1)
+
+
+def source(cell: str) -> str:
+    """The requirement a cell's o' carries: C1's retained state for step 9's two cells, else the oracle's."""
+    return SOURCE_OF.get(cell, SOURCE)
 STEP6_CELL = {"stageA_ref": "stageA_oracle_main_indep", "own_v1_h1e1": "own_oracle_main_indep"}
 STEP5_CELL = hs.hs_name(("oracle", "main", "indep", "new", "H"))
 HANDOFF_PT, HANDOFF_JSON = "own_handoff.pt", "own_handoff.json"
@@ -408,12 +419,13 @@ def cell_features(F: dict, bt: dict, E: torch.Tensor, conds: bool, cells: tuple 
     pick = lambda which: kt[:, which] if which in (0, 1) else kt[ar, bt[which]]  # noqa: E731
     base = torch.cat([bt["own_c1"].float()[:, None], bt["own_hs"].float()[:, 1:]], 1)        # (c1, h2, h3)
     vals = {"own_v2_c1e1": {a: hp.key_entry1(base, pick(a)) for a in ats}, "own_v3_c1": {a: base for a in ats}}
+    vals["own_v3_ret"] = vals["own_v3_c1"]                                                    # the same tensors
     if "own_v4_h1" in cells:
         raw = bt["own_hs"].float()                                                                # (h1, h2, h3)
         vals["own_v4_h1"] = {a: raw for a in ats}
     out = {}
     for cell in cells:
-        fe = F["stageA"] if cell == "stageA_ref" else F["own"]
+        fe = F["stageA"] if cell in STAGE_A else F["own"]
         keys = {a: fe["rec"][a] for a in ats}
         if SPLIT[cell]:
             vs = vals[cell]
@@ -425,12 +437,12 @@ def cell_features(F: dict, bt: dict, E: torch.Tensor, conds: bool, cells: tuple 
 
 def initialize(heads: dict, head_seed: int, W: int, f0: dict, device, cells: tuple = CELLS) -> dict:
     """Step 6's initialization per cell (hint_own.initialize): torch.manual_seed(head_seed), a HintHeads, W_f scaled on
-    the step-0 batch with the cell's own input (f0: {cell: features}), its twin."""
+    the step-0 batch with the cell's own input (f0: {cell: features}; o' the cell's source), its twin."""
     wf = {}
     for cell in cells:
         torch.manual_seed(head_seed)
         h = hp.HintHeads(W).to(device)
-        wf[cell] = hp.wf_scale(h, *hp.headset_input(f0[cell], SOURCE, ARM, "r", "a"))
+        wf[cell] = hp.wf_scale(h, *hp.headset_input(f0[cell], source(cell), ARM, "r", "a"))
         heads[cell].load_state_dict(hm.twin_state(h.state_dict()))
     return wf
 
@@ -438,11 +450,11 @@ def initialize(heads: dict, head_seed: int, W: int, f0: dict, device, cells: tup
 # ---------------------------------------------------------------- the new measurements
 
 @torch.no_grad()
-def flips(h, feats: list, E: torch.Tensor, value_typed: bool) -> dict:
+def flips(h, feats: list, E: torch.Tensor, value_typed: bool, src: str = SOURCE) -> dict:
     """On the visited trees and the four conditions, the favorite's mean mass on A normally, with the observed type
     flipped in the key alone (keys typed with the other type, values as they are), and, where the value carries the
     type, in the value alone; per kind (matched, mismatched); the changes (flipped - normal). Check: flipping both
-    equals the other observed type's output bit for bit."""
+    equals the other observed type's output bit for bit. src: the requirement's source (o' per r)."""
     was = h.training
     h.eval()
     acc = {k: [] for k in ("normal", "key", "value")}
@@ -450,7 +462,7 @@ def flips(h, feats: list, E: torch.Tensor, value_typed: bool) -> dict:
     for bt, fe in feats:
         per = {k: [] for k in acc}
         for r, a in hp.CONDS:
-            o1 = fe["o1"][(SOURCE, r)]
+            o1 = fe["o1"][(src, r)]
             fav = lambda x: hl.class_lp(h, o1, x, E, bt, False)[1].exp()[:, 0, hd.A].double()  # noqa: E731
             per["normal"].append(fav(fe["rec"][a]))
             per["key"].append(fav(hp.KV(fe["keys"][1 - a], fe["vals"][a])))
@@ -536,9 +548,10 @@ class ValueConfig:
 
 def train(cfg: ValueConfig, stop_after: int = None, cells: tuple = CELLS, extra=None) -> dict:
     """Train (or resume) one walker and head seed's head sets (cells: step 7's four by default); returns result.json's
-    content. stop_after: save and return at this step (an interruption, in tests). extra(heads, cell_feats, E, res):
-    called on the final weights and the score trees before result.json is written (cell_feats(cell): the score trees'
-    [(batch, features)]); its dict updates the result."""
+    content. stop_after: save and return at this step (an interruption, in tests). extra(heads, cell_feats, E, res,
+    ctx): called on the final weights and the score trees before result.json is written (cell_feats(cell): the score
+    trees' [(batch, features)]; ctx: {"c1": C1's frozen merge, "check": cell -> the check trees' [(batch, features)],
+    "run_dir"}); its dict updates the result."""
     CELLS = cells                                                # noqa: N806 (step 7's code below, over these cells)
     cfg.validate()
     result_path = os.path.join(cfg.run_dir, "result.json")
@@ -585,7 +598,7 @@ def train(cfg: ValueConfig, stop_after: int = None, cells: tuple = CELLS, extra=
 
     def features(fe: dict, bt: dict, conds: bool) -> dict:
         out = cell_features({"stageA": fe, "own": ho.own_features(fe, bt["own_hs"], bt, E, conds)}, bt, E, conds, CELLS)
-        if "stageA_ref" not in CELLS:
+        if not any(c in CELLS for c in STAGE_A):
             out["_stageA"] = fe                                  # the identity checks' input, without a stage A cell
         return out
 
@@ -650,13 +663,13 @@ def train(cfg: ValueConfig, stop_after: int = None, cells: tuple = CELLS, extra=
         row = {"step": at, "check": {}, "clipped": {c: clipped[c] / max(1, at) for c in CELLS},
                "no_pair_train": dict(no_pair)}
         for c in CELLS:
-            Pk, ce, cc, vis = hs.head_outputs(heads[c], of(feats, c), SOURCE, ARM, E)
+            Pk, ce, cc, vis = hs.head_outputs(heads[c], of(feats, c), source(c), ARM, E)
             s = hs.rule_scores(Pk, ce, cc, Ts, vis, ninv)
             row["check"][c] = {"overall": s["expected"]["overall"], "match": s["expected"]["match"],
                                "mismatch": s["expected"]["mismatch"], "drop_match": s["drop_match"],
                                "fav_A": hs.fav_A(Pk, vis), "coin": ho.coin_split(Pk, vis, coin)}
         if at % cfg.probe_interval == 0:
-            row["probes"] = {c: hi.probe_slim(hi.probes(heads[c], of(feats, c), SOURCE, E)) for c in CELLS}
+            row["probes"] = {c: hi.probe_slim(hi.probes(heads[c], of(feats, c), source(c), E)) for c in CELLS}
         log(row)
         print(f"step {at}: " + "; ".join(f"{c} {_f(s['overall'])} (match {_f(s['match'])}, drop {_f(s['drop_match'])})"
                                          for c, s in row["check"].items()), flush=True)
@@ -683,7 +696,7 @@ def train(cfg: ValueConfig, stop_after: int = None, cells: tuple = CELLS, extra=
             h, opt = heads[c], opts[c]
             for g in opt.param_groups:
                 g["lr"] = hl.lr_at(step, cfg)
-            o1, hs_ = hp.headset_input(F[c], SOURCE, ARM, "r", "a")
+            o1, hs_ = hp.headset_input(F[c], source(c), ARM, "r", "a")
             _, lp = hl.class_lp(h, o1, hs_, E, bt, False)
             tm = hp.target_mask(ARM, match)
             J, ok = hs.objective_two(lp, bt["t_H0"], bt["t_H1"], tm, "new")
@@ -732,16 +745,17 @@ def train(cfg: ValueConfig, stop_after: int = None, cells: tuple = CELLS, extra=
         res[k] = {}
     for c in CELLS:
         fc = of(feats, c)
-        Pk, ce, cc, vis = hs.head_outputs(heads[c], fc, SOURCE, ARM, E)
+        Pk, ce, cc, vis = hs.head_outputs(heads[c], fc, source(c), ARM, E)
         res["eval"][c] = {r: hs.rule_scores(Pk, ce, cc, T, vis, ninv) for r, T in Ts.items()}
         res["coin"][c] = ho.coin_split(Pk, vis, coin)
         res["retry_coin"][c] = retry_coin(Pk, Ts["H"], vis, coin)
         res["classes"][c] = hs.class_mass(Pk, vis)
-        res["flips"][c] = flips(heads[c], fc, E, VALUE_TYPED[c])
-        res["probes_final"][c] = hi.probes(heads[c], fc, SOURCE, E)
-    res["identity"] = hp.set_checks(model, c1m, of(feats, "stageA_ref" if "stageA_ref" in CELLS else "_stageA"), E)
+        res["flips"][c] = flips(heads[c], fc, E, VALUE_TYPED[c], source(c))
+        res["probes_final"][c] = hi.probes(heads[c], fc, source(c), E)
+    res["identity"] = hp.set_checks(model, c1m, of(feats, next((c for c in STAGE_A if c in CELLS), "_stageA")), E)
     if extra is not None:
-        res.update(extra(heads, lambda c: of(feats, c), E, res))
+        ctx = {"c1": c1m, "check": lambda c: of(labeled("check")[0], c), "run_dir": cfg.run_dir}
+        res.update(extra(heads, lambda c: of(feats, c), E, res, ctx))
     with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
         rows = [json.loads(line) for line in f]
     res["checks"] = [{"step": r["step"], **r["check"]} for r in rows if "check" in r]

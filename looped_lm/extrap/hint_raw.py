@@ -133,7 +133,7 @@ def permutations(h, feats: list, E: torch.Tensor, entry: int, draws: int = DRAWS
 def make_extra(cfg: RawConfig):
     """train's extra: the permutations on V3 and V4 (refusing to write a result if an identity check fails), the
     step 7 run, no step 6 or step 5 run."""
-    def extra(heads: dict, cell_feats, E: torch.Tensor, res: dict) -> dict:
+    def extra(heads: dict, cell_feats, E: torch.Tensor, res: dict, ctx: dict = None) -> dict:
         out = {"kind": "raw", "step7_run": cfg.step7_fmt.format(s=cfg.seed, r=cfg.replicate), "step6_run": None,
                "step5_run": None, "permutations": {}}
         for c in PERMUTED:
