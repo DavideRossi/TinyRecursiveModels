@@ -9688,7 +9688,7 @@ the diagnostic's tables above after they were produced. It is not a prediction.
 **Its test** is `docs/Deliberation_and_commitment.md` (discussion draft 3, 31 December 2026): change only the value
 of the first decision, replacing the walker's deliberation with its committed action. Step 7 runs it.
 
-## Hintable walker, step 7: the walker's committed action in the first value (recorded before any result)
+## Hintable walker, step 7: the walker's committed action in the first value (variants 2 and 3 meet the primary criterion on both walkers, variant 1 fails as step 6's own cell did; predictions 1–4 met; both readings apply)
 
 The reference is `docs/Deliberation_and_commitment.md` (discussion draft 3, 31 December 2026). Code: `hint_value.py`;
 `hint_pilot.KV` (a record whose values differ from its keys). This section records the design, the handoff job and
@@ -9993,6 +9993,157 @@ done
 # after the fetch (CPU): the runs, the criteria, the reproduction, predictions 1-4, the readings
 python -m looped_lm.extrap.hint_value --report checkpoints/extrap/blrV_s?_r?
 ```
+
+### Result (variants 2 and 3 meet the primary criterion on both walkers, in 3 of 3 seeds; variant 1 fails as step 6's own cell did; predictions 1–4 met; both readings apply)
+
+Six jobs (79538–79543), 25–35 minutes each, against the estimated 40. Output of `hint_value --report`, as produced. The
+tables below are taken from the six result.json files.
+
+**Devices:**
+- The pool, the own record and the handoff were all computed on L40S.
+- Training:
+
+  | job | device | step 6's run ran on |
+  |---|---|---|
+  | `blrV_s0_r0` | A100 80GB PCIe | A100 80GB PCIe |
+  | `blrV_s0_r1` | H100 NVL | A100-PCIE-40GB |
+  | `blrV_s0_r2` | H100 NVL | A100-PCIE-40GB |
+  | `blrV_s1_r0` | A100 80GB PCIe | A100-PCIE-40GB |
+  | `blrV_s1_r1` | L40S | A100 80GB PCIe |
+  | `blrV_s1_r2` | H100 NVL | A100-PCIE-40GB |
+
+**The score trees** are step 6's:
+- long s0: 1,990 visited, the coin firing on 848 and not on 1,142. At H, G is +0.2128 and C +0.0214.
+- long s1: 1,988 visited, the coin firing on 1,107 and not on 881. At H, G is +0.2764 and C +0.1016.
+
+**The reproduction** (every check holds). Variant 1 is compared with step 6's own cell and the reference with step 6's
+stage A cell. The rule: equal where the device names match, else within 0.005 in expected overall at H. Each entry
+gives variant 1's difference, then the reference's:
+
+| job | against step 6 | variant 1 | the reference |
+|---|---|---|---|
+| s0 r0 | same device | equal | equal |
+| s0 r1 | another device | +0.00104 | −0.00065 |
+| s0 r2 | another device | −0.00102 | −0.00144 |
+| s1 r0 | another device (A100 80GB PCIe against A100-PCIE-40GB) | equal | equal |
+| s1 r1 | another device | +0.00233 | +0.00115 |
+| s1 r2 | another device | −0.00024 | −0.00158 |
+
+- **s1 r0 is bit for bit across two A100 models.** The plan didn't expect this. Both cells equal step 6's in all 80
+  evaluation fields they share and in every check and clip fraction logged over training (22 logged steps). s0 r0, on
+  the same device as step 6, is equal in the same way.
+- **Step 5 was not compared:** no job ran on step 5's device for its walker and replicate.
+
+**At H** (per seed, r0 / r1 / r2; G / 2 is 0.106 on long s0 and 0.138 on long s1):
+
+| walker | head set | expected overall | drop on matched retries | meets | retries match / mismatch (range) | greedy expected overall | clipped |
+|---|---|---|---|---|---|---|---|
+| long s0 | stageA_ref | 0.726 / 0.727 / 0.726 | 0.182 / 0.185 / 0.178 | yes / yes / yes | 0.934–0.938 / 0.484–0.487 | 0.732–0.733 | 0.68–0.70 |
+| long s0 | own_v1_h1e1 | 0.649 / 0.647 / 0.641 | −0.033 / −0.032 / −0.041 | no / no / no | 0.713–0.722 / 0.427–0.439 | 0.664–0.673 | 0.94–0.95 |
+| long s0 | own_v2_c1e1 | 0.710 / 0.710 / 0.709 | 0.191 / 0.191 / 0.190 | yes / yes / yes | 0.939–0.947 / 0.448–0.451 | 0.707–0.708 | 0.89–0.90 |
+| long s0 | own_v3_c1 | 0.727 / 0.726 / 0.728 | 0.196 / 0.194 / 0.196 | yes / yes / yes | 0.946–0.955 / 0.479–0.484 | 0.728–0.729 | 0.82–0.84 |
+| long s1 | stageA_ref | 0.722 / 0.722 / 0.722 | 0.245 / 0.241 / 0.236 | yes / yes / yes | 0.931–0.942 / 0.481–0.485 | 0.730 | 0.66–0.69 |
+| long s1 | own_v1_h1e1 | 0.576 / 0.574 / 0.620 | −0.013 / −0.016 / −0.011 | no / no / no | 0.668–0.681 / 0.314–0.411 | 0.594–0.648 | 0.89–0.90 |
+| long s1 | own_v2_c1e1 | 0.715 / 0.715 / 0.715 | 0.257 / 0.256 / 0.258 | yes / yes / yes | 0.958–0.962 / 0.456–0.458 | 0.712 | 0.82–0.83 |
+| long s1 | own_v3_c1 | 0.727 / 0.729 / 0.727 | 0.258 / 0.261 / 0.261 | yes / yes / yes | 0.956–0.960 / 0.483–0.485 | 0.730–0.731 | 0.75–0.76 |
+
+**The primary criterion:**
+- **Met in 3 of 3 seeds on both walkers:** the reference, variant 2 and variant 3. No seed is within 0.004 of a line.
+- **Variant 1: 0 of 3 on both walkers.**
+- So variants 2 and 3 pass.
+
+**The predictions:**
+1. **Variant 1 reproduces step 6's own cell: met.** It is equal on the two jobs that are bit for bit. Elsewhere the
+   difference is −0.00102 to +0.00233, within 0.005.
+2. **Variant 2 meets the primary criterion on both walkers: met** (3 of 3 on each).
+3. **Variant 3 improves on variant 1 by at least 0.05: met.** The difference in expected overall per seed is +0.0786,
+   +0.0790 and +0.0871 on long s0, and +0.1520, +0.1543 and +0.1080 on long s1.
+4. **On long s1, variant 2 meets the secondary criterion: met. Variant 3: met** (both 3 of 3, below).
+
+**The readings** (draft 3, verbatim):
+- **Primary** (both 2 and 3 pass): "Either value supports useful retries. The swap judges whether the favorite uses
+  the observation."
+- **The swap, on long s1** (variant 3 meets it): "the observation reaches the favorite through the key alone, and the
+  design above stands."
+
+**The swap test** (raw loss, then as a fraction of its reference: G for matched, C for mismatched; r0 / r1 / r2):
+
+| walker | head set | matched loss (fraction of G) | mismatched loss (fraction of C) |
+|---|---|---|---|
+| long s0 | stageA_ref | 0.1275 (0.60) / 0.1244 (0.58) / 0.1217 (0.57) | 0.0160 (0.75) / 0.0146 (0.68) / 0.0160 (0.75) |
+| long s0 | own_v1_h1e1 | −0.0013 (−0.01) / −0.0013 (−0.01) / −0.0005 (−0.00) | −0.0001 (−0.00) / 0.0000 (−0.00) / −0.0001 (−0.00) |
+| long s0 | own_v2_c1e1 | 0.1865 (0.88) / 0.1799 (0.85) / 0.1871 (0.88) | 0.0384 (1.80) / 0.0384 (1.80) / 0.0398 (1.86) |
+| long s0 | own_v3_c1 | 0.1796 (0.84) / 0.1849 (0.87) / 0.1858 (0.87) | 0.0257 (1.20) / 0.0254 (1.19) / 0.0243 (1.14) |
+| long s1 | stageA_ref | 0.2153 (0.78) / 0.2190 (0.79) / 0.2164 (0.78) | 0.0834 (0.82) / 0.0852 (0.84) / 0.0838 (0.82) |
+| long s1 | own_v1_h1e1 | 0.0018 (0.01) / 0.0018 (0.01) / 0.0013 (0.00) | 0.0016 (0.02) / 0.0024 (0.02) / 0.0018 (0.02) |
+| long s1 | own_v2_c1e1 | 0.2528 (0.91) / 0.2544 (0.92) / 0.2547 (0.92) | 0.1116 (1.10) / 0.1136 (1.12) / 0.1127 (1.11) |
+| long s1 | own_v3_c1 | 0.2538 (0.92) / 0.2564 (0.93) / 0.2566 (0.93) | 0.0985 (0.97) / 0.1010 (0.99) / 0.1014 (1.00) |
+
+- **The secondary criterion on long s1** (mismatched loss ≥ C / 2 = 0.0508): met by the reference and variants 2 and 3,
+  3 of 3 each; variant 1 0 of 3. Long s0 is reported, not read.
+- **Variant 2's mismatched loss is above its reference,** 1.10–1.12 C on long s1 and 1.80–1.86 C on long s0. It is
+  also above the stage A reference cell's loss on both walkers. Variant 3 is 0.97–1.00 C on long s1 and 1.14–1.20 C on
+  long s0. This is reported: C is the loss from (empty, A) to (A, A), a reference from fixed hints, not a bound on what
+  exchanging the favorite distributions can lose.
+
+**Reported, not read:**
+- **The flips:** the change in the favorite's mass on A, flipped − normal, matched / mismatched. Flipping both equals
+  the other type's output in every seed of every cell.
+
+  | walker | head set | normal | key-only flip | value-only flip |
+  |---|---|---|---|---|
+  | long s0 | stageA_ref | 0.867–0.901 / 0.254–0.291 | −0.0001 to +0.0002 / 0.0000 to +0.0001 | −0.635 to −0.605 / +0.606 to +0.636 |
+  | long s0 | own_v1_h1e1 | 0.242–0.259 / 0.235–0.251 | −0.0059 to −0.0047 / +0.0026 to +0.0039 | −0.0078 to −0.0045 / +0.0020 to +0.0062 |
+  | long s0 | own_v2_c1e1 | 0.926–0.930 / 0.016–0.049 | −0.891 to −0.810 / +0.338 to +0.411 | −0.539 to −0.503 / +0.023 to +0.067 |
+  | long s0 | own_v3_c1 | 0.951–0.960 / 0.051–0.077 | −0.909 to −0.874 / +0.874 to +0.909 | – |
+  | long s1 | stageA_ref | 0.879–0.918 / 0.071–0.113 | −0.0003 to 0.0000 / 0.0000 to +0.0001 | −0.821 to −0.805 / +0.805 to +0.821 |
+  | long s1 | own_v1_h1e1 | 0.263–0.284 / 0.246–0.268 | −0.0040 to −0.0024 / +0.0023 to +0.0032 | −0.0152 to −0.0132 / +0.0124 to +0.0147 |
+  | long s1 | own_v2_c1e1 | 0.944–0.960 / 0.011–0.017 | −0.933 to −0.910 / +0.451 to +0.479 | −0.479 to −0.467 / +0.012 to +0.018 |
+  | long s1 | own_v3_c1 | 0.953–0.969 / 0.015–0.019 | −0.950 to −0.938 / +0.938 to +0.950 | – |
+
+- **The coin split at H** (where the coin fires under (empty, A₁) / where it doesn't):
+
+  | walker | head set | mass on A, matched failures | matched retry success |
+  |---|---|---|---|
+  | long s0 | stageA_ref | 0.867–0.903 / 0.867–0.899 | 0.896–0.911 / 0.957–0.965 |
+  | long s0 | own_v1_h1e1 | 0.206–0.215 / 0.269–0.291 | 0.502–0.510 / 0.869–0.881 |
+  | long s0 | own_v2_c1e1 | 0.923–0.932 / 0.928 | 0.918–0.926 / 0.955–0.964 |
+  | long s0 | own_v3_c1 | 0.950–0.960 / 0.952–0.960 | 0.928–0.941 / 0.958–0.966 |
+  | long s1 | stageA_ref | 0.883–0.916 / 0.874–0.920 | 0.904–0.923 / 0.964–0.967 |
+  | long s1 | own_v1_h1e1 | 0.236–0.259 / 0.296–0.319 | 0.507–0.520 / 0.871–0.885 |
+  | long s1 | own_v2_c1e1 | 0.947–0.959 / 0.940–0.962 | 0.944–0.949 / 0.971–0.981 |
+  | long s1 | own_v3_c1 | 0.952–0.971 / 0.955–0.968 | 0.949–0.954 / 0.963–0.972 |
+
+- **Learned the match** (as in step 5's tables): 3 of 3 in every cell on both walkers except variant 1 on long s1, in
+  1 of 3 (r2). Step 6's own cell had the same counts.
+- **The favorite's attention.** The five entries are null, h₁, h₂, h₃ and the outcome. "The head on h₁" is the head
+  with more attention on entry 1 overall; the other is "the other head":
+  - **The reference:** the head on h₁ puts 1.00 on h₁ on both kinds. The other head is on h₂ + h₃ (1.00) on long s0
+    and on h₁ (1.00) on long s1, also on both kinds.
+  - **Variant 1:** both heads are on h₁ on both kinds, 0.92–1.00.
+  - **Variant 2:** on matched failures both heads are on h₁, 0.64–0.98. On mismatched failures h₁ gets 0.07–0.53; the
+    rest goes to the outcome entry (up to 0.88) or to null (up to 0.68).
+  - **Variant 3:** on matched failures h₁ gets 0.76–0.99. On mismatched failures it gets 0.03–0.34; the outcome entry
+    gets up to 0.93 and null up to 0.52.
+  - **The disfavorite, in every cell:** on mismatched failures its head on h₁ puts 0.85–0.96 there. On matched
+    failures that head goes mostly to null in the reference and in variants 2 and 3 (0.53–0.92). In variant 1 it goes
+    to h₂ + h₃ on long s0 (0.96–0.97) and is split between null and h₂ + h₃ on long s1. The other head is mostly on
+    h₂ + h₃ (0.82–0.98).
+- **The staged probes** (score trees, matched / mismatched, ranges over the three seeds):
+
+  | walker | head set | favorite: A at S4n | favorite: the match probe at S4 | disfavorite: A₁ at S4n |
+  |---|---|---|---|---|
+  | long s0 | stageA_ref | 0.999–1.000 / 0.989–0.995 | 0.929–0.942 | 0.979–0.984 / 0.949–0.957 |
+  | long s0 | own_v1_h1e1 | 0.617–0.635 / 0.611–0.627 | 0.559–0.564 | 0.979–0.982 / 0.505–0.560 |
+  | long s0 | own_v2_c1e1 | 0.995–0.996 / 0.269–0.460 | 0.942–0.966 | 0.972–0.981 / 0.235–0.279 |
+  | long s0 | own_v3_c1 | 0.998–1.000 / 0.468–0.523 | 0.956–0.978 | 0.984–0.990 / 0.420–0.438 |
+  | long s1 | stageA_ref | 1.000 / 0.995 | 0.972–0.978 | 0.981–0.989 / 0.966–0.970 |
+  | long s1 | own_v1_h1e1 | 0.629–0.643 / 0.625–0.635 | 0.585–0.586 | 0.953–0.983 / 0.368–0.649 |
+  | long s1 | own_v2_c1e1 | 0.997–0.999 / 0.268–0.328 | 0.976–0.983 | 0.982–0.989 / 0.239–0.318 |
+  | long s1 | own_v3_c1 | 0.999–1.000 / 0.378–0.445 | 0.983–0.990 | 0.989–0.992 / 0.483–0.497 |
+
+  - **A from the first key entry:** 0.685 on long s0 and 0.655 on long s1 in the own cells, 1.000 in the reference.
+  - **A from h₂:** 1.000 in every cell.
 
 ## Open directions
 
