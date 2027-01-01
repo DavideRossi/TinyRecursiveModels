@@ -9909,6 +9909,91 @@ iteration 2: scaled to rms(s₁) and cast to the dtype of the iteration-2 state.
 handoff walk under bf16 autocast on CPU, where the checks hold and c₁ is a bf16 value. Nothing else changes: c₁, the
 other checks, the probe and the gate are computed as before.
 
+### Result of the handoff job with the fix (exact on every set of both walkers; the gate passes: training)
+
+**When this was written.** After the fixed handoff job and before the training jobs, but committed only after the
+training results had been seen. The criterion, the predictions and the readings were committed earlier, in `ad9de52`
+(below, the times to check the order against).
+
+**What was fixed, and why** (`7a09a3b`). Check 3 compared c₁ with a recomputation of the handoff. The recomputation
+was cast to s₁'s dtype, fp32 under autocast. The walker casts its handoff to the dtype of the iteration-2 state, which
+is bf16. So the check failed on every tree even though the stored c₁ was the walker's actual bf16 handoff (diagnosis
+above). The fixed check recomputes the handoff as `frozen_readout` calls `handoff_vector` after iteration 2: scaled to
+rms(s₁) and cast to the iteration-2 state's dtype. Nothing else changed: the walks, c₁, the other checks, the probe
+and the gate are computed as before. The test now also runs the tiny walker's handoff under bf16 autocast on CPU.
+
+**The job:** one job on L40S, the own record's device, started 31 December 2026 at 17:39:28 CET (after `7a09a3b`,
+committed at 17:25:29 +0100). It took 3.6 and 3.3 minutes (2.8 and 2.6 for the walks). Output of
+`hint_value --handoff_report`, as produced.
+
+**The checks** (1–4 must be exact; 5 is reported):
+
+| walker | trees | n | valid | decodes differ | token ≠ A | c1 ≠ E_hw(A) rescaled to rms(s1) (max diff) | input ≠ W_inj [c1; e_q] (max diff) | h1-h3 equal the record's (max diff) |
+|---|---|---|---|---|---|---|---|---|
+| long s0 | pool | 262,144 | 261,490 | 0 | 0 | 0 (0.00e+00) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s0 | score | 2,000 | 1,997 | 0 | 0 | 0 (0.00e+00) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s0 | check | 1,000 | 996 | 0 | 0 | 0 (0.00e+00) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s1 | pool | 262,144 | 261,122 | 0 | 0 | 0 (0.00e+00) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s1 | score | 2,000 | 1,990 | 0 | 0 | 0 (0.00e+00) | 0 (0.00e+00) | yes (0.00e+00) |
+| long s1 | check | 1,000 | 997 | 0 | 0 | 0 (0.00e+00) | 0 (0.00e+00) | yes (0.00e+00) |
+
+- **The decodes** equal the own record's on every tree, and the token handed over is the record's A on every valid
+  first walk.
+- **c₁** equals E_hw(A) rescaled to rms(s₁), bit for bit, on every tree.
+- **W_inj [c₁; e_q]**, recomputed, equals iteration 3's input bit for bit on every tree.
+- **h₁–h₃** equal `own.pt`'s bit for bit.
+
+**cos(E_hw(A), E_A(A))** (mean / min / max), the same as the first run's in every digit:
+- long s0: over the pool's 261,490 valid first walks 0.8760 / 0.7912 / 0.9195; over the 2,048 names 0.8750 / 0.7912 /
+  0.9195.
+- long s1: over 261,122 valid first walks 0.8758 / 0.7781 / 0.9301; over the names 0.8741 / 0.7781 / 0.9301.
+
+**The head-form probe for A** (fit on 99,767 and 99,603 pool trees of 100,000, scored on 1,997 and 1,990 score trees;
+every fit ended by the stop rule). These are the same as the first run's in every digit:
+
+| walker | at | accuracy | its errors (coin fires / not) | epochs | loss: fit / score |
+|---|---|---|---|---|---|
+| long s0 | c1 | 1.0000 | 0.000 / 0.000 | 23 | 0.0242 / 0.0243 |
+| long s0 | c1 + e1 | 1.0000 | 0.000 / 0.000 | 23 | 0.0459 / 0.0464 |
+| long s1 | c1 | 1.0000 | 0.000 / 0.000 | 22 | 0.0234 / 0.0236 |
+| long s1 | c1 + e1 | 1.0000 | 0.000 / 0.000 | 23 | 0.0444 / 0.0448 |
+
+**The checks are exact and the gate passes on both walkers,** so the six training jobs are submitted.
+
+**Which came first: the commit or the training.**
+- **`ad9de52`**, committed 2026-12-31 14:18:21 +0100, recorded the criterion, the predictions and the readings.
+  `7a09a3b` (17:25:29 +0100) changed only check 3, its test and this README's record of the first run. It left the
+  criterion, the predictions and the readings as they were.
+- **The six training jobs** started on 31 December 2026 (slurm logs, CET = +0100):
+
+  | job | start |
+  |---|---|
+  | `blrV_s0_r0` | 18:24:47 |
+  | `blrV_s0_r1` | 18:26:34 |
+  | `blrV_s0_r2` | 18:52:19 |
+  | `blrV_s1_r0` | 18:59:13 |
+  | `blrV_s1_r1` | 19:07:48 |
+  | `blrV_s1_r2` | 19:17:52 |
+
+- **The commit came first,** 4 hours 6 minutes before the first job started.
+- **An independent check:** the commit times come from the committing machine's clock and the start times from the
+  cluster's. But the jobs ran `hint_value.py` as committed in `ad9de52` and `7a09a3b`, so both commits were on the
+  cluster before any job started.
+
+**Commands** (any GPU; the limit is generous against the estimated 40 minutes per job):
+
+```bash
+for s in 0 1; do
+    for r in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrV_s${s}_r${r} --time=02:00:00 slurm/extrap.sbatch hint_value \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+            --pool checkpoints/extrap/blrSpool_s$s --seed $s --replicate $r --run_name blrV_s${s}_r${r}
+    done
+done
+# after the fetch (CPU): the runs, the criteria, the reproduction, predictions 1-4, the readings
+python -m looped_lm.extrap.hint_value --report checkpoints/extrap/blrV_s?_r?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
