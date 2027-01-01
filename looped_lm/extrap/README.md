@@ -10453,8 +10453,8 @@ from the wrong branch.**
 For a valid first walk, one quarter of cases succeed immediately, one quarter fail with the right type
 and half fail with the wrong type. Let M and U be the matched and mismatched retry success rates. U
 already includes the one-half chance of finding the working product after switching to B. The
-[per-tree score](hint_pilot.py#L423-L433) is therefore (1 + M + 2U) / 4.
-[Invalid first walks](hint_learned.py#L1202-L1217) count as zero and are identical across variants.
+[per-tree score](https://github.com/DavideRossi/TinyRecursiveModels/blob/c523dd0116317cdc900358544582207a02eb4922/looped_lm/extrap/hint_pilot.py#L423-L433) is therefore (1 + M + 2U) / 4.
+[Invalid first walks](https://github.com/DavideRossi/TinyRecursiveModels/blob/c523dd0116317cdc900358544582207a02eb4922/looped_lm/extrap/hint_learned.py#L1202-L1217) count as zero and are identical across variants.
 
 - The three paired V4 − V1 gains on long s1 average **6.69 percentage points**.
 - Across seeds, M ranged from 0.673 to 0.686 for V1 and 0.693 to 0.733 for V4. Even pairing the highest
@@ -10464,7 +10464,7 @@ already includes the one-half chance of finding the working product after switch
   leaves each slot's share of the gain open.
 
 **V3 gained most on the other case, keeping the right branch.** On long s1, matched retry success rose
-from 69.3–73.3% in V4 to 96.0–96.7% in V3. When we disabled the favorite, matched retry success fell
+from 69.3–73.3% in V4 to 96.0–96.7% in V3. When the favorite was disabled, matched retry success fell
 by 2.5 points on average in V4 and 26.1 in V3. Even in the two V4 runs where the key flip moved the
 favorite's probability on A by over 40 points, the favorite added only 3.5 and 3.6 points. The
 [comparison across walkers](../../docs/Hintable_walker_results.md#what-v4-recovered) separates the
