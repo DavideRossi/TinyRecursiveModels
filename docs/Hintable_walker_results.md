@@ -31,8 +31,8 @@ It had to keep the branch and change the leaf.
 twice as much.** When C1's retained requirement replaced the oracle
 ([step 12][ret]), V3 lost 4.21–5.05 points on average against 2.08–2.85
 for the rebuilt record, and fell below 70%. It still conditioned on the
-requirement. Most of the extra cost appeared with the favorite turned
-off, in the avoid slot.
+requirement. The largest part of the extra cost appeared with the
+favorite turned off, in the avoid slot: about half on s0 and 38% on s1.
 
 ## The task
 
@@ -385,15 +385,18 @@ the oracle:
   the stage A favorite's mass on A by at most 0.0004; swapping it in the
   gate and residual moved it by 0.43–0.82. V3 was the reverse: 0.69–0.95
   through the query, at most 0.0009 through the gate and residual.
-- **Most of V3's extra cost appeared with the favorite off** (read after
-  the fact). With the favorite disabled, the oracle cells of the two
-  records succeeded on matched retries about equally often (0.69–0.77).
-  With C1, V3 fell to 0.62–0.67 against 0.66–0.74 for the stage A record: C1
-  cost V3's avoid slot 8.3 and 6.6 points of matched retries, against 3.5
-  and 3.3. The avoid slot switches through attention in both records. On
-  matched failures, its h₁ head put 0.076–0.099 of its attention on entry 1
-  in V3·C1, against 0.018–0.046 in A·C1. The favorite's own contribution
-  fell by 4.9 and 4.8 points in V3, against 3.5 and 2.1.
+- **The largest part of V3's extra cost appeared with the favorite off**
+  (read after the fact). With the favorite disabled, the oracle cells of
+  the two records succeeded on matched retries about equally often
+  (0.69–0.77). With C1, V3 fell to 0.62–0.67 against 0.66–0.74 for the
+  stage A record: C1 cost V3's avoid slot 8.3 and 6.6 points of matched
+  retries, against 3.5 and 3.3. In overall success, that part is about 54%
+  of V3's extra cost on long s0 and 38% on long s1. Mismatched retries
+  account for about 30% on each walker, and the favorite's own contribution
+  on matched retries for the rest: it fell by 4.9 and 4.8 points in V3,
+  against 3.5 and 2.1. The avoid slot switches through attention in both
+  records. On matched failures, its h₁ head put 0.076–0.099 of its
+  attention on entry 1 in V3·C1, against 0.018–0.046 in A·C1.
 
 ## Lessons
 
@@ -529,18 +532,19 @@ doesn't carry over to another.
 
 Each of these is recorded in the README as produced, with its correction.
 
-## Proposed next test · commitment in the key
+## Proposed next test · what the first key needs
 
 *Plan for discussion.*
 
 In V3 the first key still holds the walker's deliberation, h₁ + e₁. With
 C1's requirement, the avoid slot leaked more attention to entry 1 on
 matched failures than it did with the rebuilt record, whose first key is a
-clean copy of A. [The proposal](Committed_key_proposal.md) builds the first
-key from the committed action instead, c₁ + e₁, and leaves the value at c₁.
-With both sources of the requirement, it asks whether the cost of C1 then
-falls to the rebuilt record's. The same runs also ask, with the oracle,
-whether the deliberation in the key helps at all.
+clean copy of A. [The proposal](Committed_key_proposal.md) compares three
+first keys under both sources of the requirement, all with the value c₁:
+h₁ + e₁ (V3), the committed action with the observation, c₁ + e₁ (V5), and
+the observation alone, e₁ (V6). The primary reads are V5's and V6's gains
+over V3 with C1, and whether they cost anything with the oracle. Permuting
+the action in V5's key, with the heads frozen, tests whether V5 uses it.
 
 ## Open questions
 
