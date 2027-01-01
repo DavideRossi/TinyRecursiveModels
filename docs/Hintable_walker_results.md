@@ -19,14 +19,16 @@ taught the favorite in 3 of 4 cells and the old one in none, and the
 favorite learned to condition on the match wherever favoring A everywhere
 cost something.
 
-Two further experiments asked whether the head can read the learned
+Three further experiments asked whether the head can read the learned
 walker's own states instead of a record rebuilt by the frozen stage A
-walker ([step 9][own], [step 10][value]). Given the states as recorded, it
-learned in no cell. The state that chose A also carries the option the
-walker turned down, and the head took its names from there. Replacing only
-that decision's value with the action the walker actually handed on
-restored the reference's performance, and the observation reached the
-favorite through the key alone.
+walker ([step 9][own], [step 10][value], [step 11][raw]). Given the states
+as recorded, it learned in no cell. The state that chose A also carries
+the option the walker turned down, and the head took its names from there.
+Replacing only that decision's value with the action the walker actually
+handed on restored the reference's performance, and the observation
+reached the favorite through the key alone. Taking only the type out of
+the deliberative value recovered little on one walker and part of the gap
+on the other, and left the head 7–8 points short of the handoff on both.
 
 ## The task
 
@@ -45,7 +47,7 @@ The head's inputs:
 - **The failed walk's record:** h₁ decodes A and carries A's observed type;
   h₂ and h₃ carry A₁; the last entry is the outcome. In steps 1–8 the
   record is rebuilt by the frozen stage A walker, teacher-forced along the
-  path; steps 9 and 10 use the learned walker's own states.
+  path; steps 9–11 use the learned walker's own states.
 
 A second merge combines o′ and the record into o″. Two projections score
 2,049 names each, one for the favorite and one for the disfavorite. When
@@ -284,6 +286,40 @@ that the walker passed to its next step.
   mostly on mismatched retries (0.448–0.458 against 0.479–0.485). No
   reading was set for this.
 
+**11. Does the head need the committed action?** ([proposal][v4doc],
+[result][raw]). This is the README's step 8. It completed the comparison
+with V4: the raw deliberative state h₁ as the first value, with the type in
+the key alone. V1 and V3 were trained again beside it in the same jobs, as
+paired controls.
+
+| Value of the first decision | Seeds meeting the criterion, s0 / s1 | Expected overall, s0 / s1 |
+|---|---|---|
+| V1: the state with the observation, h₁ + e₁ | 0 of 3 / 0 of 3 | 0.641–0.648 / 0.569–0.620 |
+| V4: the raw state, h₁ | 0 of 3 / 0 of 3 | 0.655–0.657 / 0.647–0.659 |
+| V3: the handoff, c₁ | 3 of 3 / 3 of 3 | 0.727–0.728 / 0.728–0.729 |
+
+- **The committed action was not redundant, even for greedy walks.** V3
+  led V4 by 7.0–8.3 points in every seed on both walkers. Removing the type
+  from the value gained 0.8–1.6 points on long s0 and 2.7–9.0 on long s1.
+  The readings: long s0 "stays near V1", long s1 "partial recovery".
+- **Predictions 3 and 4 were met; 1, 2 and 5 missed.** V4 missed the
+  primary criterion on long s1, and V3's advantage in the favorite's mass
+  on A was larger where the coin fires (by 0.14 and 0.18 on average).
+  Partial recovery held on long s1 only, in 2 of 3 seeds. V4 met the swap
+  criterion on long s1 in 1 of 3 seeds; r0 missed the line by 0.0007. The
+  reproduction check missed once: V1 on long s1 r0 differed from step 10 by
+  0.0064, on a different device. Where the device matched, V1 and V3
+  reproduced step 10 bit for bit, and no verdict depends on the miss.
+- **The head read A from the first entry only** (reported). Permuting the
+  first value across trees removed nearly all of the favorite's mass on A
+  in V4 and in V3. Permuting h₂'s value moved it by at most 0.0016. The
+  clean A at h₂ went unused again.
+- **The key route formed on long s1 only** (reported; read after the
+  fact). Flipping the type in the key moved V4's favorite mass on A by
+  about 0.01 on long s0, where that mass was the same on both kinds of
+  failure (0.40–0.42). On long s1 the flip moved it by 0.41–0.42 in two
+  seeds and 0.135 in the third. V3's flips were 0.89–0.95 on both walkers.
+
 ## Lessons
 
 **1. Where the log sits decides whether a hint that rarely matters gets a
@@ -366,7 +402,9 @@ doesn't say reliably which one won, and a head that reads names from it
 inherits the indecision. The action actually taken names the choice
 exactly, while the state can still steer selection through the key.
 Information elsewhere in the record doesn't help unless it sits where the
-selecting key points: the clean A at h₂ went unused.
+selecting key points: the clean A at h₂ went unused. Taking the observation
+out of the deliberative value was not enough either: the raw state left the
+head 7–8 points short of the handoff.
 
 **8. A useful hint isn't necessarily a conditional one.** A favorite that
 ignores the observation can clear the usefulness criterion. Whether it
@@ -400,6 +438,9 @@ route.
   passed.
 - **The B account of step 9's failure,** a reading tested by a rule set
   beforehand: B took 0.22–0.48 of the mass A lost, not the half required.
+- **Step 11's reproduction, partial recovery and conditioning:** V1 missed
+  the reproduction tolerance once, across devices; partial recovery held on
+  long s1 only; V4's swap loss reached the line in 1 of 3 seeds.
 
 Each of these is recorded in the README as produced, with its correction.
 
@@ -413,7 +454,13 @@ Each of these is recorded in the README as produced, with its correction.
 - **Commitment without discrete actions.** c₁ came free with the hard
   handoff, as a language model's sampled token would. A loop that stays
   continuous has no such record, and what should count as its commitment is
-  open.
+  open. Step 11 suggests the deliberative state is no substitute, even when
+  walks are greedy.
+- **Why the key route formed on one walker only.** With the raw
+  deliberative value it formed on long s1 but not on long s0; with the
+  handoff, on both. One account, untested: favoring A on a mismatch costs
+  10.16 points on long s1 against 2.14 on long s0, so conditioning pays more
+  there, and an unreliable name may need that extra incentive.
 - **Conditioning when it costs little.** On long s0 a collision costs 0.021
   of revisions at H, and the independent favorites still put 0.26–0.34 of
   their mass on A on mismatches. How small a cost conditioning responds to
@@ -445,32 +492,34 @@ Each of these is recorded in the README as produced, with its correction.
   take its values from the committed tokens and leave the states to the
   keys.
 
-[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/docs/Hintable_walker_proposal.md
-[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L6010
-[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L6230
-[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L6362
-[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L6455
-[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L6747
-[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L6837
-[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L7029
-[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L7315
-[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L7363
-[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L7638
-[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L7730
-[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/docs/Uniform_walker_objective_proposal.md
-[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L7949
-[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8034
-[stochdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/docs/Stochastic_walker_proposal.md
-[stochpre]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8144
-[stoch]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8339
-[posthoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8437
-[optimum]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8514
-[owndoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/docs/Own_states_proposal.md
-[own]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8984
-[h2]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8879
-[owndiag]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L9146
-[ownread]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L9672
-[dcdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/docs/Deliberation_and_commitment.md
-[handoff]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L9912
-[value]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L9997
-[cal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/2fb4a4924cd5d25504471896ec172112cf53bf0d/looped_lm/extrap/README.md#L8154-L8176
+[proposal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Hintable_walker_proposal.md
+[pilot]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6011
+[walker]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6231
+[arms]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6363
+[long]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6456
+[precheck]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6748
+[attention]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L6838
+[shared]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7030
+[step4]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7316
+[diagnostic]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7364
+[indep]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7639
+[fixedmass]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7731
+[objdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Uniform_walker_objective_proposal.md
+[objective]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L7950
+[heads]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8035
+[stochdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Stochastic_walker_proposal.md
+[stochpre]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8145
+[stoch]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8340
+[posthoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8438
+[optimum]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8515
+[owndoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Own_states_proposal.md
+[own]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8985
+[h2]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8880
+[owndiag]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9147
+[ownread]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9673
+[dcdoc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Deliberation_and_commitment.md
+[handoff]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9913
+[value]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L9998
+[cal]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L8155-L8177
+[v4doc]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/docs/Deliberation_and_commitment_V4.md
+[raw]: https://github.com/DavideRossi/TinyRecursiveModels/blob/90633501a487a1fe6bf51ec5a5084ae34a750105/looped_lm/extrap/README.md#L10316
