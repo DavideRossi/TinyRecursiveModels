@@ -208,6 +208,7 @@ extrap/hint_assign.py   the uniform walker's objective over its defaults: the un
 extrap/hint_stoch.py    step 5, the stochastic walker: the retry's choice at X randomized below a cutoff (the two most probable outputs, the runner-up handed over by a partial teacher); one pool job for the walkers (step 4's trees with the greedy and the forced walks, the leader's share, the check, score and calibration trees' tables, the reproduction check against step 4's pools, the pre-check and the choice of L and H: --mode pool, --precheck); one training job per walker and head seed, L and H together (J_old and J_new over the two tie tables, shared and independent merges, the controls, the greedy baselines); the cross-evaluation under greedy, L and H execution, the swap test, the criterion, the predictions, the readings, the report; a post-hoc check from the pools, no training (a best pair common to both tie outcomes, the rule policy at both maxima: --optimum): python -m looped_lm.extrap.hint_stoch
 extrap/hint_own.py      step 6, the walker's own states: the record from the hintable walker's own greedy first walk (iterations 2-4 by role: h1 decodes A, h2 has E(A) as input, h3 E(A1)); one record job for the walkers (own.pt beside step 5's pool, the check against step 5's first walks and paths, the pre-check for both records and the gate: --mode record, --precheck; the revised gate and condition: --mode revise, --revised; the diagnostic and the decision rule: --mode diagnose, --diagnosed; A at h2: --mode diagnose_h2, --diagnosed_h2; the diagnostic on the training runs' final weights, the mass on A2 by the own walker's margin at A, the amendment's decision rule, the head-form probe for B at h1: --mode inspect, --inspected); one training job per walker and head seed (14 head sets: {stage A, own} x {shared, independent} x {oracle, C1} under J_new at H, the own record's controls); step 5's scores at H, the favorite's mass on A split by the coin, greedy execution reported; the criterion, the predictions, the readings, the report: python -m looped_lm.extrap.hint_own
 extrap/hint_value.py    step 7, the walker's committed action in the first value: the handoff job (c1, the hintable walker's own handoff after the step that decodes A, captured at inject_input on step 5's pool, score and check trees; own_handoff.pt beside own.pt; the checks against the own record and the handoff's definition; cos(E_hw(A), E_A(A)); the head-form probe for A at c1 and c1 + e1, the gate: --mode handoff, --handoff_report); one training job per walker and head seed (4 head sets, independent merges, oracle, J_new at H: step 6's stage A cell as the reference, the own keys with the values h1 + e1, c1 + e1, c1 at entry 1); step 5's scores and swap test, the key-only and value-only flips, the coin splits; the reproduction of step 6 (and step 5), the criteria, the predictions, the readings, the report: python -m looped_lm.extrap.hint_value
+extrap/hint_raw.py      step 8, does the feedback head need the committed action: step 7's training (hint_value.train) with three head sets (the own keys; values h1 + e1, c1, raw h1 at entry 1: V1, V3, V4); step 5's scores and swap test, the key-only flip, the coin splits, the value permutations on V3 and V4 (entry 1, then h2; derangements of the visited score trees, 5 seeded draws, the identity check); the paired differences, the reproduction of step 7, the criteria, predictions 1-5, the readings, the report: python -m looped_lm.extrap.hint_raw
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -10145,6 +10146,173 @@ gives variant 1's difference, then the reference's:
   - **A from the first key entry:** 0.685 on long s0 and 0.655 on long s1 in the own cells, 1.000 in the reference.
   - **A from h₂:** 1.000 in every cell.
 
+## Hintable walker, step 8: does the feedback head need the committed action? (recorded before any result)
+
+The reference is `docs/Deliberation_and_commitment_V4.md` (draft 2, 1 January 2027). Code: `hint_raw.py`, which runs
+step 7's training (`hint_value.train`) over three cells. This section records the design, the evaluation, the
+permutation procedure, the criterion, the predictions and the readings, before any result.
+
+**The question** (draft 2). Step 7 showed that the feedback head can use the observed type through the attention key
+alone. The question now is whether removing the type from the value is enough for the head to recover the chosen
+branch from the walker's deliberation. The test applies only to greedy first walks, where the state fixes the action
+through an argmax.
+
+**The head sets.** Three per job, all with independent merges, the oracle requirement, the main arm, J_new at H = 0.99.
+The keys are step 7's own keys in every cell: (h₁ + e₁, h₂, h₃), e₁ = rms(h₁) unit(E_A(type)). Only the first value
+differs:
+
+| Cell | Path | Values | Draft 2 |
+|---|---|---|---|
+| `own_v1_h1e1` (V1) | tensor (the original head) | the keys: h₁ + e₁, h₂, h₃ | step 7's variant 1 |
+| `own_v3_c1` (V3) | `KV` | c₁, h₂, h₃ | step 7's variant 3 |
+| `own_v4_h1` (V4) | `KV` | h₁ (raw), h₂, h₃ | new: the deliberative state without the type |
+
+**V4 − V1** measures the gain from removing the type from the deliberative value. **V3 − V4** measures the remaining
+advantage of supplying the action explicitly. V4's h₁ is the own record's, as stored in `own.pt`. c₁ is step 7's
+stored handoff (`own_handoff.pt`), reused and not recomputed: training loads it through `load_handoff`, which refuses
+a handoff whose checks weren't exact or whose gate failed. Step 7's variant 2 is shown beside the results for context,
+from step 7's result.json; it is not trained again.
+
+Everything else is step 7's:
+- the own record, the pool, the score and check trees;
+- the batches (`PoolStream(seed, head seed)`) and the initialization (per cell, `torch.manual_seed(head seed)`, then
+  W_f scaled on the step-0 batch with the cell's own input), so V4 starts from V1's initial weights except W_f;
+- 10,000 steps of 128, AdamW at lr 1e-3, warmup 200, weight decay 0.1, betas (0.9, 0.95), the clip at 1.0; the checks
+  at step 100 and every 500, the probes every 2,000; resume from the checkpoint.
+
+**How V4 enters the code,** with step 7's cells unchanged:
+- `hint_value.py` threads a `cells` argument, defaulting to step 7's four, through `cell_features`, `initialize` and
+  `train`. `cell_features` builds V4's values only when V4 is asked for. `SPLIT` and `VALUE_TYPED` have an entry for
+  V4 (a `KV`, values untyped).
+- Without a stage A cell, `train` takes the visited mask from the first cell (the same tensor in every cell) and the
+  identity checks from the stage A features directly. An optional `extra` hook runs on the final weights before
+  result.json is written; without it, nothing changes.
+- `hint_raw.py`: the configuration (`step7_fmt`, the run names), the permutations through the hook, the paired
+  differences, the criterion, the predictions, the readings and the report.
+
+**The one-time check of the old code against the new.** Before the change, a tiny four-cell step-7 run (the tests'
+oracle walker, on CPU) was trained with the committed code (`hint_value.py` as of `2fb4a49`). It was trained twice, and
+the two runs were identical. After the change, the same run with the new code was compared with it: **result.json
+(apart from the run name), every weight of the four cells and config.json are equal, bit for bit.**
+
+**Reproducing step 7.** V1 and V3 can reproduce step 7's cells bit for bit on the same device with three head sets
+instead of four. Each cell is reseeded before its initialization; V3's W_f scale depends only on its own step-0 input;
+the batches don't depend on the cells; each cell has its own optimizer and loss; training draws on no global RNG. Step
+7 reproduced step 6 this way with 4 head sets instead of 14. The tests train V1 and V3 in three head sets and in
+step 7's four on the same pool: the weights, the scores, the flips, the coin splits and the classes are equal. Step
+7's devices: an A100 80GB PCIe for s0 r0 and s1 r0, an H100 NVL for s0 r1, s0 r2 and s1 r2, an L40S for s1 r1.
+
+**Training.** One job per walker and replicate, six in all (`blrR_s{s}_r{r}`); the head seed is s + 100 r. Any GPU
+(`${PART:-l40s}`), each job's device recorded.
+
+**The evaluation,** on each run's final weights and the score trees' visited trees, every cell:
+- **Step 5's scores at H** (greedy reported) and **step 5's swap test** (raw, and as fractions of G and C), on every
+  seed of every cell.
+- **The paired differences** per seed, in expected overall at H: V4 − V1 and V3 − V4.
+- **The key-only flip** in every cell: the change in the favorite's mass on A when the observed type is flipped in the
+  keys alone. The value-only flip exists only where the value carries the type, in V1.
+- **The favorite's mass on A** on matched and on mismatched failures.
+- **The coin split** of the favorite's mass on A on matched failures and of the matched retry success, where the coin
+  fires under (empty, A₁) at H and where it doesn't.
+- **The value permutations** on V3 and V4 (below).
+
+**The permutation procedure** (reported, not read):
+1. **What is permuted:** one value entry at a time, first entry 1 (c₁ in V3, h₁ in V4), then entry 2 (h₂). The keys
+   and the outcome flag stay the tree's own.
+2. **Across which failures:** all the score trees' visited trees, gathered across the evaluation batches and permuted
+   as one set. V3's and V4's values carry no type, so the same permutation applies in all four conditions.
+3. **The permutation:** a derangement, so no tree keeps its own value: a random order σ, each tree in it taking the
+   next tree's value, cyclically.
+4. **Seeds and draws:** 5 draws, each from a CPU generator seeded 8000 + 100 · entry + draw. V3 and V4 get the same
+   permutations, and so do the three replicates of a walker, whose score trees are identical.
+5. **Reported per cell and entry:** the drop in the favorite's mass on A (normal − permuted) on matched failures, as
+   draft 2 compares, and on mismatched failures; on matched failures, the drop where the coin fires and where it
+   doesn't; the mean over the draws with its min and max; the share of trees whose donor has the same A.
+6. **The check:** the identity permutation, through the same gather, scatter and rebuilt `KV`, gives the favorite's
+   log-probabilities bit for bit in every batch and condition. If it doesn't, the job writes no result.
+
+**The check, the primary criterion and conditioning** (draft 2, verbatim):
+- **A check.** V1 and V3 reproduce Step 7's cells: bit for bit where the device matches Step 7's, within 0.005 in
+  expected success otherwise.
+- **Primary.** On each walker, at least two of three seeds must each reach 70% expected two-attempt success and lose
+  at least G/2 on matched retries when the favorite is disabled. G is the gain from favoring A while avoiding A₁. The
+  thresholds are 10.64 and 13.82 percentage points on s0 and s1.
+- **Conditioning.** Run the favorite swap on every seed. For the same failed walk and observed type, exchange the full
+  favorite distributions between matching and mismatching requirements. Keep each avoid distribution fixed. On s1,
+  swapping must reduce the probability of reaching either B leaf on mismatches by at least 5.08 points in at least two
+  of three seeds. Report s0 separately.
+
+**Reported, as in Step 7** (draft 2, verbatim), to tell apart the ways V4 can fail. Variant 1 showed that an
+unreliable value can stop the favorite from conditioning at all. So a weak V4 could fail at reading A from the value,
+or at learning the key route.
+- **The key-only flip** in every cell: the change in the favorite's mass on A when the observed type is flipped in the
+  keys alone.
+- **The favorite's mass on A** on matched and on mismatched failures.
+- **Close calls:** the favorite's mass on A and the matched retry success, split by whether the coin fires under
+  (empty, A₁).
+- **Where the head reads A,** on every seed of V4 and V3. At evaluation, permute one value at a time across the
+  matched failures, holding the keys fixed: first the first decision's value, then h₂'s. Compare the drops in the
+  favorite's mass on A. The head could read A from h₁ or switch to h₂, where A is already recoverable.
+
+**Predictions before training** (draft 2, verbatim). The Step 6 probe recovered A from raw h₁, in the setting V4's
+value is read in, on 88–91% of trees. Its error rate was about 21% where the coin fires and below 1% elsewhere.
+1. **A check.** V1 and V3 reproduce Step 7, as above.
+2. **Partial recovery.** On each walker, at least two of three seeds show both a gain of at least 3 points over V1 and
+   a gap of at least 2 points below V3 in expected two-attempt success, in the same seed.
+3. **Long s1.** V4 misses the primary criterion on long s1. Close calls are more common there (the coin fires on 56% of
+   score trees, against 43% on long s0), and the probe reads lower (0.877 against 0.909). No prediction on long s0.
+4. **Close calls.** On both walkers, averaged over seeds, V3's advantage over V4 in the favorite's mass on A on
+   matched failures is larger where the coin fires than where it doesn't, by at least 0.05.
+5. **Conditioning.** V4 meets the secondary criterion on long s1, with low to moderate confidence. The swap loss
+   roughly tracks how much more mass the favorite puts on A on matched failures than on mismatched ones. That gap was
+   about zero for V1, whose favorite was the same on both kinds, and about 0.94 for V3, whose loss was about C. A V4
+   that recovers partially and conditions through the key should lose more than C/2.
+
+The draft's numbers against the records: G/2 is 0.1064 and 0.1382 and C/2 is 0.0508 on long s1 (step 7's score
+trees); the coin fires on 1,107 of 1,988 and 848 of 1,990 score trees; 88–91% is step 6's pool fit in the setting "raw,
+stage A emb." on the own h₁ (0.9089 and 0.8774), with errors 0.208 / 0.004 and 0.217 / 0.005; V3's mismatched swap loss
+was 0.97–1.00 C on long s1 and its gap between the two kinds' mass on A about 0.94 there.
+
+**Readings, fixed now** (draft 2, verbatim). Per walker:
+
+| Result | Reading |
+|---|---|
+| **V4 approaches V3:** V3 − V4 below 1 point in at least two of three seeds | For greedy walks, the type in the value was the whole problem. The deliberative state names the chosen branch well enough, and the explicit handoff is redundant here. The value permutations say whether the head reads A from h₁ or from h₂. |
+| **V4 stays near V1:** V4 − V1 below 3 points in at least two of three seeds | Removing the type is not enough, and the committed action is needed. The key-only flip says whether the key route was learned. |
+| **Otherwise: partial recovery** | Both the type in the value and the deliberation cost something. The committed action supplies the rest. |
+
+Any other pattern is recorded and examined before it is read.
+
+**Decisions settled with the plan's approval:**
+1. **The readings are signed as written.** V4 above V3 counts as "approaches V3", and V4 below V1 as "stays near V1".
+   If both hold on a walker, it is "any other pattern": recorded and examined before it is read.
+2. **Thresholds:** every threshold in points is in expected overall at H (one point = 0.01); "at least" is inclusive
+   and "below" is strict. Prediction 4's 0.05 is in mass on A: on each walker, the mean over the three seeds of
+   (V3 − V4 where the coin fires) − (V3 − V4 where it doesn't).
+3. **The permutations as above,** with the drops also split by the coin (reported, not read).
+4. **V1 is not permuted,** as in the draft: its value carries the type, so permuting it would also move the type.
+5. **The reproduction is against step 7's `blrV` runs only.**
+
+Also settled in the plan: the primary criterion is step 7's (`hint_value.meets`) and the secondary step 7's
+(`hint_value.swap_meets`), read on long s1; prediction 3 is met when V4 meets the primary criterion in fewer than two
+of three seeds on long s1; prediction 5 when it meets the secondary there.
+
+**Commands.** No bench. Step 7 ran at 197 ms per step on an A100 80GB with four head sets and step 6 at 314 ms with 14:
+about 12 ms per head set, so about 185 ms per step with three. Estimated time per job: about 31–33 minutes on an A100
+80GB, 24 on an H100 NVL, 28 on an L40S, perhaps 35 on an A100-40GB; the permutations add seconds.
+
+```bash
+for s in 0 1; do
+    for r in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrR_s${s}_r${r} --time=01:30:00 slurm/extrap.sbatch hint_raw \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+            --pool checkpoints/extrap/blrSpool_s$s --seed $s --replicate $r --run_name blrR_s${s}_r${r}
+    done
+done
+# after the fetch (CPU): the runs, the permutations, the criteria, the reproduction, predictions 1-5, the readings
+python -m looped_lm.extrap.hint_raw --report checkpoints/extrap/blrR_s?_r?
+```
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -10896,3 +11064,14 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     the reference's checks on the same device; another device within the tolerance, step 5 not compared); an
     interrupted run resumed equals an uninterrupted one; refusals (the gate failing, inexact checks, a missing
     handoff, bad configs).
+  - does the feedback head need the committed action (`hint_raw.py`): with the oracle walker, V1 and V3 trained in
+    three head sets equal step 7's variants 1 and 3 trained in four on the same pool (weights, scores, flips, coin
+    splits, classes, checks); `hint_value.cell_features` with step 7's default cells is unchanged, with step 8's
+    cells V4's keys are V1's and its values the own record's raw (h₁, h₂, h₃); V4 starts from V1's weights but W_f;
+    the derangement (a permutation without a fixed point, reproducible from its seed; refused for one position); the
+    value permutations (the identity check, the seeds, the summaries over the draws, the coin groups recombining, draw 0
+    of entry 1 on V4 recomputed by hand; refused for a cell whose values carry the type; a failing identity check
+    writes no result); an interrupted run resumed equals an uninterrupted one; the report against step 7's run
+    (prediction 1 on the same device); on edited runs, the readings (approaches, stays near, partial, both: another
+    pattern; signed), "at least" inclusive and "below" strict at exact thresholds, prediction 2's counts, prediction 4
+    averaged over seeds, predictions 3 and 5 on long s1.

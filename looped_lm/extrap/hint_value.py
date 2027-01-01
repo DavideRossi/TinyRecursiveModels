@@ -28,6 +28,9 @@ The reference and variant 1 run the original head unchanged (one record for keys
 hint_pilot.KV. Scored on the 2,000 score trees (step 6's scores and the swap test, with G and C), with the key-only
 flip (every cell) and the value-only flip (the cells whose value carries the type), and the coin split of the
 favorite's mass on A and of the matched retry success.
+
+Step 8 (hint_raw.py) trains three of these cells and a fourth, own_v4_h1 (the own keys; values (h1, h2, h3), the raw
+h1), through train's cells and extra arguments; with their defaults, step 7's job is unchanged.
 """
 import argparse
 import dataclasses
@@ -55,8 +58,9 @@ from . import hint_stoch as hs
 from . import hint_walker as hw
 
 CELLS = ("stageA_ref", "own_v1_h1e1", "own_v2_c1e1", "own_v3_c1")
-SPLIT = {"stageA_ref": False, "own_v1_h1e1": False, "own_v2_c1e1": True, "own_v3_c1": True}   # a KV record
-VALUE_TYPED = {"stageA_ref": True, "own_v1_h1e1": True, "own_v2_c1e1": True, "own_v3_c1": False}
+SPLIT = {"stageA_ref": False, "own_v1_h1e1": False, "own_v2_c1e1": True, "own_v3_c1": True,   # a KV record
+         "own_v4_h1": True}
+VALUE_TYPED = {"stageA_ref": True, "own_v1_h1e1": True, "own_v2_c1e1": True, "own_v3_c1": False, "own_v4_h1": False}
 SOURCE, ARM = "oracle", "main"
 STEP6_CELL = {"stageA_ref": "stageA_oracle_main_indep", "own_v1_h1e1": "own_oracle_main_indep"}
 STEP5_CELL = hs.hs_name(("oracle", "main", "indep", "new", "H"))
@@ -394,18 +398,21 @@ def load_handoff(pool: str, own: dict) -> tuple:
 
 # ---------------------------------------------------------------- the head sets
 
-def cell_features(F: dict, bt: dict, E: torch.Tensor, conds: bool) -> dict:
-    """{cell: features}: F {stageA: hint_pilot.frozen_features, own: hint_own.own_features}; per cell rec (the head's
-    input per observed type: a tensor, or a KV for the value-split cells), keys and vals (per observed type, for the
-    flips). bt carries own_hs [B, 3, W] and own_c1 [B, W]."""
+def cell_features(F: dict, bt: dict, E: torch.Tensor, conds: bool, cells: tuple = CELLS) -> dict:
+    """{cell: features} for the cells: F {stageA: hint_pilot.frozen_features, own: hint_own.own_features}; per cell rec
+    (the head's input per observed type: a tensor, or a KV for the value-split cells), keys and vals (per observed type,
+    for the flips). bt carries own_hs [B, 3, W] and own_c1 [B, W]. own_v4_h1's values are own_hs as stored."""
     ats = (0, 1) if conds else ("a",)
     kt = E[bt["types"] - FIRST_NODE]
     ar = torch.arange(len(kt), device=kt.device)
     pick = lambda which: kt[:, which] if which in (0, 1) else kt[ar, bt[which]]  # noqa: E731
     base = torch.cat([bt["own_c1"].float()[:, None], bt["own_hs"].float()[:, 1:]], 1)        # (c1, h2, h3)
     vals = {"own_v2_c1e1": {a: hp.key_entry1(base, pick(a)) for a in ats}, "own_v3_c1": {a: base for a in ats}}
+    if "own_v4_h1" in cells:
+        raw = bt["own_hs"].float()                                                                # (h1, h2, h3)
+        vals["own_v4_h1"] = {a: raw for a in ats}
     out = {}
-    for cell in CELLS:
+    for cell in cells:
         fe = F["stageA"] if cell == "stageA_ref" else F["own"]
         keys = {a: fe["rec"][a] for a in ats}
         if SPLIT[cell]:
@@ -416,11 +423,11 @@ def cell_features(F: dict, bt: dict, E: torch.Tensor, conds: bool) -> dict:
     return out
 
 
-def initialize(heads: dict, head_seed: int, W: int, f0: dict, device) -> dict:
+def initialize(heads: dict, head_seed: int, W: int, f0: dict, device, cells: tuple = CELLS) -> dict:
     """Step 6's initialization per cell (hint_own.initialize): torch.manual_seed(head_seed), a HintHeads, W_f scaled on
     the step-0 batch with the cell's own input (f0: {cell: features}), its twin."""
     wf = {}
-    for cell in CELLS:
+    for cell in cells:
         torch.manual_seed(head_seed)
         h = hp.HintHeads(W).to(device)
         wf[cell] = hp.wf_scale(h, *hp.headset_input(f0[cell], SOURCE, ARM, "r", "a"))
@@ -527,9 +534,12 @@ class ValueConfig:
                         if hasattr(self, f.name)}).validate()
 
 
-def train(cfg: ValueConfig, stop_after: int = None) -> dict:
-    """Train (or resume) one walker and head seed's four head sets; returns result.json's content. stop_after: save and
-    return at this step (an interruption, in tests)."""
+def train(cfg: ValueConfig, stop_after: int = None, cells: tuple = CELLS, extra=None) -> dict:
+    """Train (or resume) one walker and head seed's head sets (cells: step 7's four by default); returns result.json's
+    content. stop_after: save and return at this step (an interruption, in tests). extra(heads, cell_feats, E, res):
+    called on the final weights and the score trees before result.json is written (cell_feats(cell): the score trees'
+    [(batch, features)]); its dict updates the result."""
+    CELLS = cells                                                # noqa: N806 (step 7's code below, over these cells)
     cfg.validate()
     result_path = os.path.join(cfg.run_dir, "result.json")
     if os.path.exists(result_path):
@@ -574,7 +584,10 @@ def train(cfg: ValueConfig, stop_after: int = None) -> dict:
         return b
 
     def features(fe: dict, bt: dict, conds: bool) -> dict:
-        return cell_features({"stageA": fe, "own": ho.own_features(fe, bt["own_hs"], bt, E, conds)}, bt, E, conds)
+        out = cell_features({"stageA": fe, "own": ho.own_features(fe, bt["own_hs"], bt, E, conds)}, bt, E, conds, CELLS)
+        if "stageA_ref" not in CELLS:
+            out["_stageA"] = fe                                  # the identity checks' input, without a stage A cell
+        return out
 
     if os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -591,7 +604,7 @@ def train(cfg: ValueConfig, stop_after: int = None) -> dict:
         b0["index"] = torch.as_tensor(idx)
         b0 = {k: x.to(device) for k, x in pool_batch(b0).items()}
         f0 = features(hp.frozen_features(model, c1m, b0, n, isolate, nt, amp, E, conds=False), b0, False)
-        wf = initialize(heads, cfg.head_seed, W, f0, device)
+        wf = initialize(heads, cfg.head_seed, W, f0, device, CELLS)
         opts = optimizers()
         os.makedirs(cfg.run_dir, exist_ok=True)
         with open(os.path.join(cfg.run_dir, "config.json"), "w") as f:
@@ -710,7 +723,7 @@ def train(cfg: ValueConfig, stop_after: int = None) -> dict:
            "clipped": {c: clipped[c] / step for c in CELLS}, "no_pair_train": no_pair}
     feats, ninv = labeled("score")
     Ts = {r: hs.set_tables(feats, ks) for r, ks in rule_keys.items()}
-    vis_all = torch.cat([C["stageA_ref"]["visited"].cpu() for _, C in feats]).bool()
+    vis_all = torch.cat([C[CELLS[0]]["visited"].cpu() for _, C in feats]).bool()
     coin = torch.cat([bt["coin"].cpu() for bt, _ in feats])
     res["n_score"], res["n_invalid"] = int(vis_all.sum()), ninv
     res["coin_visited"] = {"n_fires": int((coin & vis_all).sum()), "n_calm": int((~coin & vis_all).sum())}
@@ -726,7 +739,9 @@ def train(cfg: ValueConfig, stop_after: int = None) -> dict:
         res["classes"][c] = hs.class_mass(Pk, vis)
         res["flips"][c] = flips(heads[c], fc, E, VALUE_TYPED[c])
         res["probes_final"][c] = hi.probes(heads[c], fc, SOURCE, E)
-    res["identity"] = hp.set_checks(model, c1m, of(feats, "stageA_ref"), E)
+    res["identity"] = hp.set_checks(model, c1m, of(feats, "stageA_ref" if "stageA_ref" in CELLS else "_stageA"), E)
+    if extra is not None:
+        res.update(extra(heads, lambda c: of(feats, c), E, res))
     with open(os.path.join(cfg.run_dir, "metrics.jsonl")) as f:
         rows = [json.loads(line) for line in f]
     res["checks"] = [{"step": r["step"], **r["check"]} for r in rows if "check" in r]

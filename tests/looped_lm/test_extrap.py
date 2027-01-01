@@ -8824,6 +8824,241 @@ def test_hint_value_runs():
         except ValueError:
             pass
 
+
+def test_hint_raw_runs():
+    """Tiny runs of step 8 (hint_raw.py) with the oracle walker: V1 and V3 trained in three head sets equal step 7's
+    variant 1 and variant 3 trained in four (weights, scores, flips, coin splits); V4's keys are V1's and its values the
+    own record's raw (h1, h2, h3); V4 starts from V1's weights but W_f; the derangement; the value permutations (the
+    identity check, the draws, the summaries; refusals); an interrupted run resumed equals an uninterrupted one; the
+    report against step 7's run; the criteria's thresholds, the predictions and the readings on edited runs."""
+    import contextlib
+    import copy
+    import io
+    import unittest.mock as um
+    from looped_lm.extrap import hint_data as hd
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_merge as hm
+    from looped_lm.extrap import hint_own as ho
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_raw as hr
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_value as hv
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import load_walker
+    from looped_lm.extrap.retention_data import collate
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        wm = hl.load_hint_walker(hwd, "cpu")[0]
+        rk = dict(walker_seeds="0", hint_walker_fmt=hwd, walker_fmt=wd, walker_step=5, num_workers=0, device="cpu",
+                  eval_bs=4)
+        fake = _oracle_stoch(_share)
+        with um.patch.object(hw, "greedy_walks", fake), um.patch.object(hpr, "greedy_walks", fake), \
+                um.patch.object(ho, "own_walks", _fake_own_walks(wm.config.width)), \
+                um.patch.object(hv, "handoff_walks", _fake_handoff_walks(wm.config.width)), \
+                contextlib.redirect_stdout(out):
+            hs.build_pools(hs.PoolConfig(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                                         run_fmt="spool_s{s}", out_dir=d, pool_size=32, pool_bs=8, check_trees=8,
+                                         score_trees=8, calib_trees=8, num_workers=0, device="cpu", walker_bs=4))
+            sp = os.path.join(d, "spool_s0")
+            ho.build_records(ho.RecordConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, **rk))
+            hv.build_handoff(hv.HandoffConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, pool_trees=24,
+                                              fit_bs=8, max_epochs=3, **rk))
+        jp = os.path.join(sp, hv.HANDOFF_JSON)
+        info = json.load(open(jp))
+        info["gate"] = True                                    # the tiny probe's verdict aside: training needs the gate
+        json.dump(info, open(jp, "w"))
+        kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
+                  probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=4, pool=sp, cutoff=0.9)
+        rkw = dict(kw, step7_fmt=os.path.join(d, "v_s{s}_r{r}"))
+        with contextlib.redirect_stdout(out):
+            r7 = hv.train(hv.ValueConfig(run_name="v_s0_r0", **kw))
+            r = hr.train(hr.RawConfig(run_name="r_s0_r0", **rkw))
+            assert hr.train(hr.RawConfig(run_name="r_s0_r0", **rkw)) == r
+            assert hr.train(hr.RawConfig(run_name="rcut", **rkw), stop_after=2) == {"interrupted_at": 2}
+            again = hr.train(hr.RawConfig(run_name="rcut", **rkw))
+        assert set(r["eval"]) == set(hr.CELLS) and r["kind"] == "raw" and r["step6_run"] is None
+        assert r["step7_run"] == os.path.join(d, "v_s0_r0")
+        # V1 and V3 in three head sets equal step 7's in four: weights, scores, flips, coin splits, classes
+        a = torch.load(os.path.join(d, "r_s0_r0", "ckpt_latest.pt"), weights_only=False)
+        b = torch.load(os.path.join(d, "v_s0_r0", "ckpt_latest.pt"), weights_only=False)
+        assert set(a["heads"]) == set(hr.CELLS)
+        for c in (hr.V1, hr.V3):
+            x, y = a["heads"][c], b["heads"][c]
+            assert set(x) == set(y) and all(torch.equal(x[p_], y[p_]) for p_ in y), c
+            for k in ("eval", "coin", "retry_coin", "flips", "classes"):
+                assert r[k][c] == r7[k][c], (c, k)
+            assert r["clipped"][c] == r7["clipped"][c]
+        assert [x[hr.V3] for x in r["checks"]] == [x[hr.V3] for x in r7["checks"]]
+        assert r["identity"] == r7["identity"] and r["rows"] == r7["rows"]
+        conf = json.load(open(os.path.join(d, "r_s0_r0", "config.json")))
+        conf7 = json.load(open(os.path.join(d, "v_s0_r0", "config.json")))
+        assert conf["cells"] == list(hr.CELLS) and all(conf["wf_scale"][c] == conf7["wf_scale"][c] for c in (hr.V1, hr.V3))
+        # V4's record: V1's keys, the raw own states as values; V4 starts from V1's weights but W_f
+        model, tt, dt, nn_, _ = load_walker(wd, "cpu", 5)
+        c1m = hp.load_c1(c1p, model, wd, "cpu", hp.C1_STEPS)
+        E = hp.name_embeddings(model)
+        P = torch.load(os.path.join(sp, "pool.pt"), weights_only=False)
+        O = torch.load(os.path.join(sp, "own.pt"), weights_only=False)
+        Cs = torch.load(os.path.join(sp, hv.HANDOFF_PT), weights_only=False)
+        idx = hl.pool_indices(0, 32, 8, 0)
+        b0 = collate([hd.episode("train", 0, int(i), tt["edges"], dt.num_targets, policy="deterministic",
+                                 failure_only=True) for i in idx])
+        b0 = hl.relabel(b0, P["nodes"][idx], P["valid"][idx])
+        b0["own_hs"], b0["own_c1"] = O["pool"]["hs"][torch.as_tensor(idx)], Cs["pool"]["c1"][torch.as_tensor(idx)]
+        fe = hp.frozen_features(model, c1m, b0, nn_, isolation(tt), dt.num_targets, False, E, conds=False)
+        F_ = {"stageA": fe, "own": ho.own_features(fe, b0["own_hs"], b0, E, False)}
+        f0 = hv.cell_features(F_, b0, E, False, hr.CELLS)
+        assert set(f0) == set(hr.CELLS) and set(hv.cell_features(F_, b0, E, False)) == set(hv.CELLS)
+        kv = f0[hr.V4]["rec"]["a"]
+        assert isinstance(kv, hp.KV) and torch.equal(kv.keys, f0[hr.V1]["rec"]["a"])
+        assert torch.equal(kv.values, b0["own_hs"].float()) and not torch.equal(kv.values[:, 0], kv.keys[:, 0])
+        assert torch.equal(kv.values[:, 1:], kv.keys[:, 1:])
+        W = model.config.width
+        heads = {c: hm.TwinHintHeads(W) for c in hr.CELLS}
+        wf = hv.initialize(heads, 0, W, f0, "cpu", hr.CELLS)
+        assert wf == conf["wf_scale"]
+        x1, x4 = heads[hr.V1].state_dict(), heads[hr.V4].state_dict()
+        assert all(torch.equal(x1[p_], x4[p_]) for p_ in x4 if "w_f" not in p_)
+        o1 = f0[hr.V4]["o1"][(hv.SOURCE, "r")]
+        hand = hp.KV(f0[hr.V1]["rec"]["a"], b0["own_hs"].float())
+        assert torch.equal(heads[hr.V4].merge(o1, kv), heads[hr.V4].merge(o1, hand))
+        assert r["flips"][hr.V4]["value_typed"] is False and r["flips"][hr.V4]["match"]["value"] is None
+        # the derangement: a permutation without a fixed point, reproducible from its seed
+        for n_ in (2, 3, 17):
+            pi = hr.derangement(n_, 8001)
+            assert sorted(pi.tolist()) == list(range(n_)) and bool((pi != torch.arange(n_)).all())
+            assert torch.equal(pi, hr.derangement(n_, 8001))
+        try:
+            hr.derangement(1, 0)
+            raise AssertionError("refused")
+        except ValueError:
+            pass
+        # the permutations in the result: the identity check, the seeds, the summaries
+        assert set(r["permutations"]) == set(hr.PERMUTED)
+        for c in hr.PERMUTED:
+            assert set(r["permutations"][c]) == set(hr.ENTRIES)
+            for k, e in hr.ENTRIES.items():
+                y = r["permutations"][c][k]
+                assert y["identity_equal"] and y["entry"] == e and y["n"] == r["n_score"]
+                assert y["n_fires"] + y["n_calm"] == y["n"] == r["coin_visited"]["n_fires"] + r["coin_visited"]["n_calm"]
+                assert [q["seed"] for q in y["draws"]] == [hr.PERM_SEED + 100 * e + j for j in range(hr.DRAWS)]
+                for q in ("match", "mismatch", "same_A"):
+                    vals = [z[q] for z in y["draws"]]
+                    assert abs(y["summary"][q]["mean"] - sum(vals) / len(vals)) < 1e-12
+                    assert y["summary"][q]["min"] == min(vals) and y["summary"][q]["max"] == max(vals)
+                for z in y["draws"]:
+                    assert abs(y["normal"]["match"] - z["permuted_match"] - z["match"]) < 1e-9
+                    if z["match_fires"] is not None and z["match_calm"] is not None:
+                        assert abs((z["match_fires"] * y["n_fires"] + z["match_calm"] * y["n_calm"]) / y["n"]
+                                   - z["match"]) < 1e-9
+                assert abs(y["normal"]["match"] - r["flips"][c]["match"]["normal"]) < 1e-9
+        # a permutation computed by hand: entry 1 of V4, draw 0, on the score trees
+        sets_ = {}
+
+        def grab(heads_, cell_feats, E_, res):
+            sets_["f"], sets_["h"] = {c: cell_feats(c) for c in hr.CELLS}, heads_
+            return {}
+        with contextlib.redirect_stdout(out):
+            hv.train(hr.RawConfig(run_name="grab", **rkw), cells=hr.CELLS, extra=grab)
+        feats4, h4 = sets_["f"][hr.V4], sets_["h"][hr.V4]
+        h4.eval()
+        vis = torch.cat([fe_["visited"] for _, fe_ in feats4]).bool()
+        V = torch.cat([fe_["vals"][0] for _, fe_ in feats4])
+        ii = vis.nonzero().squeeze(1)
+        pi = hr.derangement(len(ii), hr.PERM_SEED + 100)
+        Vp = V.clone()
+        Vp[ii, 0] = V[ii[pi], 0]
+        parts = torch.split(Vp, [len(fe_["vals"][0]) for _, fe_ in feats4])
+        with torch.no_grad():
+            pm = torch.cat([torch.stack([hl.class_lp(h4, fe_["o1"][(hv.SOURCE, rr)], hp.KV(fe_["keys"][aa], parts[i]), E,
+                                                     bt, False)[1].exp()[:, 0, hd.A].double() for rr, aa in hp.CONDS], 1)
+                            for i, (bt, fe_) in enumerate(feats4)])[vis]
+        z0 = r["permutations"][hr.V4]["first"]["draws"][0]
+        assert abs(float(pm[:, hv.MATCH].mean()) - z0["permuted_match"]) < 1e-12
+        assert abs(float(pm[:, ~hv.MATCH].mean()) - z0["permuted_mismatch"]) < 1e-12
+        # refusals: a cell whose values carry the type, or the tensor path; a failing identity check
+        for c in (hr.V1,):
+            try:
+                hr.permutations(sets_["h"][c], sets_["f"][c], E, 1)
+                raise AssertionError("refused")
+            except ValueError:
+                pass
+        bad = {"identity_equal": False}
+        with um.patch.object(hr, "permutations", lambda *a_, **k_: bad), contextlib.redirect_stdout(out):
+            try:
+                hr.train(hr.RawConfig(run_name="rbad", **rkw))
+                raise AssertionError("refused")
+            except RuntimeError:
+                pass
+        assert not os.path.exists(os.path.join(d, "rbad", "result.json"))
+        # resume equals uninterrupted
+        c_ = torch.load(os.path.join(d, "rcut", "ckpt_latest.pt"), weights_only=False)
+        assert all(torch.allclose(c_["heads"][k][p_], a["heads"][k][p_]) for k in a["heads"] for p_ in a["heads"][k])
+        assert again["eval"][hr.V4] == r["eval"][hr.V4]
+        # the report against step 7's run: prediction 1 on the same device, one walker
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm = hr.report([os.path.join(d, "r_s0_r0")])
+        txt = out.getvalue()
+        assert "The value permutations" in txt and "The paired differences" in txt and "The readings" in txt
+        assert cm["reproduction"][0][hr.V1]["equal"] and cm["reproduction"][0][hr.V3]["holds"]
+        assert cm["predictions"]["1_reproduces"]["met"] is True
+        assert cm["predictions"]["3_v4_misses_s1"]["met"] is None and cm["predictions"]["5_secondary_v4"]["met"] is None
+        d0 = cm["differences"][0][0]
+        assert d0["v2_step7"] == r7["eval"]["own_v2_c1e1"]["H"]["expected"]["overall"]
+        assert d0["v4_v1"] == hr.overall(r, hr.V4) - hr.overall(r, hr.V1)
+        # the thresholds, the predictions and the readings on edited runs (two walkers, three seeds each)
+
+        def edit(s, rep, v1, v3, v4, fires=(0.9, 0.9), calm=(0.9, 0.9)):
+            x = copy.deepcopy(r)
+            x.update(seed=s, replicate=rep, run=f"e_s{s}_r{rep}", step7_run="none")
+            for c, v in ((hr.V1, v1), (hr.V3, v3), (hr.V4, v4)):
+                x["eval"][c]["H"]["expected"]["overall"] = v
+            x["coin"][hr.V3].update(fires=fires[0], calm=calm[0])
+            x["coin"][hr.V4].update(fires=fires[1], calm=calm[1])
+            return x
+        runs = ([edit(0, q, 0.60, 0.70, 0.695) for q in range(3)]                     # V3 - V4 0.005: approaches V3
+                + [edit(1, q, 0.60, 0.70, 0.62) for q in range(3)])                     # V4 - V1 0.02: stays near V1
+        cm = hr.compare(runs)
+        assert cm["readings"][0]["row"] == "approach" and cm["readings"][1]["row"] == "near"
+        assert cm["predictions"]["1_reproduces"]["met"] is None and cm["differences"][0][0]["v2_step7"] is None
+        runs = ([edit(0, q, 0.60, 0.70, 0.66) for q in range(3)]                        # partial: 0.06 and 0.04
+                + [edit(1, q, 0.60, 0.62, 0.615) for q in range(3)])                    # both hold: another pattern
+        cm = hr.compare(runs)
+        assert cm["readings"][0]["row"] == "partial" and cm["readings"][1]["row"] == "other"
+        assert cm["predictions"]["2_partial"]["counts"] == {0: 3, 1: 0} and not cm["predictions"]["2_partial"]["met"]
+        runs = ([edit(0, q, 0.60, 0.75, 0.80) for q in range(3)]                        # V4 above V3: approaches (signed)
+                + [edit(1, q, 0.60, 0.70, 0.55) for q in range(3)])                     # V4 below V1: near V1 (signed)
+        cm = hr.compare(runs)
+        assert cm["readings"][0]["row"] == "approach" and cm["readings"][1]["row"] == "near"
+        # at least is inclusive, below is strict (exact binary fractions: no rounding at the thresholds)
+        t = [edit(0, q, 0.5, 0.5 + 0.0625, 0.5 + 0.03125) for q in range(3)]
+        with um.patch.object(hr, "P2_GAIN", 0.03125), um.patch.object(hr, "P2_GAP", 0.03125), \
+                um.patch.object(hr, "APPROACH", 0.03125), um.patch.object(hr, "NEAR", 0.03125):
+            cm = hr.compare(t)
+        assert cm["predictions"]["2_partial"]["counts"] == {0: 3} and cm["readings"][0]["row"] == "partial"
+        # prediction 4: (V3 - V4) where the coin fires minus where it doesn't, averaged over seeds
+        runs = [edit(s, q, 0.6, 0.7, 0.65, fires=(0.95, 0.80), calm=(0.96, 0.90)) for s in (0, 1) for q in range(3)]
+        p4 = hr.compare(runs)["predictions"]["4_close_calls"]
+        assert abs(p4["walkers"][0]["mean"] - ((0.95 - 0.80) - (0.96 - 0.90))) < 1e-12 and p4["met"]
+        runs = [edit(s, q, 0.6, 0.7, 0.65, fires=(0.95, 0.92), calm=(0.96, 0.92)) for s in (0, 1) for q in range(3)]
+        assert hr.compare(runs)["predictions"]["4_close_calls"]["met"] is False
+        # prediction 3 and 5 on long s1
+        cm = hr.compare([edit(s, q, 0.6, 0.7, 0.65) for s in (0, 1) for q in range(3)])
+        s1v4 = cm["criterion"][f"s1 {hr.V4}"]
+        assert cm["predictions"]["3_v4_misses_s1"]["met"] == (not s1v4["met"])
+        assert cm["predictions"]["5_secondary_v4"]["met"] == cm["secondary"][f"s1 {hr.V4}"]["met"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
