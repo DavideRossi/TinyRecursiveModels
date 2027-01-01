@@ -11061,7 +11061,7 @@ visited score trees, 1,107 and 881 of long s1's; per seed):
 - The matched retry success is lower where the coin fires in every cell, most in V3·C1 (by 0.08–0.10 on long s0 and
   0.06–0.08 on long s1) and A·C1 (0.11–0.12 and 0.06–0.09), least in V3·O (0.01–0.03).
 
-## Hintable walker, step 10: what does the first key need?
+## Hintable walker, step 10: what does the first key need? (V6 helps with C1 on both walkers and V6·C1 is useful on both; V5 doesn't help; predictions 1, 4, 5 and 6 met, 2 and 3 missed)
 
 The reference is `docs/Committed_key_proposal.md` (draft 2, 1 January 2027). Code: `hint_committed.py`, which runs
 step 7's training (`hint_value.train`) over six cells. This section records the design, the scores, the permutation,
@@ -11368,6 +11368,380 @@ done
 # permutation, the criteria, the reproduction, predictions 1-6
 python -m looped_lm.extrap.hint_committed --report checkpoints/extrap/blrK_s?_r?
 ```
+
+### Result (V6 helps with C1 on both walkers and V6·C1 is useful on both; V5 doesn't help; predictions 1, 4, 5 and 6 met, 2 and 3 missed)
+
+Six jobs (`blrK_s{s}_r{r}`), 28–34 minutes each from config.json to result.json, the median step 158–192 ms. This
+is the output of `hint_committed --report`, as produced; the tables below are from the six result.json files. Every
+job's checks passed (the requirement swaps, the permutation's identity, the V6 key), so each wrote its result. No
+reproduction check missed, so no verdict was recomputed with step 9's V3 scores.
+
+**Devices:** the pool, the own record and the handoff were computed on L40S. Training ran on L40S for long s0 and on
+H100 NVL for all three long s1 jobs (flag 1 below).
+
+**The reproduction.** Prediction 1 is **met**: all 12 checks hold.
+
+| job | device | step 9's device | V3·O against step 9 | V3·C1 against step 9 |
+|---|---|---|---|---|
+| `blrK_s0_r0` | L40S | L40S | equal (same device): holds | equal (same device): holds |
+| `blrK_s0_r1` | L40S | L40S | equal (same device): holds | equal (same device): holds |
+| `blrK_s0_r2` | L40S | L40S | equal (same device): holds | equal (same device): holds |
+| `blrK_s1_r0` | H100 NVL | L40S | +0.00224 (different device): holds | -0.00006 (different device): holds |
+| `blrK_s1_r1` | H100 NVL | L40S | -0.00139 (different device): holds | -0.00153 (different device): holds |
+| `blrK_s1_r2` | H100 NVL | H100 NVL | equal (same device): holds | equal (same device): holds |
+
+- V3·O and V3·C1 equal step 9's bit for bit on the four jobs that ran on step 9's device (long s0, and s1 r2 on H100
+  NVL).
+- s1 r0 and r1 ran on H100 NVL where step 9's ran on L40S. They are compared within 0.005; the largest difference is
+  V3·O's +0.00224 on s1 r0.
+
+**The scores** (S: expected overall at H; g_C1 = S_v·C1 − S_V3·C1, g_O = S_v·O − S_V3·O, E = g_O − g_C1; the means
+from unrounded values; one point is 0.01):
+
+| walker | seed | V3·O | V3·C1 | V5·O | V5·C1 | V6·O | V6·C1 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| long s0 | r0 | 0.7268 | 0.6795 | 0.7220 | 0.6695 | 0.7385 | 0.7163 |
+| long s0 | r1 | 0.7297 | 0.6753 | 0.7228 | 0.6675 | 0.7391 | 0.7198 |
+| long s0 | r2 | 0.7268 | 0.6770 | 0.7206 | 0.6689 | 0.7379 | 0.7188 |
+| long s1 | r0 | 0.7284 | 0.6810 | 0.7300 | 0.6565 | 0.7348 | 0.7193 |
+| long s1 | r1 | 0.7272 | 0.6858 | 0.7318 | 0.6727 | 0.7367 | 0.7193 |
+| long s1 | r2 | 0.7275 | 0.6876 | 0.7271 | 0.6726 | 0.7326 | 0.7178 |
+
+| walker | seed | V5 g_C1 | V5 g_O | V5 E | V6 g_C1 | V6 g_O | V6 E | V6-V5 O | V6-V5 C1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| long s0 | r0 | -0.0100 | -0.0048 | +0.0052 | +0.0368 | +0.0117 | -0.0251 | +0.0165 | +0.0468 |
+| long s0 | r1 | -0.0078 | -0.0068 | +0.0009 | +0.0445 | +0.0094 | -0.0351 | +0.0163 | +0.0523 |
+| long s0 | r2 | -0.0081 | -0.0062 | +0.0019 | +0.0418 | +0.0112 | -0.0306 | +0.0174 | +0.0499 |
+| long s0 | mean | **-0.0086** | **-0.0060** | **+0.0027** | **+0.0410** | **+0.0108** | **-0.0303** | **+0.0167** | **+0.0497** |
+| long s1 | r0 | -0.0244 | +0.0016 | +0.0261 | +0.0383 | +0.0064 | -0.0319 | +0.0048 | +0.0627 |
+| long s1 | r1 | -0.0131 | +0.0046 | +0.0177 | +0.0335 | +0.0096 | -0.0239 | +0.0050 | +0.0466 |
+| long s1 | r2 | -0.0150 | -0.0003 | +0.0146 | +0.0303 | +0.0051 | -0.0251 | +0.0055 | +0.0452 |
+| long s1 | mean | **-0.0175** | **+0.0020** | **+0.0195** | **+0.0340** | **+0.0070** | **-0.0270** | **+0.0051** | **+0.0515** |
+
+- **No opposing seed effects:** no quantity has one seed above +1 point and another below −1.
+- Near the parity band: V6's mean g_O on long s0 is +0.0107659, above +0.01 by 0.0008 (its seeds +0.0117, +0.0094,
+  +0.0112). V5's g_C1 on long s0 r0 is −0.00999.
+
+**Predictions:**
+1. **Reproduction: met** (above).
+2. **Oracle parity: missed.** V5's means of g_O are −0.0060 (long s0) and +0.0020 (long s1), and V6's +0.0070 on long
+   s1, all within ±1 point. V6's is +0.0108 on long s0, outside the band upward: with the oracle, V6 scores above V3
+   there.
+3. **V5 helps with C1: missed.** The means of V5's g_C1 are −0.0086 and −0.0175. It is negative in every seed (−0.0078
+   to −0.0244).
+4. **V6 at least matches V5 with C1: met.** The means of S_V6·C1 − S_V5·C1 are +0.0497 and +0.0515, every seed between
+   +0.0452 and +0.0627.
+5. **The permutation has little effect: met,** all four checks (the table below).
+6. **Conditioning: met.** On long s1, V5·C1 passes the swap test in 2 of 3 seeds (r0's loss 0.0348 is below C/2 =
+   0.0508) and V6·C1 in 3 of 3.
+
+**The readings** (on the means per walker; every row that matches):
+
+| walker | variant | g_C1 | g_O | reading |
+|---|---|---:|---:|---|
+| long s0 | V5 | −0.0086 | −0.0060 | This key does not remove V3's extra cost with C1. |
+| long s0 | V6 | +0.0410 | +0.0108 | No row matches: "Any other pattern is recorded and examined before it is read." |
+| long s1 | V5 | −0.0175 | +0.0020 | No row matches: "Any other pattern is recorded and examined before it is read." |
+| long s1 | V6 | +0.0340 | +0.0070 | Removing the deliberation from the first key helps with the retained requirement and costs nothing with the exact one. |
+
+V6 against V5 with C1 is +0.0497 on long s0 and +0.0515 on long s1, more than 1 point above on both: "The
+observation alone makes a stronger key, possibly because it has the whole key to itself."
+
+**The two cells that match no row, examined.** *Read after the fact, not a reading.*
+- **V6 on long s0 gains with both sources, more with C1.** g_O is +0.0117, +0.0094 and +0.0112 (mean +0.0108); g_C1
+  is +0.0368, +0.0445 and +0.0418 (mean +0.0410). E is −0.0251, −0.0351 and −0.0306, with mean **−0.0303**: negative
+  in every seed. The cell misses the first row only through g_O, which leaves the parity band upward, by 0.0008.
+- **V5 on long s1 loses with C1 and not with the oracle.** g_C1 is −0.0244, −0.0131 and −0.0150 (mean **−0.0175**);
+  g_O is +0.0016, +0.0046 and −0.0003 (mean **+0.0020**); E is +0.0261, +0.0177 and +0.0146 (mean **+0.0195**). The
+  table has no row for g_C1 more than 1 point below zero. On long s0, V5's g_C1 is also negative in every seed (−0.0078
+  to −0.0100), but its mean lies within the band.
+
+**Usefulness** (at H: expected overall ≥ 0.70 and the favorite-off drop on matched retries ≥ G/2 in the same seed, in
+at least two of three seeds; G/2 is 0.1064 on long s0 and 0.1382 on long s1; the margins in brackets; * within 0.004
+of a line, none here):
+
+| walker | cell | expected overall (margin) | drop on matched (margin to G/2) | meets |
+|---|---|---|---|---|
+| long s0 | V3·O | 0.7268 (+0.0268), 0.7297 (+0.0297), 0.7268 (+0.0268) | 0.1941 (+0.0877), 0.1964 (+0.0900), 0.1966 (+0.0902) | yes / yes / yes (3): meets |
+| long s0 | V3·C1 | 0.6795 (-0.0205), 0.6753 (-0.0247), 0.6770 (-0.0230) | 0.1425 (+0.0361), 0.1481 (+0.0417), 0.1500 (+0.0436) | no / no / no (0): does not meet |
+| long s0 | V5·O | 0.7220 (+0.0220), 0.7228 (+0.0228), 0.7206 (+0.0206) | 0.1583 (+0.0519), 0.1623 (+0.0559), 0.1584 (+0.0520) | yes / yes / yes (3): meets |
+| long s0 | V5·C1 | 0.6695 (-0.0305), 0.6675 (-0.0325), 0.6689 (-0.0311) | 0.1245 (+0.0181), 0.1191 (+0.0127), 0.1245 (+0.0181) | no / no / no (0): does not meet |
+| long s0 | V6·O | 0.7385 (+0.0385), 0.7391 (+0.0391), 0.7379 (+0.0379) | 0.2035 (+0.0971), 0.2014 (+0.0950), 0.2040 (+0.0976) | yes / yes / yes (3): meets |
+| long s0 | V6·C1 | 0.7163 (+0.0163), 0.7198 (+0.0198), 0.7188 (+0.0188) | 0.1736 (+0.0672), 0.1809 (+0.0745), 0.1809 (+0.0745) | yes / yes / yes (3): meets |
+| long s1 | V3·O | 0.7284 (+0.0284), 0.7272 (+0.0272), 0.7275 (+0.0275) | 0.2587 (+0.1205), 0.2602 (+0.1220), 0.2611 (+0.1229) | yes / yes / yes (3): meets |
+| long s1 | V3·C1 | 0.6810 (-0.0190), 0.6858 (-0.0142), 0.6876 (-0.0124) | 0.2014 (+0.0632), 0.2167 (+0.0785), 0.2145 (+0.0763) | no / no / no (0): does not meet |
+| long s1 | V5·O | 0.7300 (+0.0300), 0.7318 (+0.0318), 0.7271 (+0.0271) | 0.2512 (+0.1129), 0.2596 (+0.1214), 0.2410 (+0.1027) | yes / yes / yes (3): meets |
+| long s1 | V5·C1 | 0.6565 (-0.0435), 0.6727 (-0.0273), 0.6726 (-0.0274) | 0.1327 (-0.0055), 0.1899 (+0.0517), 0.1802 (+0.0420) | no / no / no (0): does not meet |
+| long s1 | V6·O | 0.7348 (+0.0348), 0.7367 (+0.0367), 0.7326 (+0.0326) | 0.2621 (+0.1239), 0.2672 (+0.1290), 0.2589 (+0.1207) | yes / yes / yes (3): meets |
+| long s1 | V6·C1 | 0.7193 (+0.0193), 0.7193 (+0.0193), 0.7178 (+0.0178) | 0.2402 (+0.1020), 0.2439 (+0.1057), 0.2403 (+0.1021) | yes / yes / yes (3): meets |
+
+- **V6·C1 meets the criterion in every seed on both walkers,** with margins of +0.0163 to +0.0198 on expected overall
+  and +0.0672 to +0.1057 on the drop. In step 9, A·C1 met it in 2 of 3 seeds on each walker at the line (margins
+  −0.0017 to +0.0038), and V3·C1 in none.
+- **V5·C1 fails in every seed on expected overall** (0.657–0.673). On long s1 r0 its favorite-off drop also falls
+  short of G/2 (0.1327, margin −0.0055).
+- V5·O on long s0 meets the criterion although its favorite ignores the requirement (flag 2).
+
+**Conditioning, the swap test** (the swap lowers the probability of reaching either B leaf on mismatches by at least
+C/2; read on long s1, long s0 reported):
+
+| walker | cell | mismatched swap loss per seed | C/2 | meets |
+|---|---|---|---|---|
+| long s0 | V3·O | 0.0249, 0.0251, 0.0223 | 0.0107 | 3 of 3: meets (reported) |
+| long s0 | V3·C1 | 0.0262, 0.0271, 0.0264 | 0.0107 | 3 of 3: meets (reported) |
+| long s0 | V5·O | 0.0000, 0.0001, 0.0000 | 0.0107 | 0 of 3: does not meet (reported) |
+| long s0 | V5·C1 | 0.0165, 0.0054, 0.0131 | 0.0107 | 2 of 3: meets (reported) |
+| long s0 | V6·O | 0.0209, 0.0199, 0.0195 | 0.0107 | 3 of 3: meets (reported) |
+| long s0 | V6·C1 | 0.0214, 0.0221, 0.0208 | 0.0107 | 3 of 3: meets (reported) |
+| long s1 | V3·O | 0.1007, 0.1013, 0.1014 | 0.0508 | 3 of 3: meets |
+| long s1 | V3·C1 | 0.0895, 0.0921, 0.0937 | 0.0508 | 3 of 3: meets |
+| long s1 | V5·O | 0.0923, 0.0950, 0.0856 | 0.0508 | 3 of 3: meets |
+| long s1 | V5·C1 | 0.0348, 0.0708, 0.0702 | 0.0508 | 2 of 3: meets |
+| long s1 | V6·O | 0.0976, 0.0994, 0.0969 | 0.0508 | 3 of 3: meets |
+| long s1 | V6·C1 | 0.0926, 0.0896, 0.0903 | 0.0508 | 3 of 3: meets |
+
+**Where the cost of C1 falls** (per variant and seed: Δ = S_O − S_C1 = q·ΔM_off/4 + q·Δdrop_match/4 + q·ΔU/2, the
+favorite off on matched retries, the favorite's contribution on matched retries, and mismatched retries):
+
+| walker | variant | seed | Δ | favorite off (q·ΔM_off/4) | favorite on matched (q·Δdrop/4) | mismatched (q·ΔU/2) |
+|---|---|---|---:|---:|---:|---:|
+| long s0 | V3 | r0 | +0.0474 | +0.0215 | +0.0129 | +0.0130 |
+| long s0 | V3 | r1 | +0.0544 | +0.0219 | +0.0120 | +0.0205 |
+| long s0 | V3 | r2 | +0.0498 | +0.0188 | +0.0116 | +0.0193 |
+| long s0 | V3 | mean | **+0.0505** | +0.0207 | +0.0122 | +0.0176 |
+| long s0 | V5 | r0 | +0.0525 | +0.0236 | +0.0084 | +0.0205 |
+| long s0 | V5 | r1 | +0.0553 | +0.0252 | +0.0108 | +0.0193 |
+| long s0 | V5 | r2 | +0.0517 | +0.0241 | +0.0084 | +0.0192 |
+| long s0 | V5 | mean | **+0.0532** | +0.0243 | +0.0092 | +0.0196 |
+| long s0 | V6 | r0 | +0.0222 | +0.0090 | +0.0075 | +0.0058 |
+| long s0 | V6 | r1 | +0.0193 | +0.0071 | +0.0051 | +0.0071 |
+| long s0 | V6 | r2 | +0.0192 | +0.0056 | +0.0058 | +0.0078 |
+| long s0 | V6 | mean | **+0.0202** | +0.0072 | +0.0061 | +0.0069 |
+| long s1 | V3 | r0 | +0.0474 | +0.0210 | +0.0143 | +0.0121 |
+| long s1 | V3 | r1 | +0.0414 | +0.0159 | +0.0108 | +0.0146 |
+| long s1 | V3 | r2 | +0.0399 | +0.0145 | +0.0116 | +0.0139 |
+| long s1 | V3 | mean | **+0.0429** | +0.0171 | +0.0122 | +0.0135 |
+| long s1 | V5 | r0 | +0.0735 | +0.0221 | +0.0295 | +0.0219 |
+| long s1 | V5 | r1 | +0.0591 | +0.0191 | +0.0173 | +0.0227 |
+| long s1 | V5 | r2 | +0.0545 | +0.0173 | +0.0151 | +0.0221 |
+| long s1 | V5 | mean | **+0.0624** | +0.0195 | +0.0206 | +0.0222 |
+| long s1 | V6 | r0 | +0.0155 | +0.0039 | +0.0055 | +0.0062 |
+| long s1 | V6 | r1 | +0.0175 | +0.0058 | +0.0058 | +0.0059 |
+| long s1 | V6 | r2 | +0.0148 | +0.0043 | +0.0046 | +0.0058 |
+| long s1 | V6 | mean | **+0.0159** | +0.0047 | +0.0053 | +0.0060 |
+
+- **The split adds up to Δ** in every variant and seed; the largest residual is 1.4e-16 on long s0 and 2.5e-16 on long
+  s1, within the 1e-12 check.
+- **V6's cost of C1 is less than half of V3's** on both walkers (0.0202 against 0.0505, and 0.0159 against 0.0429),
+  and lower in each of the three parts.
+- **V5's cost is at least V3's:** 0.0532 on long s0 and 0.0624 on long s1. On long s1 its favorite's contribution on
+  matched retries is 0.0206 against V3's 0.0122, and 0.0295 on r0.
+
+**Against step 9's stage A cost** (reported, across jobs: Δ_A = S_A·O − S_A·C1 in step 9's job of the same walker and
+replicate; each variant's cost minus Δ_A):
+
+| walker | seed | Δ_A (step 9) | V3 − Δ_A | V5 − Δ_A | V6 − Δ_A | devices |
+|---|---|---:|---:|---:|---:|---|
+| long s0 | r0 | +0.0278 | +0.0196 | +0.0247 | -0.0056 | same, L40S |
+| long s0 | r1 | +0.0267 | +0.0277 | +0.0286 | -0.0074 | same, L40S |
+| long s0 | r2 | +0.0310 | +0.0187 | +0.0207 | -0.0119 | same, L40S |
+| long s0 | mean | +0.0285 | +0.0220 | +0.0247 | -0.0083 | |
+| long s1 | r0 | +0.0218 | +0.0256 | +0.0517 | -0.0063 | **different**: H100 NVL here, L40S in step 9 |
+| long s1 | r1 | +0.0184 | +0.0230 | +0.0407 | -0.0009 | **different**: H100 NVL here, L40S in step 9 |
+| long s1 | r2 | +0.0222 | +0.0178 | +0.0324 | -0.0074 | same, H100 NVL |
+| long s1 | mean | +0.0208 | +0.0221 | +0.0416 | -0.0048 | |
+
+- V6's cost is below step 9's stage A cost in every seed (by 0.0009 to 0.0119). V3's is above it by 0.0178 to 0.0277,
+  as in step 9.
+- The s1 r0 and r1 comparisons cross devices (flag 1).
+
+**The permutation of the commitment in V5's key** (per walker and cell: the mean over the seeds of the means over the
+5 draws; drop = normal − permuted expected success at H; a slot's change = permuted − normal probability on the tree's
+A, with the mean absolute change per tree and condition in brackets; prediction 5: drop ≤ 0.01, |each mean change| ≤
+0.05):
+
+| walker | cell | drop: overall (matched / mismatched) | favorite, matched | favorite, mismatched | avoid, matched | avoid, mismatched | same A | prediction 5 |
+|---|---|---|---|---|---|---|---|---|
+| long s0 | V5·O | +0.00076 (+0.00180 / +0.00061) | -0.00088 (0.00247) | -0.00081 (0.00258) | +0.00160 (0.01526) | -0.00128 (0.01679) | 0.0009 | holds |
+| long s0 | V5·C1 | +0.00189 (+0.00610 / +0.00074) | -0.00147 (0.07544) | +0.00175 (0.15475) | +0.00712 (0.15279) | -0.00200 (0.07967) | 0.0009 | holds |
+| long s1 | V5·O | +0.00095 (+0.00050 / +0.00167) | +0.00014 (0.04103) | +0.00210 (0.04978) | +0.00053 (0.01096) | -0.00341 (0.01694) | 0.0004 | holds |
+| long s1 | V5·C1 | +0.00294 (+0.01172 / +0.00004) | -0.00526 (0.07723) | +0.00103 (0.12598) | +0.01301 (0.12663) | +0.00061 (0.08182) | 0.0004 | holds |
+
+- **Prediction 5 holds in all four checks.** The largest mean drop is +0.00294 (long s1 V5·C1), and the largest mean
+  slot change is +0.01301 (long s1 V5·C1, the avoid slot on matched failures).
+- **The identity permutation reproduces both hint distributions bit for bit** in every job, and **the donors agree**
+  across the replicates of each walker (the same five hashes). Donors name the same A on 0.09% of long s0's trees and
+  0.04% of long s1's.
+- **The mean absolute per-tree change,** reported beside the prediction, is 0.002–0.050 for V5·O and 0.075–0.155 for
+  V5·C1 (flag 3).
+
+Per job, over the 5 draws:
+
+| job | cell | drop overall: mean [min, max] over 5 draws | largest per-draw mean absolute slot change |
+|---|---|---|---|
+| `blrK_s0_r0` | V5·O | +0.00089 [+0.00029, +0.00119] | 0.01917 |
+| `blrK_s0_r0` | V5·C1 | +0.00167 [-0.00080, +0.00330] | 0.15399 |
+| `blrK_s0_r1` | V5·O | +0.00071 [+0.00013, +0.00127] | 0.02197 |
+| `blrK_s0_r1` | V5·C1 | +0.00140 [+0.00064, +0.00229] | 0.16148 |
+| `blrK_s0_r2` | V5·O | +0.00067 [+0.00033, +0.00100] | 0.01787 |
+| `blrK_s0_r2` | V5·C1 | +0.00261 [+0.00169, +0.00349] | 0.18600 |
+| `blrK_s1_r0` | V5·O | +0.00066 [+0.00031, +0.00122] | 0.04133 |
+| `blrK_s1_r0` | V5·C1 | +0.00380 [+0.00276, +0.00543] | 0.17323 |
+| `blrK_s1_r1` | V5·O | +0.00105 [+0.00087, +0.00122] | 0.04956 |
+| `blrK_s1_r1` | V5·C1 | +0.00294 [+0.00208, +0.00368] | 0.12721 |
+| `blrK_s1_r2` | V5·O | +0.00116 [-0.00003, +0.00166] | 0.06873 |
+| `blrK_s1_r2` | V5·C1 | +0.00207 [+0.00158, +0.00302] | 0.11724 |
+
+**V6's first key after the head's normalization** (the largest difference between two keys of the same observed type;
+rms(c₁) over the score trees):
+
+| job | largest difference within a type | types | largest entry | rms(c₁) min / median / max |
+|---|---:|---:|---:|---|
+| `blrK_s0_r0` | 2.38e-06 | 1597 | 5.141 | 1.1192 / 1.2133 / 1.2916 |
+| `blrK_s0_r1` | 2.62e-06 | 1597 | 5.032 | 1.1192 / 1.2133 / 1.2916 |
+| `blrK_s0_r2` | 2.86e-06 | 1597 | 4.916 | 1.1192 / 1.2133 / 1.2916 |
+| `blrK_s1_r0` | 9.54e-07 | 1597 | 5.470 | 3.5028 / 4.2980 / 5.0735 |
+| `blrK_s1_r1` | 1.19e-06 | 1597 | 5.135 | 3.5028 / 4.2980 / 5.0735 |
+| `blrK_s1_r2` | 1.43e-06 | 1597 | 5.611 | 3.5028 / 4.2980 / 5.0735 |
+
+V6's key carries only the type, up to 2.9e-06.
+
+**Flags.**
+1. **All three long s1 jobs ran on H100 NVL.** In step 9, s1 r0 and r1 ran on L40S, so those two jobs' V3
+   reproductions and their comparisons with step 9's stage A cost cross devices. The reproductions hold within 0.005
+   (largest difference +0.00224), so no verdict was recomputed. Long s0 and s1 r2 reproduce bit for bit.
+2. **On long s0, V5·O's favorite ignores the requirement in all three replicates.** The favorite's mass on A is the same
+   on matched and mismatched failures (0.7470 / 0.7468, 0.7622 / 0.7619, 0.7489 / 0.7489). The key flip moves it by at
+   most 0.0003, the query swap by at most 0.0002, and the swap loss is 0.0000–0.0001. Both of the favorite's heads
+   attend to entry 1 at 0.985–1.000 on both kinds. The disfavorite's h1 head moves from 0.012–0.018 on matched failures
+   to 0.945–0.956 on mismatched ones, and its other head from 0.005–0.009 to 0.051–0.089. Even so, V5·O scores
+   0.721–0.723 and meets the usefulness criterion on long s0. A favorite that ignores the requirement can clear the
+   criterion, provided the avoid slot avoids A₁ on a type match and A on a mismatch
+   (`docs/Deliberation_and_commitment.md`, "What a high score establishes", which puts such a head's expected success at
+   74.3% on long s0's calibration trees). On long s1, V5·O's favorite conditions in every replicate (key flip −0.83 to
+   −0.92).
+3. **The permutation leaves V5·C1's means almost unchanged but moves single trees.** Its largest mean drop is 0.0029
+   and its largest mean slot change 0.013, while a tree's probability on A moves by 0.075–0.155 on average (per draw up
+   to 0.186). For V5·O the mean absolute change is 0.002–0.050.
+
+**Reported, not read.**
+
+*Matched and mismatched retry success* (M and U at H, per seed), the matched retry success with the favorite off, and
+the avoid slot's mass on A on matched failures:
+
+| walker | cell | matched retry success M | mismatched U | matched, favorite off | avoid slot's mass on A, matched failures |
+|---|---|---|---|---|---|
+| long s0 | V3·O | 0.9504, 0.9537, 0.9422 | 0.4807, 0.4847, 0.4846 | 0.7563, 0.7573, 0.7456 | 0.0070, 0.0054, 0.0174 |
+| long s0 | V3·C1 | 0.8125, 0.8179, 0.8203 | 0.4547, 0.4437, 0.4459 | 0.6701, 0.6698, 0.6703 | 0.0636, 0.0695, 0.0654 |
+| long s0 | V5·O | 0.9222, 0.9309, 0.9196 | 0.4851, 0.4824, 0.4835 | 0.7639, 0.7685, 0.7613 | 0.0085, 0.0051, 0.0085 |
+| long s0 | V5·C1 | 0.7939, 0.7865, 0.7894 | 0.4440, 0.4438, 0.4451 | 0.6694, 0.6675, 0.6649 | 0.0953, 0.1025, 0.1054 |
+| long s0 | V6·O | 0.9756, 0.9762, 0.9746 | 0.4915, 0.4924, 0.4908 | 0.7720, 0.7747, 0.7706 | 0.0041, 0.0005, 0.0020 |
+| long s0 | V6·C1 | 0.9096, 0.9274, 0.9289 | 0.4799, 0.4781, 0.4752 | 0.7360, 0.7465, 0.7480 | 0.0250, 0.0154, 0.0118 |
+| long s1 | V3·O | 0.9604, 0.9541, 0.9558 | 0.4839, 0.4846, 0.4844 | 0.7016, 0.6939, 0.6947 | 0.0048, 0.0100, 0.0093 |
+| long s1 | V3·C1 | 0.8186, 0.8465, 0.8511 | 0.4595, 0.4552, 0.4565 | 0.6172, 0.6299, 0.6366 | 0.0730, 0.0593, 0.0538 |
+| long s1 | V5·O | 0.9576, 0.9662, 0.9457 | 0.4885, 0.4878, 0.4887 | 0.7065, 0.7067, 0.7048 | 0.0061, 0.0053, 0.0052 |
+| long s1 | V5·C1 | 0.7504, 0.8199, 0.8153 | 0.4445, 0.4422, 0.4443 | 0.6177, 0.6300, 0.6351 | 0.0916, 0.0784, 0.0665 |
+| long s1 | V6·O | 0.9718, 0.9788, 0.9619 | 0.4910, 0.4915, 0.4917 | 0.7097, 0.7116, 0.7030 | 0.0016, 0.0009, 0.0066 |
+| long s1 | V6·C1 | 0.9344, 0.9323, 0.9259 | 0.4786, 0.4796, 0.4799 | 0.6942, 0.6884, 0.6857 | 0.0086, 0.0201, 0.0211 |
+
+*The requirement swaps* (step 9's diagnostic 2). **The checks hold in every cell and job:** "original" equals the
+normal output and "both" the ordinary opposite-requirement output, bit for bit; the gate-only row leaves every
+attention weight unchanged. The favorite's mass on A, and its change from the original in each row (per seed):
+
+| walker | cell | kind | favorite's mass on A | query only | gate and residual only | both |
+|---|---|---|---|---|---|---|
+| long s0 | V3·O | matched | 0.9438, 0.9490, 0.9644 | -0.8889, -0.9223, -0.9180 | +0.0001, -0.0000, +0.0000 | -0.8890, -0.9222, -0.9181 |
+| long s0 | V3·O | mismatched | 0.0548, 0.0268, 0.0463 | +0.8891, +0.9221, +0.9181 | +0.0001, -0.0001, +0.0001 | +0.8890, +0.9222, +0.9181 |
+| long s0 | V3·C1 | matched | 0.7701, 0.8089, 0.8072 | -0.6855, -0.6939, -0.6912 | +0.0005, +0.0005, -0.0003 | -0.6864, -0.6939, -0.6914 |
+| long s0 | V3·C1 | mismatched | 0.0837, 0.1149, 0.1157 | +0.6870, +0.6944, +0.6912 | +0.0009, +0.0000, +0.0002 | +0.6864, +0.6939, +0.6914 |
+| long s0 | V5·O | matched | 0.7470, 0.7622, 0.7489 | -0.0002, -0.0002, -0.0000 | +0.0000, -0.0000, +0.0000 | -0.0002, -0.0003, -0.0000 |
+| long s0 | V5·O | mismatched | 0.7468, 0.7619, 0.7489 | +0.0002, +0.0002, +0.0000 | -0.0000, +0.0000, -0.0000 | +0.0002, +0.0003, +0.0000 |
+| long s0 | V5·C1 | matched | 0.6582, 0.6431, 0.6870 | -0.4228, -0.1613, -0.3626 | -0.0006, -0.0002, -0.0002 | -0.4230, -0.1627, -0.3628 |
+| long s0 | V5·C1 | mismatched | 0.2352, 0.4804, 0.3242 | +0.4224, +0.1625, +0.3627 | +0.0002, +0.0014, +0.0003 | +0.4230, +0.1627, +0.3628 |
+| long s0 | V6·O | matched | 0.9684, 0.9531, 0.9670 | -0.9066, -0.8835, -0.8950 | -0.0000, +0.0000, -0.0000 | -0.9065, -0.8834, -0.8952 |
+| long s0 | V6·O | mismatched | 0.0619, 0.0697, 0.0718 | +0.9065, +0.8834, +0.8952 | -0.0001, -0.0001, +0.0002 | +0.9065, +0.8834, +0.8952 |
+| long s0 | V6·C1 | matched | 0.8672, 0.8849, 0.8848 | -0.8004, -0.8134, -0.7959 | +0.0001, -0.0003, +0.0001 | -0.8003, -0.8134, -0.7960 |
+| long s0 | V6·C1 | mismatched | 0.0669, 0.0715, 0.0888 | +0.8004, +0.8131, +0.7961 | -0.0001, +0.0000, +0.0001 | +0.8003, +0.8134, +0.7960 |
+| long s1 | V3·O | matched | 0.9578, 0.9717, 0.9688 | -0.9376, -0.9513, -0.9498 | +0.0001, +0.0000, -0.0001 | -0.9376, -0.9512, -0.9497 |
+| long s1 | V3·O | mismatched | 0.0202, 0.0205, 0.0191 | +0.9378, +0.9512, +0.9496 | +0.0000, -0.0000, -0.0001 | +0.9376, +0.9512, +0.9497 |
+| long s1 | V3·C1 | matched | 0.8307, 0.8852, 0.8634 | -0.7836, -0.8142, -0.8098 | +0.0001, -0.0000, -0.0002 | -0.7834, -0.8141, -0.8095 |
+| long s1 | V3·C1 | mismatched | 0.0473, 0.0711, 0.0538 | +0.7835, +0.8141, +0.8094 | -0.0003, -0.0001, -0.0002 | +0.7834, +0.8141, +0.8095 |
+| long s1 | V5·O | matched | 0.9228, 0.9568, 0.8881 | -0.8948, -0.9214, -0.8279 | -0.0000, +0.0000, +0.0002 | -0.8949, -0.9216, -0.8279 |
+| long s1 | V5·O | mismatched | 0.0279, 0.0352, 0.0601 | +0.8949, +0.9216, +0.8281 | +0.0001, +0.0001, -0.0000 | +0.8949, +0.9216, +0.8279 |
+| long s1 | V5·C1 | matched | 0.5459, 0.7611, 0.7196 | -0.3196, -0.6332, -0.6016 | +0.0001, -0.0005, -0.0002 | -0.3222, -0.6337, -0.6017 |
+| long s1 | V5·C1 | mismatched | 0.2237, 0.1274, 0.1180 | +0.3222, +0.6331, +0.6015 | +0.0026, +0.0004, +0.0001 | +0.3222, +0.6337, +0.6017 |
+| long s1 | V6·O | matched | 0.9629, 0.9788, 0.9593 | -0.9493, -0.9679, -0.9526 | -0.0001, -0.0000, -0.0001 | -0.9493, -0.9679, -0.9526 |
+| long s1 | V6·O | mismatched | 0.0136, 0.0109, 0.0067 | +0.9492, +0.9679, +0.9526 | -0.0000, +0.0000, +0.0000 | +0.9493, +0.9679, +0.9526 |
+| long s1 | V6·C1 | matched | 0.8946, 0.9151, 0.9074 | -0.8609, -0.8622, -0.8710 | +0.0002, -0.0002, +0.0001 | -0.8610, -0.8622, -0.8709 |
+| long s1 | V6·C1 | mismatched | 0.0335, 0.0530, 0.0365 | +0.8613, +0.8620, +0.8710 | +0.0001, -0.0000, -0.0001 | +0.8610, +0.8622, +0.8709 |
+
+- Swapping the gate and residual moves the favorite's mass on A by at most 0.0026 in every cell. Swapping the query
+  moves it by 0.16–0.97 in every cell except V5·O on long s0, where it moves by at most 0.0002 (flag 2).
+
+Attention on entry 1 per merge copy and feedback head, on matched → mismatched failures (the original rows; * the h1
+head of the copy):
+
+| walker | cell | seed | favorite, head 0 | favorite, head 1 | disfavorite, head 0 | disfavorite, head 1 |
+|---|---|---|---|---|---|---|
+| long s0 | V3·O | r0 | 0.971 → 0.241 * | 0.946 → 0.065 | 0.020 → 0.463 | 0.015 → 0.860 * |
+| long s0 | V3·O | r1 | 0.952 → 0.173 * | 0.964 → 0.037 | 0.015 → 0.470 | 0.017 → 0.865 * |
+| long s0 | V3·O | r2 | 0.984 → 0.072 | 0.933 → 0.235 * | 0.033 → 0.886 * | 0.019 → 0.487 |
+| long s0 | V3·C1 | r0 | 0.875 → 0.100 | 0.891 → 0.126 * | 0.084 → 0.896 * | 0.025 → 0.442 |
+| long s0 | V3·C1 | r1 | 0.924 → 0.112 | 0.906 → 0.309 * | 0.016 → 0.432 | 0.099 → 0.893 * |
+| long s0 | V3·C1 | r2 | 0.939 → 0.160 * | 0.925 → 0.171 | 0.084 → 0.883 * | 0.017 → 0.423 |
+| long s0 | V5·O | r0 | 1.000 → 1.000 * | 0.998 → 0.998 | 0.018 → 0.956 * | 0.005 → 0.051 |
+| long s0 | V5·O | r1 | 0.987 → 0.985 | 0.999 → 0.999 * | 0.009 → 0.089 | 0.012 → 0.945 * |
+| long s0 | V5·O | r2 | 0.997 → 0.997 | 1.000 → 1.000 * | 0.017 → 0.954 * | 0.005 → 0.056 |
+| long s0 | V5·C1 | r0 | 0.828 → 0.158 | 0.998 → 0.996 * | 0.137 → 0.941 * | 0.002 → 0.004 |
+| long s0 | V5·C1 | r1 | 0.963 → 0.724 * | 0.918 → 0.672 | 0.003 → 0.004 | 0.142 → 0.949 * |
+| long s0 | V5·C1 | r2 | 0.952 → 0.335 | 0.986 → 0.965 * | 0.146 → 0.949 * | 0.001 → 0.002 |
+| long s0 | V6·O | r0 | 0.982 → 0.956 * | 0.997 → 0.061 | 0.007 → 0.228 | 0.007 → 0.981 * |
+| long s0 | V6·O | r1 | 0.990 → 0.050 | 0.960 → 0.945 * | 0.005 → 0.180 | 0.003 → 0.982 * |
+| long s0 | V6·O | r2 | 0.996 → 0.074 | 0.886 → 0.776 * | 0.005 → 0.981 * | 0.005 → 0.157 |
+| long s0 | V6·C1 | r0 | 0.961 → 0.823 * | 0.956 → 0.049 | 0.002 → 0.038 | 0.029 → 0.974 * |
+| long s0 | V6·C1 | r1 | 0.981 → 0.138 * | 0.949 → 0.114 | 0.004 → 0.057 | 0.016 → 0.969 * |
+| long s0 | V6·C1 | r2 | 0.984 → 0.911 * | 0.980 → 0.075 | 0.011 → 0.964 * | 0.006 → 0.065 |
+| long s1 | V3·O | r0 | 0.920 → 0.198 * | 0.977 → 0.034 | 0.016 → 0.505 | 0.019 → 0.899 * |
+| long s1 | V3·O | r1 | 0.841 → 0.216 * | 0.983 → 0.038 | 0.014 → 0.486 | 0.026 → 0.909 * |
+| long s1 | V3·O | r2 | 0.936 → 0.213 * | 0.987 → 0.045 | 0.026 → 0.897 * | 0.016 → 0.492 |
+| long s1 | V3·C1 | r0 | 0.809 → 0.268 * | 0.922 → 0.048 | 0.100 → 0.920 * | 0.035 → 0.464 |
+| long s1 | V3·C1 | r1 | 0.950 → 0.159 * | 0.959 → 0.105 | 0.032 → 0.458 | 0.087 → 0.904 * |
+| long s1 | V3·C1 | r2 | 0.873 → 0.353 * | 0.942 → 0.053 | 0.076 → 0.901 * | 0.031 → 0.463 |
+| long s1 | V5·O | r0 | 0.969 → 0.041 | 0.997 → 0.993 * | 0.014 → 0.949 * | 0.006 → 0.079 |
+| long s1 | V5·O | r1 | 0.977 → 0.055 | 0.975 → 0.967 * | 0.017 → 0.948 * | 0.007 → 0.117 |
+| long s1 | V5·O | r2 | 0.998 → 0.998 * | 0.039 → 0.922 | 0.015 → 0.954 * | 0.012 → 0.120 |
+| long s1 | V5·C1 | r0 | 0.000 → 0.000 | 0.965 → 0.408 * | 0.138 → 0.950 * | 0.005 → 0.011 |
+| long s1 | V5·C1 | r1 | 0.926 → 0.108 | 0.996 → 0.995 * | 0.133 → 0.942 * | 0.002 → 0.007 |
+| long s1 | V5·C1 | r2 | 0.888 → 0.093 | 0.981 → 0.977 * | 0.112 → 0.938 * | 0.004 → 0.008 |
+| long s1 | V6·O | r0 | 0.986 → 0.015 | 0.968 → 0.283 * | 0.003 → 0.988 * | 0.007 → 0.186 |
+| long s1 | V6·O | r1 | 0.874 → 0.722 * | 0.991 → 0.014 | 0.007 → 0.153 | 0.004 → 0.987 * |
+| long s1 | V6·O | r2 | 0.984 → 0.007 | 0.961 → 0.937 * | 0.009 → 0.989 * | 0.014 → 0.269 |
+| long s1 | V6·C1 | r0 | 0.969 → 0.025 | 0.969 → 0.965 * | 0.010 → 0.974 * | 0.002 → 0.040 |
+| long s1 | V6·C1 | r1 | 0.988 → 0.059 | 0.936 → 0.304 * | 0.026 → 0.987 * | 0.002 → 0.044 |
+| long s1 | V6·C1 | r2 | 0.977 → 0.026 | 0.963 → 0.949 * | 0.022 → 0.979 * | 0.007 → 0.086 |
+
+*The flips and the coin split* (the favorite's mass on A on matched / mismatched failures, normal; the change when the
+observed type is flipped in the keys alone; the values don't carry the type in any cell; the coin split at H on 848
+and 1,142 of long s0's visited score trees, 1,107 and 881 of long s1's; per seed):
+
+| walker | cell | mass on A, matched / mismatched | key-only flip − normal | both flipped = other type | mass on A, matched failures: fires / not | matched retry success: fires / not |
+|---|---|---|---|---|---|---|
+| long s0 | V3·O | 0.9438 / 0.0548, 0.9490 / 0.0268, 0.9644 / 0.0463 | -0.8890 / +0.8890, -0.9222 / +0.9222, -0.9181 / +0.9181 | yes | 0.9436 / 0.9439, 0.9494 / 0.9487, 0.9666 / 0.9627 | 0.9322 / 0.9640, 0.9388 / 0.9648, 0.9312 / 0.9504 |
+| long s0 | V3·C1 | 0.7701 / 0.0837, 0.8089 / 0.1149, 0.8072 / 0.1157 | -0.6864 / +0.6864, -0.6939 / +0.6939, -0.6914 / +0.6914 | yes | 0.7699 / 0.7703, 0.8063 / 0.8108, 0.8105 / 0.8047 | 0.7534 / 0.8565, 0.7653 / 0.8569, 0.7754 / 0.8537 |
+| long s0 | V5·O | 0.7470 / 0.7468, 0.7622 / 0.7619, 0.7489 / 0.7489 | -0.0002 / +0.0002, -0.0003 / +0.0003, -0.0000 / +0.0000 | yes | 0.7607 / 0.7368, 0.7782 / 0.7503, 0.7687 / 0.7342 | 0.8571 / 0.9705, 0.8676 / 0.9779, 0.8513 / 0.9704 |
+| long s0 | V5·C1 | 0.6582 / 0.2352, 0.6431 / 0.4804, 0.6870 / 0.3242 | -0.4230 / +0.4230, -0.1627 / +0.1627, -0.3628 / +0.3628 | yes | 0.6741 / 0.6464, 0.6548 / 0.6344, 0.6961 / 0.6802 | 0.7110 / 0.8554, 0.7022 / 0.8492, 0.7074 / 0.8503 |
+| long s0 | V6·O | 0.9684 / 0.0619, 0.9531 / 0.0697, 0.9670 / 0.0718 | -0.9065 / +0.9065, -0.8834 / +0.8834, -0.8952 / +0.8952 | yes | 0.9692 / 0.9678, 0.9554 / 0.9515, 0.9704 / 0.9646 | 0.9676 / 0.9815, 0.9632 / 0.9858, 0.9691 / 0.9787 |
+| long s0 | V6·C1 | 0.8672 / 0.0669, 0.8849 / 0.0715, 0.8848 / 0.0888 | -0.8003 / +0.8003, -0.8134 / +0.8134, -0.7960 / +0.7960 | yes | 0.8678 / 0.8667, 0.8879 / 0.8826, 0.8895 / 0.8813 | 0.8712 / 0.9381, 0.8989 / 0.9485, 0.8968 / 0.9528 |
+| long s1 | V3·O | 0.9578 / 0.0202, 0.9717 / 0.0205, 0.9688 / 0.0191 | -0.9376 / +0.9376, -0.9512 / +0.9512, -0.9497 / +0.9497 | yes | 0.9568 / 0.9591, 0.9714 / 0.9722, 0.9710 / 0.9660 | 0.9509 / 0.9723, 0.9469 / 0.9632, 0.9503 / 0.9628 |
+| long s1 | V3·C1 | 0.8307 / 0.0473, 0.8852 / 0.0711, 0.8634 / 0.0538 | -0.7834 / +0.7834, -0.8141 / +0.8141, -0.8095 / +0.8095 | yes | 0.8289 / 0.8328, 0.8849 / 0.8855, 0.8624 / 0.8646 | 0.7876 / 0.8577, 0.8178 / 0.8827, 0.8225 / 0.8870 |
+| long s1 | V5·O | 0.9228 / 0.0279, 0.9568 / 0.0352, 0.8881 / 0.0601 | -0.8949 / +0.8949, -0.9216 / +0.9216, -0.8279 / +0.8279 | yes | 0.9249 / 0.9201, 0.9558 / 0.9581, 0.8880 / 0.8881 | 0.9405 / 0.9792, 0.9556 / 0.9796, 0.9211 / 0.9767 |
+| long s1 | V5·C1 | 0.5459 / 0.2237, 0.7611 / 0.1274, 0.7196 / 0.1180 | -0.3222 / +0.3222, -0.6337 / +0.6337, -0.6017 / +0.6017 | yes | 0.5477 / 0.5436, 0.7651 / 0.7560, 0.7193 / 0.7200 | 0.6657 / 0.8569, 0.7739 / 0.8776, 0.7597 / 0.8853 |
+| long s1 | V6·O | 0.9629 / 0.0136, 0.9788 / 0.0109, 0.9593 / 0.0067 | -0.9493 / +0.9493, -0.9679 / +0.9679, -0.9526 / +0.9526 | yes | 0.9613 / 0.9649, 0.9777 / 0.9801, 0.9572 / 0.9620 | 0.9622 / 0.9839, 0.9724 / 0.9868, 0.9508 / 0.9759 |
+| long s1 | V6·C1 | 0.8946 / 0.0335, 0.9151 / 0.0530, 0.9074 / 0.0365 | -0.8610 / +0.8610, -0.8622 / +0.8622, -0.8709 / +0.8709 | yes | 0.8931 / 0.8964, 0.9143 / 0.9162, 0.9080 / 0.9067 | 0.9129 / 0.9614, 0.9130 / 0.9566, 0.9038 / 0.9537 |
+
+- The matched retry success is lower where the coin fires in every cell and job.
+- The favorite's mass on A doesn't depend on the coin (within 0.009), except in the V5 cells on long s0, where it is
+  0.016–0.034 higher where the coin fires.
 
 ## Open directions
 
