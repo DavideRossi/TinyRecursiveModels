@@ -418,7 +418,8 @@ e₁). Expected overall at H:
 
 - **The observation alone worked; the action did not help.** With C1, V6
   beat V3 by 4.1 and 3.4 points on average and cleared the criterion in
-  every seed, the first cell with C1 to do so. Its cost of C1 was less
+  every seed, the first cell with the walker's own record and C1 to do
+  so. Its cost of C1 was less
   than half of V3's, lower in each of the three parts, and below step 12's
   stage A cost in every seed, by 0.1–1.2 points (a comparison across
   jobs). V5 lost 0.9 and 1.8 points to V3 with C1, negative in every seed.
