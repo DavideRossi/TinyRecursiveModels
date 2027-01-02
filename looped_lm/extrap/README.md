@@ -12085,7 +12085,67 @@ sbatch -p "$PART" -J extrap_blrQlookup --time=01:00:00 slurm/extrap.sbatch hint_
 python -m looped_lm.extrap.hint_acquire --lookup_report checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
 ```
 
-The six evaluation jobs are added here once the lookup job's checks are recorded and pass.
+### Result of the lookup job (every prompt check passes on both walkers: the evaluation runs)
+
+One job on L40S: 0.3 minutes for long s0, 0.2 for long s1. The output of `hint_acquire --lookup_report`, as produced,
+from the two lookup.json files. The walkers' format has 160 edges and 8 targets, so each lookup prompt has 490 tokens.
+
+**The prompt checks** (failures per check over the valid score trees; for each tree, both assignments' main and
+reshuffled prompts):
+
+| walker | trees | edges | targets | dead_end | chains | real | disjoint | not_types | distractors_fresh | assignments_swap | reshuffle_keeps_real | reshuffle_redraws | all pass |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| long s0 | 1,997 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | yes |
+| long s1 | 1,990 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | yes |
+
+The prompt hashes are `852898b9713e81d9` (main) and `994158c33f9b0d0d` (reshuffle) on long s0, and
+`8e1af59260c87799` and `2e3e97273f569d01` on long s1. The evaluation regenerates the prompts and checks them against
+these hashes.
+
+**The lookups** (over the valid score trees' pairs of tree and assignment; iteration 1 copies the start, iteration 2
+hops):
+
+| walker | pairs | copy | hop given copy | accuracy | errors: other type / ⊥ / other name | start at B | both starts | swap follows | reshuffle unchanged | reshuffle accuracy | forced: accuracy (on copy failures) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| long s0 | 3,994 | 1.0000 | 0.9985 | 0.9985 | 0 / 0 / 6 | 0.9985 | 0.9970 | 0.9985 | 0.9972 | 0.9987 | 0.9985 (– of 0) |
+| long s1 | 3,980 | 1.0000 | 0.9987 | 0.9987 | 0 / 0 / 5 | 0.9975 | 0.9962 | 0.9987 | 0.9982 | 0.9990 | 0.9987 (– of 0) |
+
+**The confidence groups** (count, mean p on the true type):
+
+| walker | confident (correct, top ≥ 0.99) | unsure (correct, top < 0.99) | incorrect |
+|---|---|---|---|
+| long s0 | 3,978 (1.0000) | 10 (0.9282) | 6 (0.0413) |
+| long s1 | 3,967 (1.0000) | 8 (0.9236) | 5 (0.1214) |
+
+The mean p on the true type is 0.9984 on long s0 and 0.9987 on long s1.
+
+What the job shows, before the evaluation:
+- **These rates cover every valid score tree.** Predictions 2 and 5 are read in the evaluation, over the scored pairs
+  (the visited trees). Step 10 visited 1,990 of the 1,997 valid trees on long s0 and 1,988 of 1,990 on long s1, so
+  the rates can differ slightly; the evaluation reports its own.
+- **Iteration 1 copied the start on every prompt** of both walkers, from A and from B. The forced first handoff
+  therefore changes nothing (no copy failures); its accuracy equals the main run's.
+- **Every error returned another name:** none was the other type, and none was ⊥. lookup.json doesn't say which names;
+  the top two tokens are in lookup.pt, which stays on the cluster.
+- **The unsure and incorrect groups are sparse** (below 20 pairs) on both walkers. The lookups are nearly one-hot, so
+  the confidence split will say little about the continuous key under uncertainty (the first reading row's caveat).
+- The reshuffle changed the top token on 11 and 7 pairs, yet its accuracy is slightly higher than the main
+  prompt's.
+
+**The evaluation commands** (the default partition; a device other than step 10's is compared within 0.005):
+
+```bash
+for s in 0 1; do
+    for r in 0 1 2; do
+        sbatch -p "${PART:-l40s}" -J extrap_blrQ_s${s}_r${r} --time=01:00:00 slurm/extrap.sbatch hint_acquire \
+            --walker checkpoints/extrap/blrA_s$s --c1 checkpoints/extrap/blrC_c1_main_s$s \
+            --pool checkpoints/extrap/blrSpool_s$s --seed $s --replicate $r --run_name blrQ_s${s}_r${r}
+    done
+done
+# after the fetch (CPU; step 10's runs blrK_s?_r? in place): the runs, the reproduction, the lookups, the criteria, the
+# confidence groups, section 1, predictions 1-6, the reading
+python -m looped_lm.extrap.hint_acquire --report checkpoints/extrap/blrQ_s?_r?
+```
 
 ## Open directions
 
