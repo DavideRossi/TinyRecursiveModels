@@ -211,6 +211,7 @@ extrap/hint_value.py    step 7, the walker's committed action in the first value
 extrap/hint_raw.py      step 8, does the feedback head need the committed action: step 7's training (hint_value.train) with three head sets (the own keys; values h1 + e1, c1, raw h1 at entry 1: V1, V3, V4); step 5's scores and swap test, the key-only flip, the coin splits, the value permutations on V3 and V4 (entry 1, then h2; derangements of the visited score trees, 5 seeded draws, the identity check); the paired differences, the reproduction of step 7, the criteria, predictions 1-5, the readings, the report: python -m looped_lm.extrap.hint_raw
 extrap/hint_retained.py step 9, can the walker revise a choice using a retained requirement: step 7's training (hint_value.train) with four head sets (A·O, A·C1: the stage A record with the oracle's or C1's o'; V3·O, V3·C1: V3's keys and values with either); step 5's scores and swap test, the flips, the coin splits; diagnostic 1 (C1's readout on a single type: raw scores, one threshold from the check trees, the AUC and balanced accuracy on the score trees); diagnostic 2 (the requirement swaps: query and gate-plus-residual apart, with checks); Delta_A, Delta_V3, D and the parity row, the cost split, the criteria, the reproduction of steps 6 and 8, predictions 1-5, the report: python -m looped_lm.extrap.hint_retained
 extrap/hint_committed.py step 10, what does the first key need: step 7's training (hint_value.train) with six head sets (V3, V5, V6 by the oracle's or C1's o'; entry 1's key h1 + e1, c1 + e1 or e1 alone; values (c1, h2, h3)); step 5's scores and swap test, the flips, the coin splits, step 9's requirement swaps; the permutation of the commitment in V5's key (the identity check; the drop in expected success, each slot's change on A); V6's normalized key; g_C1, g_O, E and V6 - V5 with the parity marks and readings, the three-way cost split, step 9's stage A cost, the criteria, the reproduction of step 9, predictions 1-6, the report: python -m looped_lm.extrap.hint_committed
+extrap/hint_acquire.py step 11, can the walker acquire the observation after committing (evaluation only): the lookup job (per score tree one lookup prompt in the walkers' format, 8 disjoint chains, A > type(A) and B > type(B) real, both type assignments from one draw, a reshuffle; the prompt checks; the frozen hintable walker's lookups from A, from B and with the first handoff forced, stored as lookup.pt/lookup.json in the pool run: --mode lookup); the evaluation on step 10's saved V6·O and V6·C1 heads (the reproduction; entry 1's key supplied, decoded or continuous; the error breakdown and its bound; the confidence groups; the swap, the reshuffle, the placebo and its ceiling; section 1's value permutations with step 10's donors; the refusals); the criteria, predictions 1-6, the readings, the report: python -m looped_lm.extrap.hint_acquire
 extrap/hint_favorite.py the uniform pilot's unused favorite: check 1 (no training) on the pilot's main head sets, per condition from the 49-pair table, the slope and logit gradient of favoring A, p_A × 2049 per kind, the disfavorite's probabilities, the probe for A on o'' split by match status; check 2, four head sets per seed continued from the pilot's step 10,000 ({C1, oracle} × {continue, reset}; the empty vector split by row, the reset favorite at its step-0 values with its own warmup), the criterion, the readings, the report; --attention: each feedback head's attention split by match status: python -m looped_lm.extrap.hint_favorite
 slurm/extrap.sbatch
 tests/looped_lm/test_extrap.py
@@ -11743,6 +11744,349 @@ and 1,142 of long s0's visited score trees, 1,107 and 881 of long s1's; per seed
 - The favorite's mass on A doesn't depend on the coin (within 0.009), except in the V5 cells on long s0, where it is
   0.016–0.034 higher where the coin fires.
 
+## Hintable walker, step 11: can the walker acquire the observation after committing?
+
+The reference is `docs/Acquiring_the_observation_proposal.md` (draft 3, 2 January 2027). Code: `hint_acquire.py`. The
+step is evaluation only: it uses step 10's saved V6 heads, C1 and the frozen hintable walkers, and trains nothing. This
+section records the design, the lookup job and its checks, the evaluation, the controls, the predictions and the
+readings, before any result. The passages marked "draft 3, verbatim" are the draft's text; only its reference-style
+links are written inline and its headings as bold labels.
+
+**The question** (draft 3, verbatim).
+
+[V6](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/docs/Hintable_walker_results.md#L407-L447) reached 71.6–72.0% expected two-attempt success with C1 in all six runs. The experiment supplied the type of the chosen branch A as the first key. **Can the same frozen walker look up that type and pass it to the existing feedback head?**
+
+The whole experiment is evaluation: it uses step 10's saved V6 heads, C1 and the frozen hintable walkers (`blrW_long_s0` and `blrW_long_s1`), and trains nothing. It separates two questions: whether the walker **finds the right fact**, and whether feedback can **use the distribution over possible facts**.
+
+**A diagnostic: what V6's first value carries** (draft 3, verbatim).
+
+*Reported, outside the decision.* This asks what V6 reads from its first value. Acquisition is testable whatever the answer.
+
+Reproduce the saved V6 scores with both requirement sources. Repeat [step 10's five permutations](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/looped_lm/extrap/hint_committed.py#L86-L164), this time replacing **only the first value** $c_1$ with another tree's commitment. Keep every key, the requirement, the later values and the retry tree fixed. The identity permutation must reproduce both hint distributions exactly. (Step 10 rescaled the donor's $c_1$ to the recipient's RMS. The head normalizes its values, so the rescaling has no effect here, but it keeps the procedure the same.)
+
+| Failed attempt | Where to look for the donor's branch name |
+|---|---|
+| Right type, faulty leaf | Favorite slot |
+| Wrong type | Avoid slot |
+
+Measure the probability lost on A and gained on the donor's branch **on the raw 2,049 names, before off-tree names collapse to empty**. Exclude donors with the same A. Report signed and mean absolute changes, plus retry success by case.
+
+- **The donor's name follows:** V6 retrieves the action from that entry.
+- **A is lost and nothing follows:** the permutation disrupts without transferring.
+- **A survives:** check the later values before attributing the retrieval to $c_1$.
+
+**Replace the supplied key with one lookup** (draft 3, verbatim).
+
+Keep the original tree and walk unchanged. Prepare a separate lookup prompt in the walkers' [training format](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/looped_lm/extrap/hint_forest.py#L4-L21): eight disjoint chains, each running from a branch through a middle node to its own terminal. Two chains are real: A → type(A) → terminal, and B → type(B) → terminal. The six distractor chains use other names for all three nodes. Shuffle the edges, apply the usual padding and filler, and list only the terminals as targets, each with its self-loop.
+
+The distractors' middle nodes are not the two types. This keeps every node at one parent and at most one child, as in the chains of the training forests. The cost is that a wrong lookup can land on a name that isn't a type. The meaningful error, confusing A with B, returns the other type.
+
+One part is outside training: the [training generator](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/looped_lm/extrap/hint_forest.py#L199-L294) starts hintable walks only at forks with two or three children, while the lookup starts at a node with a single successor. Report how often iteration 1 copies the start, and how often iteration 2 retrieves the type given a correct copy. If copying fails, repeat with the correct first handoff forced, to isolate the hop. The original errors stay in the score.
+
+After commitment, run [a separate query](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/looped_lm/extrap/hint_walker.py#L343-L366) "Q: A ∅ ∅ ?" on the lookup prompt, starting at the branch the walker actually chose, with empty hints. Iteration 1 copies A; iteration 2 follows one edge. Only this query sees the lookup prompt. It sees neither the requirement nor product quality. Its output goes to the feedback head; the ongoing walk is unchanged.
+
+Freeze all weights. Compare three first keys on the same trees, with $c_1$ still the value. Let $p$ be the walker's distribution at iteration 2 over the 2,048 names and ⊥. Use V6's frozen stage A embeddings, with ⊥ taking stage A's embedding of the ⊥ token, and V6's usual RMS scaling and normalization.
+
+| First key | What it tests |
+|---|---|
+| Supplied type | The paired V6 reference |
+| Embedding of the predicted top token | Can the walker retrieve the type? |
+| Mean of the embeddings weighted by $p$ | Can feedback use the observation without decoding it first? |
+
+Keep every error. A correct decoded lookup must reproduce V6's key exactly, so **all of the decoded key's loss comes from wrong lookups**, and that loss is bounded. For a fixed tree and type assignment, let $M$ be the chance of reaching A₂ on a match and $R$ the chance of reaching either B leaf on a mismatch. Averaging over the requirements and the working leaves gives the [two-attempt success](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/looped_lm/extrap/hint_pilot.py#L425-L434)
+
+$$
+S = \frac{1+M+R}{4},
+$$
+
+which lies between ¼ and ¾, so an error can change it by at most 0.5. Each lookup serves both requirements of its tree and type assignment. With $\epsilon$ the error rate over the scored pairs of tree and type assignment,
+
+$$
+|S_{\mathrm{decoded}} - S_{\mathrm{supplied}}| \leq \epsilon/2.
+$$
+
+**98% accuracy therefore guarantees the one-point tolerance.** Report the exact error breakdown as well: per walker and seed, the number of errors, how many returned the other type, and the mean cost per error.
+
+**The continuous key, by confidence.** For each walker, split the lookups into three groups: correct with a top probability of at least 0.99, correct below 0.99, and incorrect. The cutoff is descriptive. Report each group's count and its mean probability on the true type. For each head seed, report the paired difference in success (continuous minus decoded) in each group, flagging sparse groups.
+
+**Controls** (draft 3, verbatim).
+
+Use step 10's two walkers, three head seeds each, score trees and retry rule at $H=0.99$. C1 is primary; report the oracle separately.
+
+Run every control with empty hints, keeping the original walk, commitment and requirement fixed.
+
+| Control | Change only | Expected lookup |
+|---|---|---|
+| Swap the bindings | Exchange the types bound to A and B; keep the query at A. | B's original type |
+| Start at B | Keep the lookup prompt identical, edge order included; start the query at B instead of A. | B's original type |
+
+- **The swap.** The decoded lookup should follow the new binding. Where it does, the hints must equal [step 10's key-only flip](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/looped_lm/extrap/README.md#L11723-L11740) bit for bit.
+- **The start at B** is diagnostic only: the scored retry always uses the observation acquired from the actual commitment, A. Report the accuracy for each start and the share of prompts on which **both** queries return their own types. A changed answer alone proves little.
+- **Reshuffle the unrelated edges** and redraw the distractors. The decoded type should stay the same, and where it does, the hints stay identical.
+- **Break the link to the ground truth.** Average both binding assignments against each unchanged scoring assignment. The hints then no longer depend on whether the type matches. On each tree, such a head can do no better than the single best hint pair used for both kinds of failure. The placebo's ceiling is the mean of that per-tree best, computed from the retry tables at H. Exceeding it would mean leakage, so it is a check, not a prediction.
+
+**What counts as a pass** (draft 3, verbatim).
+
+For each acquired key, on both walkers:
+- [V6's usefulness test](https://github.com/DavideRossi/TinyRecursiveModels/blob/de6ab99e069650423195eb031ad5195d544fee2a/looped_lm/extrap/README.md#L11459-L11501);
+- the conditioning swap on long s1;
+- a mean loss of at most one percentage point per walker against the supplied V6·C1, paired by seed.
+
+Report lookup accuracy per walker, and the paired changes in overall, matched and mismatched success per head seed.
+
+**Predictions before running** (draft 3, verbatim).
+
+1. **Reproduction.** The saved V6 heads reproduce step 10's V6 scores: bit for bit where the device matches, within 0.005 in expected success otherwise.
+2. **Lookup accuracy** reaches 98% on both walkers.
+3. **Decoded feedback passes.** By the bound above, prediction 2 guarantees the one-point tolerance; usefulness and the swap still have to be checked.
+4. **Continuous feedback also passes, and the two keys behave almost identically on confident, correct lookups:** there, the paired difference is within ±0.2 points per walker. The most informative lookups are those that give substantial probability to more than one type.
+5. **The controls behave.** The decoded lookup follows the swapped binding on at least 98% of trees, and stays unchanged under reshuffling on at least 98%.
+6. **The diagnostic** (section 1, outside the decision). With C1, the donor's branch gains at least 0.50 probability on average in each indicated slot.
+
+**Readings, fixed now** (draft 3, verbatim).
+
+A decoded pass means the walker acquires the observation by one hop from its committed action, on a scheduled lookup. Between the two interfaces:
+
+| Outcome | Reading |
+|---|---|
+| Both pass | The continuous interface works. If the predictions are nearly one-hot, the experiment says little about handling uncertainty. |
+| Only decoded passes | This frozen head loses performance with the mixture. Check whether the loss persists on correct lookups before attributing it to mixing. |
+| Only continuous passes | Check whether the probability kept on the true type rescues retries when the top token is wrong. |
+| Neither passes | Use the copy, hop and binding checks to locate the retrieval errors. Compare both keys on correct lookups to assess any further loss. |
+
+If the decoded lookup doesn't follow the swap, the lookup isn't reading the binding, and the acquired key isn't the observation.
+
+Any other pattern is recorded and examined before it is read.
+
+**Scope.** A pass would establish acquisition on a scheduled lookup. The binding is still supplied, now as a graph in the walker's own input format rather than as an embedding added to the head's key. What the walker contributes is the retrieval, starting from its own committed action. The experiment still supplies the requirement to C1 and decides when to observe.
+
+**The draft's numbers against the records.**
+- "71.6–72.0%" is V6·C1's expected overall at H in step 10's six jobs (0.7163–0.7198).
+- Every link is pinned to `de6ab99` and points at the passage it names: step 10's permutation
+  (`hint_committed.py` L86–164), the walk (`hint_walker.greedy_walks`, L343–366), the score (`hint_pilot.per_tree`,
+  L425–434), the training format (`hint_forest.py` L4–21) and generator (L199–294), step 10's key-only flip (README
+  L11723–11740), V6's usefulness test (README L11459–11501) and the results note (L407–447).
+- A flag on the results note at `de6ab99`: it calls V6·C1 "the first cell with C1 to do so" (to be useful). Step 9's
+  A·C1 already met the usefulness criterion in 2 of 3 seeds on each walker. The note is not edited here.
+
+### The lookup prompt
+
+One draw per score tree serves everything: both type assignments, every head seed (`lookup_layout`, `render`).
+- **The seed:** `SeedSequence([7611, walker seed, the tree's index in the score set, stream])`, spawned into three
+  generators (the shapes, the names, the order). Stream 0 is the main prompt, stream 1 the reshuffle.
+- **The trees:** the score trees with a valid first walk, relabeled with the walker's own first walk as step 10 scores
+  them (`hint_learned.relabel`): A is the branch the first walk chose, B the other one, and `types` their types.
+- **The format** is the walkers' training format (`hint_forest`): `<bos>`, the edges "s > t", "T:", the listed
+  targets. The edge count is the walker's (`t["edges"]`), so the prompt has the training prompts' length. There are 8
+  targets, as in the walker's format; the builder refuses any other count.
+- **The chains:** 8 disjoint chains root > middle > terminal, each terminal self-looped and listed as a target, and no
+  other target. Two are real: A > type(A) > t_A and B > type(B) > t_B. The other six take fresh names for all three
+  nodes.
+- **The names:** one permutation of the 2,048 names, with A, B and both types left out. t_A and t_B are taken first,
+  then the six distractor chains (root, middle, terminal), then the padding.
+- **The padding and the filler,** as `hint_forest.forest_sample` draws them, over the edges left after the chains and
+  "⊥ > ⊥" (the walker's edges − 3·8 − 1): components (a source and two dead-end chains of 1–4 nodes each) while they
+  fit, at most 16 failed attempts in a row, then the rest as one filler chain. Then "⊥ > ⊥".
+- **The order:** the edges and the targets are each permuted. The positions of the real chains' six edges and two
+  terminals are recorded.
+- **Both assignments from one draw:** assignment a binds types[a] to A and types[1 − a] to B. The two prompts differ
+  only in the two type tokens, exchanged.
+- **The reshuffle** (stream 1): the real chains are kept (their names, terminals, edge positions and target-list
+  positions). Everything else is redrawn: the distractors' names (also outside t_A and t_B), the padding, the filler,
+  and the order of the other edges and targets over the remaining positions.
+
+**The prompt checks,** on every valid score tree (both assignments; the main and the reshuffled prompt). Each is
+counted in failures:
+- `edges`, `targets`, `dead_end`: the walker's edge count, 8 distinct targets, "⊥ > ⊥" exactly once;
+- `chains`: each target is a self-looped terminal with no other child and one parent, a middle with that one child
+  and one parent, a root with that one child and no parent. This is the fix settled with the approval: "one parent and
+  at most one child per node" applies to the eight chains, and the padding keeps `forest_sample`'s shapes;
+- `real`: A's chain runs through type(A) and B's through type(B);
+- `disjoint`: the chains' 24 names are distinct;
+- `not_types`: no distractor middle is one of the two types;
+- `distractors_fresh`: no distractor node is A, B or a type;
+- `assignments_swap`: the two assignments' prompts are equal with the two types exchanged;
+- `reshuffle_keeps_real`, `reshuffle_redraws`: the real chains' six edges and two terminals keep their positions in
+  the reshuffle, and the other edges change.
+
+### The lookup job
+
+One job on the pools of both walkers (`hint_acquire --mode lookup --walker_seeds 0,1`). For each walker:
+- Load the pool run (`blrSpool_s{s}`), check that its meta names `blrW_long_s{s}` and seed s, and load the frozen
+  hintable walker (`hint_learned.load_hint_walker`).
+- Regenerate the score trees, check them against the pool's (and the own record's against the pool's), and keep the
+  valid ones.
+- Build the prompts and run the checks above.
+- Run the queries with `hint_walker.greedy_walks`, 2 iterations, iteration 2's distribution p over the 2,048 names
+  and ⊥:
+  - **main:** on both assignments' prompts, "Q: A ∅ ∅ ?" and, on the same prompt, "Q: B ∅ ∅ ?" (the start at B);
+  - **forced:** the same, with the first handoff forced to the start (the teacher). The decodes stay each iteration's
+    own argmax;
+  - **reshuffle:** "Q: A ∅ ∅ ?" on both assignments' reshuffled prompts.
+- Store `lookup.pt` in the pool run:
+  - the trees (the index in the score set, x, A, B, the types);
+  - per run, the decodes of both iterations, p on the true type, the top two tokens and their probabilities;
+  - the full p of query A, in fp32, for the main and reshuffled prompts;
+  - the meta: the device, the prompt length, and a hash of the main and of the reshuffled prompts.
+- Store `lookup.json`: the checks (failures per check), `ok` (every check passes on every prompt), and the summary
+  over the valid trees' pairs of tree and assignment:
+  - the copy (iteration 1 returns the start), the hop given a correct copy, the accuracy (iteration 2 returns A's
+    type);
+  - the errors by kind: the other type, ⊥, another name;
+  - the start at B's copy and accuracy (B's type), and the share of pairs where both starts return their own types;
+  - the swap's follow rate, the reshuffle's unchanged and correct rates;
+  - the forced run's accuracy, overall and on the copy failures;
+  - the confidence groups: the count and the mean p on the true type.
+- Print the tables (`hint_acquire --lookup_report` prints them again from the json).
+
+A pair's swap lookup is, by answer 1 below, exactly the other assignment's main lookup. So the swap's follow rate over
+pairs equals the accuracy over pairs.
+
+**The evaluation runs only if the lookup checks pass.** The evaluation refuses a pool whose `lookup.json` isn't `ok`,
+whose trees differ from the score trees, or whose prompts, regenerated in the evaluation, hash differently.
+
+### The evaluation
+
+One job per walker and head seed (`blrQ_s{s}_r{r}`), on step 10's job of the same walker and replicate:
+- **The setup is step 10's** (`hint_value.train`'s, with nothing trained): the stage A walker, C1's frozen merge, the
+  pool, the own record and the handoff; the score trees' features (`hint_own.set_features`, `cell_features` with V6·O
+  and V6·C1); the H tables (both tie outcomes) and the greedy table.
+- **The heads:** V6·O (`own_v6_c1`) and V6·C1 (`own_v6_ret`) from step 10's `ckpt_latest.pt`, refused unless its step
+  is the run's final step.
+- **The reproduction:** each cell's scores (`hint_stoch.rule_scores` at H and greedy) against step 10's result.json
+  (`hint_value.reproduces`): equal where the device names match exactly, else within 0.005 in expected overall at H.
+- **The lookups** come from `lookup.pt`, aligned with the features' trees (A, B and the types are checked).
+
+**The keys.** Only entry 1's key changes; the values (c₁, h₂, h₃), entries 2 and 3 of the key, the outcome entry and
+o′ are V6's own. With Ē the stage A walker's name embeddings (`hint_pilot.name_embeddings`) followed by its embedding
+of the ⊥ token (row 2,048 = ⊥'s token − the first name's):
+- **supplied:** step 10's, rms(c₁)·unit(E_A(type));
+- **decoded:** rms(c₁)·unit(Ē[the top token of iteration 2]);
+- **continuous:** rms(c₁)·unit(p Ē), p over the 2,048 names and ⊥.
+
+The keys are built with the same operations as `hint_value.cell_features`, so a correct decoded lookup gives V6's key
+bit for bit.
+
+**The scores,** per cell and key, on the visited score trees: `rule_scores` at H (both tables averaged). The paired
+changes from supplied in expected overall, matched and mismatched, per head seed. Per pair of tree and assignment a,
+S = (1 + M + R)/4, from the two conditions (r, a) as `hint_pilot.per_tree` weighs them (`pair_success`).
+
+**The error breakdown,** per cell, over the scored pairs (visited trees × 2 assignments):
+- ε, the number of decoded errors, and how many returned the other type and ⊥;
+- the loss S_supplied − S_decoded against ε/2;
+- the mean cost per error (S_supplied − S_decoded per wrong pair). The loss equals q·ε·the mean cost, with q = n_score
+  / (n_score + n_invalid).
+
+**The confidence groups,** per walker, over the scored pairs: correct with a top probability ≥ 0.99, correct below
+0.99, incorrect. Each gets its count and mean p on the true type, and per head seed the mean paired difference
+continuous − decoded in pair S. A group below 20 pairs is flagged sparse.
+
+**The controls,** per cell and acquired key:
+- **the swap:** assignment a scored with assignment 1 − a's lookup (decoded: its token; continuous: its p). It
+  reports the scores; a decoded swap that follows (it returns types[1 − a]) gives step 10's key-only flip (the supplied
+  key of the other type), checked bit for bit;
+- **the start at B:** from the lookup job, as above (diagnostic only);
+- **the reshuffle:** scored with the reshuffled prompt's lookup; the change in expected overall, the mean absolute
+  change in the hints, and where the decoded type is unchanged, the hints identical, checked bit for bit;
+- **the placebo:** the 50/50 mixture of both binding assignments' hints against each unchanged scoring assignment,
+  1/2(S_main + S_swap) (the leaf probabilities averaged, the same by linearity). Its ceiling: per visited tree, the best
+  single hint pair (f, d) used on all four conditions (both tables averaged), its expected overall, summed over the
+  visited trees over (visited + invalid). Exceeding the ceiling is a check failure.
+
+**Section 1** (reported, outside the decision), per cell:
+- The first value c₁ is permuted across the visited score trees with step 10's five derangements (seeds 10000 + draw,
+  `hint_raw.derangement`), each donor rescaled to the recipient's RMS (`hint_committed.permuted_c1`). Every key, o′,
+  the later values and the tree stay the recipient's.
+- Reported extra: h₂ and h₃ permuted together, with the same donors, each rescaled to the recipient's RMS.
+- On the raw 2,049 entries (softmax of the logits over the names and empty, before the collapse), per slot (favorite,
+  avoid) and kind (matched, mismatched), over the trees whose donor has another A: the change in probability on A, and
+  the gain on the donor's A, each with the mean absolute change per tree and condition beside the mean.
+- The normal and permuted expected success and the drop, overall, matched and mismatched (the retry success by case);
+  the share of donors with the same A, and of donors whose A is one of the recipient's six labeled nodes (A, B and
+  their children).
+- The donors' hashes, checked against step 10's (`permutations` of V5·O in step 10's result.json).
+- The identity permutation must give both slots' class probabilities and argmax classes bit for bit.
+
+**The refusals.** The job writes no result unless every check holds:
+- the supplied key rebuilt through the new code equals V6's keys and hints;
+- correct decoded lookups give V6's keys and hints bit for bit;
+- the decoded swap's hints equal the key-only flip's where the swap follows;
+- the reshuffle's hints are identical where the decoded type is unchanged;
+- |S_decoded − S_supplied| ≤ ε/2, and the loss equals q·ε·the mean cost (within 1e-12);
+- each placebo equals the mixture of its two scores (within 1e-12) and stays at or below the ceiling;
+- section 1's identity permutations;
+- the lookup store: `ok`, the trees and the prompt hashes (above).
+
+### The criteria, the predictions and the readings in the code
+
+- **The pass,** per acquired key (decoded, continuous) and cell; C1 is primary, the oracle reported:
+  - usefulness on both walkers: `hint_value.meets` at H (expected overall ≥ 0.70 and the favorite-off drop on matched
+    retries ≥ G/2) in at least 2 of 3 seeds;
+  - the swap test (`hint_value.swap_meets`) on long s1 in at least 2 of 3 seeds;
+  - the mean loss against the supplied cell (V6·C1, or V6·O for the oracle), paired by seed, at most 0.01 on each
+    walker.
+- **Prediction 1** holds when V6·O and V6·C1 reproduce step 10's in all six jobs.
+- **Prediction 2** holds when the lookup accuracy over the scored pairs is at least 0.98 on both walkers.
+- **Prediction 3** holds when the decoded key passes with C1.
+- **Prediction 4** holds when the continuous key passes with C1 and, on each walker, the mean over head seeds of the
+  paired difference continuous − decoded on confident correct pairs lies within ±0.002.
+- **Prediction 5** holds when, on both walkers, the swap's follow rate and the reshuffle's unchanged rate over the
+  scored pairs are each at least 0.98.
+- **Prediction 6** holds when, with C1, the donor's A gains at least 0.50 on average in each indicated slot (favorite
+  on matched failures, avoid on mismatched), on both walkers: the mean over head seeds of the means over the draws.
+- **The readings:** the table's row by which keys pass with C1 (both, only decoded, only continuous, neither). The
+  binding sentence is added when the swap's follow rate is below 0.98 on either walker.
+- **Section 1's bullets:** "the donor's name follows" when the donor's gain is at least 0.50 in an indicated slot, as in
+  prediction 6. The other two bullets ("A is lost and nothing follows", "A survives") are printed as numbers and read
+  after the fact.
+- **Thresholds:** "at least" and "at most" are inclusive; "within ±" is inclusive; "below" is strict.
+
+**Decisions settled with the plan's approval:**
+1. Both type assignments share one draw (names and edge order), with only the types swapped in the two real chains.
+2. The reshuffle keeps the real chains (names, terminals, edge and target-list positions) fixed and redraws
+   everything else.
+3. The placebo is the 50/50 mixture, 1/2(S_main + S_swap).
+4. Section 1: "follows" means a donor gain of at least 0.50, as in prediction 6; the other two readings are printed as
+   numbers, read after the fact. h₂ and h₃ are also permuted together with the same donors, as a reported extra.
+5. A confidence group below 20 pairs is flagged sparse; the swap reading's line is at 98%.
+6. The evaluation runs on the default partition, with the 0.005 tolerance for a device other than step 10's.
+
+Also settled: the structural check "one parent and at most one child per node" applies to the eight chains; the
+padding components keep `forest_sample`'s shapes.
+
+**No shared code changes.** `hint_acquire.py` is new and only calls the existing modules, so no one-time check of old
+code against new is needed.
+
+**The tests** (`test_hint_acquire_runs`) check, on one tiny step 10 job:
+- the lookup prompt: the format, the chains and the real bindings, one draw for both assignments, the reshuffle
+  keeping the real chains; a broken prompt fails its check (a distractor middle made a type, a target listed twice, a
+  root pointed at A's terminal, A reused); another target count or repeated names are refused;
+- a one-hot p gives the decoded key, and Ē's last row is ⊥'s embedding;
+- the lookup job with a fake walker reading the prompt (copy failures, ⊥, unsure hops, the other type): the stored
+  decodes and p, the summary against the stored decodes, the forced handoff, the swap equal to the accuracy, done once;
+- the evaluation: step 10's V6 scores equal; every check holds; the error breakdown; the placebo below its ceiling;
+  the confidence groups; section 1's identity, seeds and step 10's donors; V6's key rebuilt by hand;
+- the refusals: a lookup store not `ok`, a changed prompt hash, a failing check (no result written), step 10's
+  checkpoint at another step;
+- the report prints; on edited runs: the four reading rows and the binding sentence, predictions 2–6 at their
+  thresholds (inclusive), usefulness in 2 of 3 seeds, the swap on long s1 only, the replicates' lookups and step 10's
+  donors compared.
+
+**Commands.** No bench. The lookup job runs three passes of two walker iterations over the valid score trees of
+each walker (1,997 and 1,990 of 2,000), two prompts per tree; step 7's handoff job walked 262,144 pool trees per
+walker in about 3.5 minutes on L40S. The evaluation adds forward passes of the heads to the score trees'
+features; step 10 evaluated its six cells in about 12 seconds after training. An hour covers both jobs.
+
+```bash
+# the lookup job (both walkers; on L40S, as the pools)
+PART=l40s
+sbatch -p "$PART" -J extrap_blrQlookup --time=01:00:00 slurm/extrap.sbatch hint_acquire --mode lookup --walker_seeds 0,1
+# after the fetch: the prompt checks and the lookups, from lookup.json
+python -m looped_lm.extrap.hint_acquire --lookup_report checkpoints/extrap/blrSpool_s0 checkpoints/extrap/blrSpool_s1
+```
+
+The six evaluation jobs are added here once the lookup job's checks are recorded and pass.
+
 ## Open directions
 
 **LATER: dedicated feedback block.** Not planned now; revisit after the branching-2 diagnostics.
@@ -12530,3 +12874,17 @@ python -m looped_lm.extrap.handoff_diag checkpoints/extrap/frozen_hardown_s1 che
     device, step 9's stage A cost. On edited runs: every matching reading row (two rows at once, none), the second
     table's rows, the parity band inclusive, the opposing flags strict, predictions 2-6 (prediction 5 one-sided in the
     drop, inclusive at its bounds), the donors' agreement, and a reproduction miss recomputed with step 9's V3 scores.
+  - can the walker acquire the observation after committing (`hint_acquire.py`): on one tiny step 10 job, evaluation
+    only. The lookup prompt: the walkers' format, 8 self-looped listed terminals and "⊥ > ⊥", the real chains A >
+    type(A) and B > type(B), one draw for both assignments (the types exchanged), the reshuffle keeping the real
+    chains' edges and terminals at their positions; each broken prompt fails its check (a distractor middle made a
+    type, a target listed twice, a root pointed at A's terminal, A reused), another target count or repeated names are
+    refused. A one-hot p gives the decoded key. The lookup job with a fake walker reading the prompt (copy failures, ⊥,
+    unsure hops, the other type): the stored decodes and p, the summary against them, the forced handoff, the swap's
+    follow rate equal to the accuracy, done once. The evaluation: step 10's V6·O and V6·C1 scores equal; every check
+    holds (the supplied key rebuilt, correct decoded lookups give V6's keys and hints, the swap's equal the key-only
+    flip, the reshuffle's identical, the bound, the error identity, the placebo as the mixture below its ceiling,
+    section 1's identities); section 1's seeds and step 10's donors; V6's key rebuilt by hand. The refusals: a lookup
+    store not `ok`, a changed prompt hash, a failing check (no result), step 10's checkpoint at another step. The
+    report; on edited runs: the four reading rows and the binding sentence, predictions 2-6 inclusive at their
+    thresholds, usefulness in 2 of 3 seeds, the swap on long s1 only, the replicates' lookups, step 10's donors.

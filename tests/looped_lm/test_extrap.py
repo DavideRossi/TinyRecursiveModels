@@ -9583,6 +9583,349 @@ def test_hint_committed_runs():
         assert not cm["historical"][0]["seeds"][0]["same_device"]
 
 
+def _fake_lookups(seen=None):
+    """hint_walker.greedy_walks for the lookups, reading the prompt's edges: iteration 1 copies the start (⊥ on some
+    starts: a copy failure), iteration 2 follows the handoff's edge (the teacher's where given); per start and middle, a
+    confident hop, an unsure one, ⊥ or, for query A beside a query B, B's type. p over the 2,048 names and ⊥."""
+    from looped_lm.dataset_generation.vocab import ARROW, DEAD_END, TARGETS
+    from looped_lm.extrap.retention_data import FIRST_NODE
+
+    def fake(model, prompt, queries, n, iso, amp, bs, dev, p_at=None, top2_at=None, teacher=None):
+        assert n == 2 and p_at == 1
+        N, Q = queries.shape[:2]
+        dec = np.zeros((N, Q, n), dtype=np.int64)
+        P = np.zeros((N, Q, 2049), dtype=np.float32)
+        for i in range(N):
+            tok = prompt[i].tolist()
+            t0 = tok.index(TARGETS)
+            kid = {}
+            for j in range(1, t0, 3):
+                assert tok[j + 1] == ARROW
+                if tok[j] != tok[j + 2]:
+                    kid[tok[j]] = tok[j + 2]
+            for q in range(Q):
+                s = int(queries[i, q, 0])
+                mid = kid.get(s, DEAD_END)
+                h = (s * 7 + mid * 13) % 10
+                first = DEAD_END if h == 0 else s
+                hand = first if teacher is None else int(teacher[i, q, 0])
+                if seen is not None:
+                    seen.append(teacher is not None)
+                if hand == DEAD_END:
+                    ans, p = DEAD_END, {DEAD_END: 1.0}
+                else:
+                    m_ = kid[hand]
+                    if h == 1:
+                        ans, p = DEAD_END, {DEAD_END: 0.9, m_: 0.1}
+                    elif h == 2:
+                        other = FIRST_NODE + (m_ - FIRST_NODE + 5) % 2048
+                        ans, p = m_, {m_: 0.6, other: 0.4}
+                    elif h == 3 and Q == 2 and q == 0:
+                        b_ = kid[int(queries[i, 1, 0])]
+                        ans, p = b_, {b_: 0.7, m_: 0.3}
+                    else:
+                        ans, p = m_, {m_: 0.995, DEAD_END: 0.005}
+                dec[i, q] = (first, ans)
+                for k, v in p.items():
+                    P[i, q, k - FIRST_NODE] += v
+        return dec, P
+    return fake
+
+
+def test_hint_acquire_runs():
+    """Step 11 (hint_acquire.py) on a tiny step 10 run: the lookup prompt (the format, the chains, the real bindings, one
+    draw for both assignments, the reshuffle keeping the real chains; each check catches a broken prompt); the lookup
+    job (the stored decodes and p, the summary, the forced first handoff, done once); the evaluation (step 10's V6
+    scores reproduced; a correct decoded lookup gives V6's key and hints, the swap's follows the key-only flip, the
+    reshuffle's unchanged ones are identical; the bound, the error identity, the placebo as the mixture below its
+    ceiling; the confidence groups; section 1 with step 10's donors); the refusals; the report; the criteria,
+    predictions 2-6 and the readings on edited runs."""
+    import contextlib
+    import copy
+    import io
+    import unittest.mock as um
+    from looped_lm.dataset_generation.vocab import ARROW, BOS, DEAD_END, TARGETS
+    from looped_lm.extrap import hint_acquire as ha
+    from looped_lm.extrap import hint_committed as hc
+    from looped_lm.extrap import hint_learned as hl
+    from looped_lm.extrap import hint_own as ho
+    from looped_lm.extrap import hint_pairs as hpr
+    from looped_lm.extrap import hint_pilot as hp
+    from looped_lm.extrap import hint_stoch as hs
+    from looped_lm.extrap import hint_value as hv
+    from looped_lm.extrap import hint_walker as hw
+    from looped_lm.extrap.exclusion import _unit, load_walker
+    from looped_lm.extrap.frozen import rms
+    from looped_lm.extrap.retention_data import FIRST_NODE
+    V6O, V6C = ha.CELLS
+    # the lookup prompt
+    A, B, T0, T1 = 11, 40, 77, 91
+    p = ha.tree_prompts(3, 5, A, B, (T0, T1), 81, 8)
+    assert all(p["checks"].values()) and p == ha.tree_prompts(3, 5, A, B, (T0, T1), 81, 8)
+    assert p["main"] != ha.tree_prompts(3, 6, A, B, (T0, T1), 81, 8)["main"]
+    tok = p["main"][0]
+    assert len(tok) == 1 + 3 * 81 + 1 + 8 and tok[0] == BOS
+    t0 = tok.index(TARGETS)
+    edges = [(tok[i], tok[i + 2]) for i in range(1, t0, 3)]
+    targets = tok[t0 + 1:]
+    assert all(tok[i + 1] == ARROW for i in range(1, t0, 3)) and (A, T0) in edges and (B, T1) in edges
+    lay = ha.lookup_layout(3, 5, A, B, (T0, T1), 81, 8)
+    assert p["main"][1] == ha.render(lay, T1, T0) and p["main"][0] == ha.render(lay, T0, T1)
+    assert sum(1 for s, t in edges if s == t) == 9 and edges.count((DEAD_END, DEAD_END)) == 1
+    tA, tB = lay["terminals"]
+    assert (T0, tA) in edges and (T1, tB) in edges and targets.count(tA) == 1 and len(set(targets)) == 8
+    res_ = ha.reshuffled_layout(lay, 3, 5, A, B, (T0, T1), 81, 8)
+    assert all(res_["edges"][i] == lay["edges"][i] for i in lay["real_edges"])
+    assert all(res_["targets"][i] == lay["targets"][i] for i in lay["real_targets"])
+    assert sum(res_["edges"][i] != lay["edges"][i] for i in range(81)) > 30
+    ck = lambda t: ha.prompt_checks(t, A, B, T0, T1, 81, 8)  # noqa: E731
+    assert all(ck(tok).values())
+    par = {t: s for s, t in edges if s != t}
+    t_ = next(t for t in targets if t not in (tA, tB))
+    m_ = par[t_]
+    r_ = par[m_]
+    pos = lambda e: 1 + 3 * edges.index(e)  # noqa: E731
+    bad = list(tok)
+    bad[pos((r_, m_)) + 2] = bad[pos((m_, t_))] = T0                            # a distractor's middle made a type
+    assert not ck(bad)["not_types"] or not ck(bad)["chains"]
+    bad = list(tok)
+    bad[t0 + 1] = bad[t0 + 2]                                                   # a target listed twice
+    assert not ck(bad)["targets"]
+    bad = list(tok)
+    bad[pos((r_, m_)) + 2] = tA                                                 # a root pointed at A's terminal
+    assert not ck(bad)["chains"]
+    bad = list(tok)
+    bad[pos((r_, m_))] = A                                                      # A reused in a distractor
+    assert not all(ck(bad).values())
+    assert not ha.prompt_checks(tok, A, B, T1, T0, 81, 8)["real"]
+    for args in ((3, 5, A, B, (T0, T1), 81, 7), (3, 5, A, A, (T0, T1), 81, 8)):
+        try:
+            ha.lookup_layout(*args)
+            raise AssertionError("refused")
+        except ValueError:
+            pass
+    # the keys: a one-hot p gives the decoded key; V6's key from the observation
+    Ee = torch.randn(2049, 16)
+    tk = torch.tensor([[FIRST_NODE + 3, DEAD_END], [FIRST_NODE + 7, FIRST_NODE + 2047]])
+    oh = torch.nn.functional.one_hot(tk - FIRST_NODE, 2049).float()
+    assert torch.equal(ha.continuous_obs(Ee, oh), ha.decoded_obs(Ee, tk))
+    assert torch.equal(ha.decoded_obs(Ee, tk)[0, 1], Ee[2048])
+    with tempfile.TemporaryDirectory() as d, um.patch.object(hp, "visited_of", _all_visited):
+        wd = _tiny_walker(d)
+        c1p = _fake_c1(d, wd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hw.train(hw.WalkerConfig(init=wd, run_name="hw", out_dir=d, steps=2, batch_size=2, check_interval=2,
+                                     check_forests=3, score_forests=4, pilot_trees=4, log_interval=1, ckpt_interval=2,
+                                     num_workers=0, device="cpu", warmup_steps=2, walker_step=5, eval_bs=2))
+        hwd = os.path.join(d, "hw")
+        wm = hl.load_hint_walker(hwd, "cpu")[0]
+        rk = dict(walker_seeds="0", hint_walker_fmt=hwd, walker_fmt=wd, walker_step=5, num_workers=0, device="cpu",
+                  eval_bs=4)
+        fake = _oracle_stoch(_share)
+        with um.patch.object(hw, "greedy_walks", fake), um.patch.object(hpr, "greedy_walks", fake), \
+                um.patch.object(ho, "own_walks", _fake_own_walks(wm.config.width)), \
+                um.patch.object(hv, "handoff_walks", _fake_handoff_walks(wm.config.width)), \
+                contextlib.redirect_stdout(out):
+            hs.build_pools(hs.PoolConfig(walker_seeds="0", hint_walker_fmt=hwd, step4_pool_fmt=os.path.join(d, "none"),
+                                         run_fmt="spool_s{s}", out_dir=d, pool_size=32, pool_bs=8, check_trees=8,
+                                         score_trees=8, calib_trees=8, num_workers=0, device="cpu", walker_bs=4))
+            sp = os.path.join(d, "spool_s0")
+            ho.build_records(ho.RecordConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, **rk))
+            hv.build_handoff(hv.HandoffConfig(pool_fmt=os.path.join(d, "spool_s{s}"), cutoff=0.9, pool_trees=24,
+                                              fit_bs=8, max_epochs=3, **rk))
+        jp = os.path.join(sp, hv.HANDOFF_JSON)
+        info = json.load(open(jp))
+        info["gate"] = True
+        json.dump(info, open(jp, "w"))
+        kw = dict(walker=wd, c1=c1p, out_dir=d, seed=0, steps=4, batch_size=8, first_check=1, check_interval=2,
+                  probe_interval=2, log_interval=1, ckpt_interval=2, num_workers=0, device="cpu", warmup_steps=2,
+                  walker_step=5, eval_bs=4, pool=sp, cutoff=0.9, step9_fmt=os.path.join(d, "t_s{s}_r{r}"))
+        with contextlib.redirect_stdout(out):
+            rk_ = hc.train(hc.CommittedConfig(run_name="k_s0_r0", **kw))
+        # the lookup job
+        seen = []
+        lkw = dict(walker_seeds="0", hint_walker_fmt=hwd, pool_fmt=os.path.join(d, "spool_s{s}"), device="cpu",
+                   lookup_bs=3)
+        with um.patch.object(hw, "greedy_walks", _fake_lookups(seen)), contextlib.redirect_stdout(out):
+            lj = ha.build_lookups(ha.LookupConfig(**lkw))[0]
+            assert ha.build_lookups(ha.LookupConfig(**lkw))[0] == lj
+        assert "The prompt checks" in out.getvalue() and "The lookups" in out.getvalue()
+        assert lj["ok"] and all(x["ok"] for x in lj["checks"].values()) and lj["device"] == "cpu"
+        assert any(seen) and not all(seen)
+        L = torch.load(os.path.join(sp, ha.LOOKUP_PT), weights_only=False)
+        SETS = torch.load(os.path.join(sp, "sets.pt"), weights_only=False)
+        N = int(SETS["score"]["valid"].sum())
+        tr = L["trees"]
+        assert len(tr["A"]) == N and torch.equal(tr["index"], SETS["score"]["valid"].nonzero().squeeze(1))
+        assert L["main"]["dec"].shape == (N, 2, 2, 2) and L["main"]["p"].shape == (N, 2, 2049)
+        assert L["resh"]["dec"].shape == (N, 2, 2) and L["resh"]["p"].shape == (N, 2, 2049)
+        assert L["forced"]["dec"].shape == (N, 2, 2, 2) and "p" not in L["forced"]
+        assert torch.allclose(L["main"]["p"].sum(-1), torch.ones(N, 2))
+        own = tr["types"]
+        top = L["main"]["dec"][:, :, 0, 1]
+        sm = lj["summary"]
+        assert sm["n_pairs"] == 2 * N and abs(sm["accuracy"] - float((top == own).double().mean())) < 1e-12
+        assert sm["errors"] == int((top != own).sum()) == sm["other_type"] + sm["dead_end"] + sm["other_name"]
+        assert sm["copy"] < 1 and sm["accuracy"] < 1 and sm["errors"] > 0
+        assert sm["swap_follows"] == sm["accuracy"]                             # the swap is the other assignment's lookup
+        assert sum(g["n"] for g in sm["groups"].values()) == 2 * N
+        assert torch.equal(L["forced"]["dec"][..., 0], L["main"]["dec"][..., 0])   # the decodes: own argmax
+        assert sm["forced_accuracy"] >= sm["accuracy"] and sm["forced_accuracy_on_copy_failures"] > 0
+        fcopy = L["main"]["dec"][:, :, 0, 0] != tr["A"][:, None]
+        assert bool(fcopy.any()) and bool((L["main"]["dec"][:, :, 0, 1][fcopy] == DEAD_END).all())
+        assert torch.equal(L["main"]["ptrue"][:, :, 0], L["main"]["p"].gather(-1, (own - FIRST_NODE)[..., None])
+                           .squeeze(-1))
+        with contextlib.redirect_stdout(out):
+            assert ha.lookup_report([sp])["ok"]
+        # the evaluation
+        akw = dict(walker=wd, c1=c1p, pool=sp, out_dir=d, seed=0, replicate=0, cutoff=0.9,
+                   step10_fmt=os.path.join(d, "k_s{s}_r{r}"), walker_step=5, batch_size=8, device="cpu", eval_bs=4)
+        with contextlib.redirect_stdout(out):
+            r = ha.evaluate(ha.AcquireConfig(run_name="q_s0_r0", **akw))
+            assert ha.evaluate(ha.AcquireConfig(run_name="q_s0_r0", **akw)) == r
+        assert all(r["checks"].values()) and r["kind"] == "acquire"
+        for c in ha.CELLS:
+            assert r["eval"][c] == rk_["eval"][c] and r["reproduction"][c]["equal"] and r["reproduction"][c]["holds"]
+            e = r["errors"][c]
+            assert e["errors"] == sm["errors"] and e["n_pairs"] == 2 * N and abs(e["loss"]) <= e["bound"] + 1e-12
+            assert abs(e["identity_residual"]) <= 1e-12
+            dl = r["eval"][c]["H"]["expected"]["overall"] - r["acquired"][c]["decoded"]["H"]["expected"]["overall"]
+            assert abs(e["loss"] - dl) < 1e-15 and abs(r["acquired"][c]["decoded"]["paired"]["overall"] + dl) < 1e-15
+            assert sum(g["n"] for g in r["groups"][c].values()) == 2 * N
+            assert all(g["sparse"] for g in r["groups"][c].values())
+            cx = r["controls"][c]
+            for k in ha.ACQUIRED:
+                assert cx[k]["placebo"]["overall"] <= cx["ceiling"] + 1e-9 and abs(cx[k]["placebo"]["residual"]) < 1e-12
+            for k, x in r["section1"][c].items():
+                assert x["identity_equal"] and x["n"] == r["n_score"] and x["entries"] == list(ha.PERMUTED_ENTRIES[k])
+                assert [y["seed"] for y in x["draws"]] == [hc.PERM_SEED + i for i in range(hc.DRAWS)]
+                assert x["normal"]["overall"] == r["eval"][c]["H"]["expected"]["overall"]
+                assert all(y[f"donor_{sl}_{kd}_abs"] >= abs(y[f"donor_{sl}_{kd}"]) - 1e-12 for y in x["draws"]
+                           for sl in hc.SLOTS for kd in ("match", "mismatch"))
+        assert r["donors_step10"]["equal"] and len(r["donors_step10"]["here"]) == hc.DRAWS
+        assert r["section1"][V6O]["c1"]["draws"][0]["donors"] == r["section1"][V6C]["later"]["draws"][0]["donors"]
+        assert r["lookups"] == sm                                                  # every valid tree visited here
+        # a correct decoded lookup reproduces V6's key exactly (independently rebuilt)
+        model, tt, dt, nn_, _ = load_walker(wd, "cpu", 5)
+        E = hp.name_embeddings(model)
+        Ee = ha.e_ext(model, E)
+        assert torch.equal(Ee[:2048], E) and torch.equal(Ee[2048], model.embed.weight[DEAD_END].float())
+        base = torch.randn(N, 3, E.shape[1])
+        k6 = ha.v6_keys({"vals": {0: base, 1: base}}, ha.decoded_obs(Ee, own))
+        for a in (0, 1):
+            assert torch.equal(k6[a], torch.cat([rms(base[:, :1]) * _unit(E[own[:, a] - FIRST_NODE])[:, None],
+                                                 base[:, 1:]], 1))
+        # the report
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm = ha.report([os.path.join(d, "q_s0_r0"), os.path.join(d, "none")])
+        txt = out.getvalue()
+        for s_ in ("The reproduction", "The lookups", "The criteria per acquired key", "The confidence groups",
+                   "Section 1", "The predictions", "The reading", "no result.json"):
+            assert s_ in txt, s_
+        assert cm["predictions"]["1_reproduces"]["met"] is True
+        assert cm["predictions"]["2_accuracy"]["met"] is False
+        # the refusals: the lookups' checks, their prompts, a failing check, step 10's step
+        lp_ = os.path.join(sp, ha.LOOKUP_JSON)
+        keep = json.load(open(lp_))
+        for edit_ in (lambda x: x.update(ok=False), lambda x: x["prompt_hash"].update(main="0")):
+            x = copy.deepcopy(keep)
+            edit_(x)
+            json.dump(x, open(lp_, "w"))
+            try:
+                with contextlib.redirect_stdout(out):
+                    ha.evaluate(ha.AcquireConfig(run_name="qbad", **akw))
+                raise AssertionError("refused")
+            except ValueError:
+                pass
+        json.dump(keep, open(lp_, "w"))
+        with um.patch.object(ha, "ceiling", lambda *a_: -1.0), contextlib.redirect_stdout(out):
+            try:
+                ha.evaluate(ha.AcquireConfig(run_name="qbad", **akw))
+                raise AssertionError("refused")
+            except RuntimeError:
+                pass
+        assert not os.path.exists(os.path.join(d, "qbad", "result.json"))
+        with um.patch.object(ha, "load_heads", lambda *a_: (_ for _ in ()).throw(ValueError("step"))):
+            try:
+                ha.evaluate(ha.AcquireConfig(run_name="qbad", **akw))
+                raise AssertionError("refused")
+            except ValueError:
+                pass
+        ck10 = os.path.join(d, "k_s0_r0", "ckpt_latest.pt")
+        x = torch.load(ck10, weights_only=False)
+        x["step"] -= 1
+        torch.save(x, os.path.join(d, "k_s0_r0", "ckpt_alt.pt"))
+        os.replace(ck10, ck10 + ".keep")
+        os.replace(os.path.join(d, "k_s0_r0", "ckpt_alt.pt"), ck10)
+        try:
+            ha.load_heads(os.path.join(d, "k_s0_r0"), model.config.width, "cpu")
+            raise AssertionError("refused")
+        except ValueError:
+            pass
+        os.replace(ck10 + ".keep", ck10)
+        # edited runs: the criteria, the pass, predictions 2-6 and the readings
+        q_ = 0.0078125
+
+        def edit(s, rep, dec=0.0, cont=0.0, acc=0.99, follow=0.99, resh=0.99, conf=0.0, gain=0.6):
+            x = copy.deepcopy(r)
+            x.update(seed=s, replicate=rep, run=f"e_s{s}_r{rep}")
+            x["lookups"].update(accuracy=acc, swap_follows=follow, reshuffle_unchanged=resh)
+            for c in ha.CELLS:
+                for e_ in [x["eval"][c]["H"]] + [x["acquired"][c][k]["H"] for k in ha.ACQUIRED]:
+                    e_["drop_match"] = 1.0
+                    e_["swap"] = {"loss": {"match": 1.0, "mismatch": 1.0}, "reference": {"match": 1.0, "mismatch": 1.0}}
+                x["eval"][c]["H"]["expected"]["overall"] = 0.75
+                x["acquired"][c]["decoded"]["H"]["expected"]["overall"] = 0.75 - dec
+                x["acquired"][c]["continuous"]["H"]["expected"]["overall"] = 0.75 - cont
+                x["groups"][c]["confident"]["diff"] = conf
+                for sl, kd in ha.INDICATED:
+                    x["section1"][c]["c1"]["summary"][f"donor_{sl}_{kd}"]["mean"] = gain
+            return x
+        runs = lambda **k: [edit(s, i, **k) for s in (0, 1) for i in range(3)]  # noqa: E731
+        cm = ha.compare(runs())
+        P_ = cm["predictions"]
+        assert cm["reading"] == "both" and not cm["binding"] and all(cm["lookups_same"].values())
+        assert P_["2_accuracy"]["met"] and P_["3_decoded"]["met"] and P_["4_continuous"]["met"]
+        assert P_["5_controls"]["met"] and P_["6_diagnostic"]["met"]
+        with um.patch.object(ha, "LOSS_LINE", 2 * q_), um.patch.object(ha, "P4_LINE", q_):
+            cm = ha.compare(runs(dec=2 * q_, cont=2 * q_ + q_ / 2, conf=q_))
+            assert cm["reading"] == "decoded" and cm["predictions"]["4_continuous"]["met"] is False
+            assert cm["predictions"]["4_continuous"]["close"]
+            cm = ha.compare(runs(dec=3 * q_, conf=-q_))
+            assert cm["reading"] == "continuous" and cm["predictions"]["4_continuous"]["met"]
+            cm = ha.compare(runs(dec=3 * q_, cont=3 * q_, conf=2 * q_))
+            assert cm["reading"] == "neither" and not cm["predictions"]["4_continuous"]["close"]
+        xs = runs(acc=0.98, follow=0.98, resh=0.98, gain=0.5)
+        cm = ha.compare(xs)
+        assert cm["predictions"]["2_accuracy"]["met"] and cm["predictions"]["5_controls"]["met"]
+        assert cm["predictions"]["6_diagnostic"]["met"] and not cm["binding"]
+        cm = ha.compare(runs(acc=0.97, follow=0.97, gain=0.49))
+        assert not cm["predictions"]["2_accuracy"]["met"] and not cm["predictions"]["5_controls"]["met"]
+        assert not cm["predictions"]["6_diagnostic"]["met"] and cm["binding"] and cm["reading"] == "both"
+        assert not any(cm["section1"][f"s0 {V6C} c1"]["follows"].values())
+        xs = runs()
+        xs[4]["lookups"]["copy"] = 0.0
+        assert not ha.compare(xs)["lookups_same"][1]
+        xs = runs()                                                             # usefulness in 2 of 3 seeds
+        xs[0]["acquired"][V6C]["decoded"]["H"]["expected"]["overall"] = 0.6
+        cm = ha.compare(xs)
+        assert cm["criteria"][f"s0 {V6C} decoded"]["useful"] and cm["passes"][f"{V6C} decoded"]["met"] is False
+        assert cm["criteria"][f"s0 {V6C} decoded"]["meets"] == [False, True, True]
+        xs = runs()                                                             # the swap on long s1 only
+        for x in xs[:3]:
+            x["acquired"][V6C]["decoded"]["H"]["swap"]["loss"]["mismatch"] = 0.0
+        assert ha.compare(xs)["passes"][f"{V6C} decoded"]["met"] is True
+        for x in xs[3:5]:
+            x["acquired"][V6C]["decoded"]["H"]["swap"]["loss"]["mismatch"] = 0.0
+        cm = ha.compare(xs)
+        assert cm["passes"][f"{V6C} decoded"]["met"] is False and cm["reading"] == "continuous"
+        xs = runs()
+        xs[0]["donors_step10"]["equal"] = False
+        assert not ha.compare(xs)["section1"][f"s0 {V6O} c1"]["donors_step10"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
